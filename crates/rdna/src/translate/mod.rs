@@ -14390,6 +14390,38 @@ pub(crate) mod tests {
         assert!(!asks_wave_subgroups(&out.spirv));
     }
 
+    /// A domain program with its geometry stage as a mesh stage (`tess`, `Spec::ngg_mesh`): it has
+    /// LDS, its patch's numbers reach it, and without the mesh stage the LDS is missing.
+    #[test]
+    fn a_domain_pass_with_a_geometry_stage_is_a_mesh_stage() {
+        use tess::{Tess, DOMAIN_QUAD, DOMAIN_TRI, MODE_DS};
+        // v_mov_b32 v0, 0; ds_write_b32 v0, v5; ds_read_b32 v1, v0; s_mov_b32 m0, 0x1003;
+        // s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done; s_endpgm
+        let words = [0x7E00_0280, 0xD834_0000, 0x0000_0500, 0xD8D8_0000, 0x0100_0000, 0xBEFC_03FF, 0x0000_1003, 0xBF90_0009, 0xF800_0941, 0, 0xF800_08CF, 0x0302_0100, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        for (domain, level, cull) in [(DOMAIN_QUAD, 9, true), (DOMAIN_QUAD, 1, true), (DOMAIN_QUAD, 1, false), (DOMAIN_TRI, 1, true)] {
+            for instanced in [false, true] {
+                let t = Tess { mode: MODE_DS, ppt: 63, in_cp: 4, out_cp: 4, domain, index_size: 0, param_sgpr: 16, slot_log2: 15, tf_bytes: if domain == DOMAIN_TRI { 16 } else { 24 }, ccw: false, cull, instanced, level, appended: false };
+                let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+                spec.stage = Stage::Vertex;
+                spec.user_base = 8;
+                spec.user_sgprs = 8 + t.params() as u16;
+                spec.wave64 = true;
+                spec.fused_back = 0x100;
+                spec.tess = t.pack();
+                spec.cs_rsrc2 = 16 << 15;
+                spec.ngg_mesh = true;
+                let out = translate(&code, &plan, &spec).unwrap();
+                spirv_val(&out.spirv).unwrap();
+                assert!(!out.warnings.iter().any(|w| w.contains("without LDS")), "{:?}", out.warnings);
+                spec.ngg_mesh = false;
+                let out = translate(&code, &plan, &spec).unwrap();
+                assert!(out.warnings.iter().any(|w| w.contains("without LDS")), "a vertex stage has none");
+            }
+        }
+    }
+
     /// GLOBAL with a 64-bit VGPR address (SADDR off) and an s_load from an address only known when
     /// the program runs: read and written through the guest page table (`Output::guest_reads`,
     /// device addresses declared), no warnings. `RDNA_GS_DUMP=<dir>` writes the module for
@@ -16398,7 +16430,7 @@ pub(crate) mod tests {
         a.vop1("v_mov_b32", 1, I(0));
         a.vop3("v_add_f32", 2, &[V(1), V(1)], Mods::default());
         a.sopp("s_endpgm", 0);
-        for words in [a.words(), crate::wavered::tests::MIN32.to_vec()] {
+        for words in [a.words(), crate::wavered::tests::MIN32.to_vec()].into_iter().chain((1..=15).map(|change| crate::wavered::tests::sentinel_walk_words(false, change))) {
             let code = crate::decode_program(&words).unwrap();
             let plan = crate::analysis::analyze(&code, 8, 0);
             let mut spec = cs_spec([32, 1, 1]);
@@ -16422,14 +16454,14 @@ pub(crate) mod tests {
     /// The own-lane shortcut needs a proved bounded list walk, not just dead reduction partials.
     #[test]
     fn a_vertex_stages_proved_list_minimum_is_the_lanes_own_value() {
-        for (words, expected) in [(crate::wavered::tests::list_walk_words(0), true), (crate::wavered::tests::MIN32.to_vec(), false)] {
+        for (words, expected, wide) in [(crate::wavered::tests::list_walk_words(0), true, false), (crate::wavered::tests::MIN32.to_vec(), false, false), (crate::wavered::tests::sentinel_walk_words(false, 0), true, false), (crate::wavered::tests::sentinel_walk_words(true, 0), true, true)] {
             let code = crate::decode_program(&words).unwrap();
             let plan = crate::analysis::analyze(&code, 8, 0);
             let mut spec = cs_spec([32, 1, 1]);
             spec.stage = Stage::Vertex;
             spec.user_sgprs = 8;
             spec.user_base = 8;
-            spec.wave64 = false;
+            spec.wave64 = wide;
             spec.resources = vec![ResSpec::Buffer { format: 20, dst_sel: 0xFAC }; plan.resources.len()];
             for enabled in [false, true] {
                 VS_FIRST_LANE_TEST.with(|c| c.set(Some(true)));

@@ -70,7 +70,7 @@ pub(super) fn guest(len: u64, name: &str) -> Result<u64, String> {
 
 /// `guest` at an address the guest page table covers, as a title's memory is (the runtime's own lies
 /// above it): for programs that read at addresses they compute.
-fn title_memory(len: u64, name: &str) -> Result<u64, String> {
+pub(super) fn title_memory(len: u64, name: &str) -> Result<u64, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(rdna::translate::PT_BASE);
     let at = memory_from(NEXT.load(std::sync::atomic::Ordering::Relaxed), len, name)?;
     NEXT.store(at + len.next_multiple_of(mem::PAGE), std::sync::atomic::Ordering::Relaxed);
@@ -1907,3 +1907,6 @@ mod tests {
 #[cfg(all(test, gpu_vulkan, target_os = "linux"))]
 #[path = "open_buffer_extent_test.rs"]
 mod open_buffer_extent_test;
+#[cfg(all(test, gpu_vulkan))]
+#[path = "hole_pieces_test.rs"]
+mod hole_pieces_test;

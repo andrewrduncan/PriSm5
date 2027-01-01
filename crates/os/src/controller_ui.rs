@@ -211,7 +211,7 @@ impl App {
     /// Back from the Controller page's screens.
     pub(crate) fn controller_back(&self) -> Option<Screen> {
         match self.screen {
-            Screen::Controller => Some(Screen::Settings),
+            Screen::Controller => Some(Screen::Home),
             Screen::ComboRecord | Screen::TouchTest => Some(Screen::Controller),
             _ => None,
         }

@@ -389,6 +389,9 @@ pub struct Cp {
     /// The last such request: its EVENT_WRITE event type, 64 ACQUIRE_MEM
     /// (diagnosis: `exec::CPW_FENCES`).
     fence_kind: u8,
+    /// What made `fence_pending` wrote the L2 back (ACQUIRE_MEM's GL2_WB): a label behind it is
+    /// one the title's CPU may read results behind, as RELEASE_MEM's with that action.
+    fence_wb: bool,
     /// SET_PREDICATION state for packets with the predicate bit.
     pred: Option<Pred>,
     /// When the title submitted the command buffer being executed.
@@ -982,22 +985,81 @@ struct Unheld {
     up: HashSet<u64>,
 }
 
+/// A list that goes back to its thread when it is dropped, emptied, for the next `Kept::new`
+/// (`plan_scan`: its lists, grown anew for each run, were 3,500 of the 34,100 blocks a frame that
+/// GTA VI's recording thread asked for).
+struct Kept<T: KeptItem>(Vec<T>);
+
+/// What the lists of a `Kept` hold: each kind has a store of its own on each thread.
+trait KeptItem: Copy + 'static {
+    fn with_store<R>(f: impl FnOnce(&mut Vec<Vec<Self>>) -> R) -> Option<R>;
+}
+
+macro_rules! kept_item {
+    ($($t:ty),*) => {$(
+        impl KeptItem for $t {
+            fn with_store<R>(f: impl FnOnce(&mut Vec<Vec<Self>>) -> R) -> Option<R> {
+                thread_local!(static STORE: std::cell::RefCell<Vec<Vec<$t>>> = const { std::cell::RefCell::new(Vec::new()) });
+                STORE.try_with(|s| f(&mut s.borrow_mut())).ok()
+            }
+        }
+    )*};
+}
+kept_item!(u32, u64, (u64, u64));
+
+impl<T: KeptItem> Kept<T> {
+    /// Lists of a kind a thread keeps, and the longest it keeps.
+    const MOST: usize = 16;
+    const LONGEST: usize = 1 << 14;
+
+    fn new() -> Self {
+        Kept(T::with_store(Vec::pop).flatten().unwrap_or_default())
+    }
+}
+
+impl<T: KeptItem> Drop for Kept<T> {
+    fn drop(&mut self) {
+        let mut v = std::mem::take(&mut self.0);
+        if (1..=Self::LONGEST).contains(&v.capacity()) {
+            v.clear();
+            T::with_store(|s| {
+                if s.len() < Self::MOST {
+                    s.push(v);
+                }
+            });
+        }
+    }
+}
+
+impl<T: KeptItem> std::ops::Deref for Kept<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> {
+        &self.0
+    }
+}
+
+impl<T: KeptItem> std::ops::DerefMut for Kept<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.0
+    }
+}
+
 /// What the planner's scan of a run found (`Cp::plan_scan`): its commands' ends, the
 /// indirect arguments read in it, the label waits it holds (packet, label, 64-bit), those a
 /// write earlier in the run meets, its CP writes (packet, address, bytes), whether it holds
 /// flushes or cache actions, its signature (packet headers), why it ends and where.
 struct PlanScan {
-    ends: Vec<u64>,
+    ends: Kept<u64>,
     /// The commands' packets.
-    ats: Vec<u64>,
+    ats: Kept<u64>,
     /// The draws of each command: a multi-draw's records (its count where memory holds that is
     /// not read here: 1).
-    draws: Vec<u32>,
+    draws: Kept<u32>,
     /// The program of each command: a draw's pixel and vertex shader, a dispatch's.
-    progs: Vec<u64>,
+    progs: Kept<u64>,
     /// `args` has counts or dispatch arguments, which the CPU reads.
     cpu_args: bool,
-    args: Vec<(u64, u64)>,
+    args: Kept<(u64, u64)>,
     passed: Vec<(u64, u64, bool)>,
     /// The run's timestamps (`RUN_PASS_TS`): addresses.
     stamps: Vec<u64>,
@@ -2168,7 +2230,7 @@ impl Fetched {
 /// Last GPU write to each label-sized address: (queue, value, packet address)
 /// for wait diagnostics.
 /// (and the exact address written: two 4-byte labels share a slot).
-static LAST_WRITE: parking_lot::Mutex<Option<super::fx::Map<u64, (String, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+static LAST_WRITE: parking_lot::Mutex<Option<super::fx::Map<u64, (&'static str, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
 
 /// Recent CP writes to each polled label (time, value), newest last: a
 /// queue that reaches a WAIT_REG_MEM late still sees the writes made after
@@ -2471,6 +2533,30 @@ pub fn cpw_since(addr: u64, after: u64) -> Option<(u64, u64, String, u64, u32)> 
     (e.0 > after).then(|| (e.0, e.1, e.2.to_string(), e.3, e.4))
 }
 
+/// The name `name` of a queue or a thread, kept once for the whole session, for the records that
+/// say who did something: a copy of the text for each of them was some 3,200 blocks of 7 bytes a
+/// frame in GTA VI. (A session has a few dozen names.)
+pub(super) fn kept_name(name: &str) -> &'static str {
+    thread_local! {
+        /// Those this thread asked for.
+        static MINE: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    static ALL: parking_lot::Mutex<Vec<&'static str>> = parking_lot::Mutex::new(Vec::new());
+    MINE.with_borrow_mut(|mine| {
+        if let Some(n) = mine.iter().find(|n| **n == name) {
+            return *n;
+        }
+        let mut all = ALL.lock();
+        let kept = all.iter().find(|n| **n == name).copied().unwrap_or_else(|| {
+            let n: &'static str = Box::leak(name.into());
+            all.push(n);
+            n
+        });
+        mine.push(kept);
+        kept
+    })
+}
+
 fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
     super::homes::cpu_written(addr, 8);
     record_label_write(addr, value);
@@ -2481,7 +2567,7 @@ fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
         if m.len() > 1 << 16 {
             m.clear();
         }
-        m.insert(addr & !7, (queue.to_string(), value, at, addr));
+        m.insert(addr & !7, (kept_name(queue), value, at, addr));
     }
     latch_waits(addr & !7, 8);
     audit_label(addr, || format!("{queue} CPU write note {value:#x} packet {at:#x}"));
@@ -2738,7 +2824,7 @@ pub(super) fn gpu_label_written(queue: &str, addr: u64, value: u64, bytes: u8) {
 /// (or by shader work).
 struct LabelEvent {
     us: u64,
-    queue: String,
+    queue: &'static str,
     /// W = CP write, I = wait satisfied at once, S = wait blocks, E = wait
     /// satisfied, L = wait satisfied by a latched CP write.
     kind: u8,
@@ -2776,7 +2862,7 @@ const WAITED_AGE: Duration = Duration::from_secs(120);
 // (Neither waited on nor written for that long.)
 
 /// A CP of ours waits on the label at `a` (8-byte aligned).
-fn note_waited(a: u64) {
+pub(super) fn note_waited(a: u64) {
     let now = Instant::now();
     let mut g = WAITED.lock();
     let m = g.get_or_insert_with(Default::default);
@@ -2999,7 +3085,7 @@ fn label_event(queue: &str, kind: u8, addr: u64, value: u64, reference: u64, pac
     if g.len() >= LABEL_LOG_CAP {
         g.pop_front();
     }
-    g.push_back(LabelEvent { us, queue: queue.to_string(), kind, addr: a, value, reference, packet, sub: CUR_SUB.with(|c| c.get()) });
+    g.push_back(LabelEvent { us, queue: kept_name(queue), kind, addr: a, value, reference, packet, sub: CUR_SUB.with(|c| c.get()) });
 }
 
 /// The last `n` events of the label log, oldest first (control `labels <n>`: the queues'
@@ -3775,11 +3861,11 @@ pub fn last_write_info(addr: u64) -> Option<String> {
 }
 
 fn last_write(addr: u64) -> Option<(String, u64, u64)> {
-    LAST_WRITE.lock().as_ref()?.get(&(addr & !7)).map(|(q, v, pk, _)| (q.clone(), *v, *pk))
+    LAST_WRITE.lock().as_ref()?.get(&(addr & !7)).map(|(q, v, pk, _)| (q.to_string(), *v, *pk))
 }
 
 /// `last_write` with the exact address written.
-fn last_write_at(addr: u64) -> Option<(String, u64, u64, u64)> {
+fn last_write_at(addr: u64) -> Option<(&'static str, u64, u64, u64)> {
     LAST_WRITE.lock().as_ref()?.get(&(addr & !7)).cloned()
 }
 
@@ -3907,6 +3993,7 @@ impl Cp {
             fe2_view: (super::fe2::wanted() && super::fe2::views_on() && (compute || super::fe2::gfx_views())).then(|| super::fe2::view_cell(name)),
             fence_pending: false,
             fence_kind: 0,
+            fence_wb: false,
             pred: None,
             submitted_at: None,
             sub_index: 0,
@@ -4584,7 +4671,7 @@ impl Cp {
         self.fence_pending = false;
         // (Its queue's write, as `gpu_cp_write` notes the main command
         // processor's.)
-        let queue = self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0).to_string();
+        let queue = kept_name(self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0));
         let mut g = LAST_WRITE.lock();
         let m = g.get_or_insert_with(Default::default);
         if m.len() > 1 << 16 {
@@ -5019,15 +5106,15 @@ impl Cp {
     /// shorter, or not be split at all.
     fn plan_scan(&mut self, f: &Fetched, from: u64, end: u64, max: usize) -> PlanScan {
         // The run's commands, its end and the indirect arguments read in it.
-        let mut ends: Vec<u64> = Vec::new();
-        let mut ats: Vec<u64> = Vec::new();
-        let mut draws: Vec<u32> = Vec::new();
+        let mut ends: Kept<u64> = Kept::new();
+        let mut ats: Kept<u64> = Kept::new();
+        let mut draws: Kept<u32> = Kept::new();
         // (Its programs, followed through the register writes: pixel, vertex, compute.)
-        let mut progs: Vec<u64> = Vec::new();
+        let mut progs: Kept<u64> = Kept::new();
         let (by_program, large_own) = (super::tune::cost_by_program(), super::tune::large_packet_costs());
         const PROGS: [u32; 3] = [0x008, 0x0C8, 0x20C];
         let mut prog = PROGS.map(|r| self.reg(Space::Sh, r));
-        let mut args: Vec<(u64, u64)> = Vec::new();
+        let mut args: Kept<(u64, u64)> = Kept::new();
         // (A count or a dispatch among them: the CPU reads those.)
         let mut cpu_args = false;
         let (mut draw_base, mut disp_base) = (self.draw_indirect_base, self.dispatch_indirect_base);
@@ -5053,7 +5140,7 @@ impl Cp {
         let mut cwrites: Vec<(u64, u64, u8)> = Vec::new();
         let mut cp_writes: Vec<(u64, u64, u64)> = Vec::new();
         // (The labels it writes: `RUN_PASS_LABEL`.)
-        let mut labels: Vec<u64> = Vec::new();
+        let mut labels: Kept<u64> = Kept::new();
         // `gfx_handshakes` (not for work held past a wait or a run): the plain labels the run
         // writes with their last values and sizes, the events and acquires it holds, and
         // whether it holds a dispatch (whose work may write a later draw's arguments).
@@ -5626,7 +5713,7 @@ impl Cp {
         if !args.is_empty() && !super::tune::plan_fast() {
             args.sort_unstable();
             let mut merged: Vec<(u64, u64)> = Vec::new();
-            for (a, n) in args {
+            for &(a, n) in args.iter() {
                 match merged.last_mut() {
                     Some(m) if a <= m.0 + m.1 + 4096 => m.1 = m.1.max(a + n - m.0),
                     _ => merged.push((a, n)),
@@ -5642,7 +5729,7 @@ impl Cp {
             // array), then the few ranges left are sorted and merged; the
             // same ranges as sorting them all (gaps of up to 4 KiB closed).
             let mut open: Vec<(u64, u64)> = Vec::new();
-            for (a, n) in args {
+            for &(a, n) in args.iter() {
                 let e = a + n;
                 match open.iter_mut().rev().take(8).find(|r| a <= r.1 + 4096 && e + 4096 >= r.0) {
                     Some(r) => {
@@ -7386,7 +7473,7 @@ impl Cp {
         if m.len() > 1 << 16 {
             m.clear();
         }
-        m.insert(a & !7, (self.name.clone(), label.map(|l| l.0).unwrap_or(first), self.cur_packet, a));
+        m.insert(a & !7, (kept_name(&self.name), label.map(|l| l.0).unwrap_or(first), self.cur_packet, a));
         true
     }
 
@@ -9422,6 +9509,9 @@ impl Cp {
             // after earlier work: GPU work is already ordered by barriers, so
             // only a following CP memory write has to wait (see `fence`).
             Op::Sync(sync) => {
+                // (Of the packets since the last CP write, any one.)
+                let wb = matches!(sync, IrSync::Acquire { words } if words.count > IrSync::GCR_WORD && p(words.first as u64 + IrSync::GCR_WORD as u64) & IrSync::GCR_GL2_WB != 0);
+                self.fence_wb = wb || (self.fence_pending && self.fence_wb);
                 self.fence_pending = true;
                 self.fence_kind = match sync {
                     IrSync::Event { event, counters } => {
@@ -10264,7 +10354,16 @@ impl Cp {
                 };
                 // Without address increment only the last value stays.
                 let gpu_vals = if no_incr { vec![*vals.last().unwrap()] } else { vals.clone() };
-                if self.gpu_cp_write(a, &gpu_vals, label, false) {
+                // (A label behind a flush that wrote the L2 back: `Exec::label_for_cpu`.)
+                let behind = label.is_some() && self.fence_pending && self.fence_wb;
+                if let Some(e) = self.exec.as_mut() {
+                    e.label_for_cpu = behind as u8;
+                }
+                let done = self.gpu_cp_write(a, &gpu_vals, label, false);
+                if let Some(e) = self.exec.as_mut() {
+                    e.label_for_cpu = 0;
+                }
+                if done {
                     if let Some(e) = self.exec.as_mut().filter(|_| self.held.is_none()) {
                         e.forward_cp_write(a, gpu_vals);
                     }
@@ -10643,7 +10742,7 @@ impl Cp {
         }
         super::replay::note_cp_write(a, bytes as u64);
         if self.held.is_none() {
-            let queue = self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0).to_string();
+            let queue = kept_name(self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0));
             LAST_WRITE.lock().get_or_insert_with(Default::default).insert(a & !7, (queue, v, self.cur_packet, a));
         }
         true
@@ -10687,15 +10786,16 @@ impl Cp {
             crate::error!("gpu[{}]: RELEASE_MEM to {a:#x} outside guest memory", self.name);
             return;
         }
-        let (name, at) = (self.name.clone(), self.cur_packet);
+        let (name, at) = (kept_name(&self.name), self.cur_packet);
         if matches!(data_sel, 1 | 2) && (int_sel == 0 || int_sel == 3) {
-            let (vals, label) = if data_sel == 1 { (vec![data as u32], (data & 0xFFFF_FFFF, 4u8)) } else { (vec![data as u32, (data >> 32) as u32], (data, 8u8)) };
+            let vals = [data as u32, (data >> 32) as u32];
+            let (vals, label) = if data_sel == 1 { (&vals[..1], (data & 0xFFFF_FFFF, 4u8)) } else { (&vals[..], (data, 8u8)) };
             if let Some(e) = self.exec.as_mut() {
-                e.label_for_cpu = r.writes_l2_back();
+                e.label_for_cpu = if r.writes_l2_back() { 2 } else { 0 };
             }
-            let done = self.gpu_cp_write(a, &vals, Some(label), true);
+            let done = self.gpu_cp_write(a, vals, Some(label), true);
             if let Some(e) = self.exec.as_mut() {
-                e.label_for_cpu = false;
+                e.label_for_cpu = 0;
             }
             if done {
                 return;
@@ -10738,7 +10838,7 @@ impl Cp {
                             2 => unsafe { wr64(a, data) },
                             _ => unsafe { wr64(a, gpu_clock()) },
                         }
-                        note_write(&name, a, data, at);
+                        note_write(name, a, data, at);
                     }
                     if let Some(item) = raise {
                         item.reached();
@@ -11738,6 +11838,111 @@ mod dev_clock_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A scan's list is used again by its thread, emptied; a very long one is not kept.
+    #[test]
+    fn a_scans_lists_are_used_again() {
+        use super::Kept;
+        std::thread::spawn(|| {
+            let mut a: Kept<u64> = Kept::new();
+            a.extend(0..100);
+            let at = a.as_ptr();
+            drop(a);
+            let (a, b): (Kept<u64>, Kept<u64>) = (Kept::new(), Kept::new());
+            assert_eq!((a.as_ptr(), a.len(), b.capacity()), (at, 0, 0));
+            drop(Kept(vec![0u32; Kept::<u32>::LONGEST + 1]));
+            assert_eq!(Kept::<u32>::new().capacity(), 0);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Race: the five lists of a run's scan, grown anew as before against kept, for runs of 3 to
+    /// 400 commands.
+    #[test]
+    #[ignore = "a race of two ways, for the numbers; no card, no game"]
+    fn race_of_scan_lists() {
+        use super::Kept;
+        const RUNS: [u64; 8] = [3, 12, 40, 7, 130, 20, 400, 5];
+        macro_rules! scan {
+            ($list:ident, $n:expr) => {{
+                let (mut a, mut b, mut c, mut d, mut e): ($list<u64>, $list<u64>, $list<u32>, $list<u64>, $list<(u64, u64)>) = ($list::new(), $list::new(), $list::new(), $list::new(), $list::new());
+                for i in 0..$n {
+                    a.push(i);
+                    b.push(i * 2);
+                    c.push(1);
+                    d.push(i ^ 5);
+                    if i % 4 == 0 {
+                        e.push((i, 20));
+                    }
+                }
+                a.iter().chain(b.iter()).chain(d.iter()).sum::<u64>() + c.iter().map(|&x| x as u64).sum::<u64>() + e.iter().map(|x| x.0 + x.1).sum::<u64>()
+            }};
+        }
+        let mut took = [Vec::new(), Vec::new()];
+        for round in 0..24 {
+            let mut sums = [0u64; 2];
+            for way in if round % 4 == 0 || round % 4 == 3 { [0, 1] } else { [1, 0] } {
+                let t = std::time::Instant::now();
+                for i in 0..40_000 {
+                    let n = std::hint::black_box(RUNS[i % RUNS.len()]);
+                    sums[way] += if way == 0 { scan!(Vec, n) } else { scan!(Kept, n) };
+                }
+                took[way].push(t.elapsed().as_nanos() as f64 / 40_000.0);
+            }
+            assert_eq!(sums[0], sums[1]);
+        }
+        let faster = took[0].iter().zip(&took[1]).filter(|(a, b)| b < a).count();
+        took.iter_mut().for_each(|t| t.sort_by(f64::total_cmp));
+        println!("RACE scan lists, ns a run: grown anew {:.0} ({:.0} to {:.0}) | kept {:.0} ({:.0} to {:.0}) | {faster} of 24", took[0][12], took[0][0], took[0][23], took[1][12], took[1][0], took[1][23]);
+    }
+
+    /// A name is kept once, whichever thread asks, and comes back as it was.
+    #[test]
+    fn a_queues_name_is_kept_once() {
+        let own = String::from("test-kept-acb0x40");
+        let a = super::kept_name(&own);
+        let b = std::thread::spawn(|| super::kept_name("test-kept-acb0x40")).join().unwrap();
+        assert_eq!(a, own);
+        assert!(std::ptr::eq(a, b) && std::ptr::eq(a, super::kept_name(&own)));
+        assert_ne!(super::kept_name("test-kept-acb0x4"), a);
+        assert_eq!(super::kept_name(""), "");
+    }
+
+    /// Race: a queue's name for a record, copied as before against kept once.
+    #[test]
+    #[ignore = "a race of two ways, for the numbers; no card, no game"]
+    fn race_of_copied_and_kept_names() {
+        const N: usize = 4096;
+        let names: Vec<String> = ["gpu-gfx", "gpu-acb0x30", "gpu-acb0x40", "gpu-gfx-par3"].map(String::from).to_vec();
+        // (A list of the last 4,096 records, as the label log is: each new one frees the oldest.)
+        let mut copied: std::collections::VecDeque<String> = (0..N).map(|i| names[i % 4].clone()).collect();
+        let mut kept: std::collections::VecDeque<&'static str> = (0..N).map(|i| super::kept_name(&names[i % 4])).collect();
+        let mut took = [Vec::new(), Vec::new()];
+        for round in 0..24 {
+            for way in if round % 4 == 0 || round % 4 == 3 { [0, 1] } else { [1, 0] } {
+                let t = std::time::Instant::now();
+                for i in 0..200_000 {
+                    // (Mostly one queue, as on its thread.)
+                    let n = std::hint::black_box(&names[if i % 16 == 0 { i / 16 % 4 } else { 0 }]);
+                    if way == 0 {
+                        copied.pop_front();
+                        copied.push_back(n.to_string());
+                    } else {
+                        kept.pop_front();
+                        kept.push_back(super::kept_name(n));
+                    }
+                }
+                took[way].push(t.elapsed().as_nanos() as f64 / 200_000.0);
+            }
+        }
+        assert!(copied.iter().map(String::as_str).eq(kept.iter().copied()), "the records differ");
+        let faster = took[0].iter().zip(&took[1]).filter(|(a, b)| b < a).count();
+        for t in &mut took {
+            t.sort_by(f64::total_cmp);
+        }
+        println!("RACE a record's name: copied {:.1} ns ({:.1} to {:.1}), kept {:.1} ns ({:.1} to {:.1}); kept faster in {faster} of 24", took[0][12], took[0][0], took[0][23], took[1][12], took[1][0], took[1][23]);
+    }
+
     /// An emptied indexed indirect record (no index, its first index past the buffer: GTA's
     /// culling) is dropped at once, counted apart; one that draws inside the buffer is drawn.
     #[test]
@@ -12037,14 +12242,14 @@ mod multi_run_tests {
         // Two multi-draws around a plain draw.
         let end = write(&[multi(0, 4), plain(), multi(100, 3)]);
         let s = scan(end);
-        assert_eq!((s.ends.len(), s.run_end, s.draws), (3, end, vec![4, 1, 3]));
-        assert_eq!(s.args, vec![(records, 80), (records + 100, 60)]);
+        assert_eq!((s.ends.len(), s.run_end, s.draws.to_vec()), (3, end, vec![4, 1, 3]));
+        assert_eq!(*s.args, vec![(records, 80), (records + 100, 60)]);
         assert!(s.cpu_args);
         // A count from memory: waited for with the records it may have; its draws are not known.
         let end = write(&[counted(0, 8), plain()]);
         let s = scan(end);
-        assert_eq!((s.ends.len(), s.draws), (2, vec![1, 1]));
-        assert_eq!(s.args, vec![(count, 4), (records, 160)]);
+        assert_eq!((s.ends.len(), s.draws.to_vec()), (2, vec![1, 1]));
+        assert_eq!(*s.args, vec![(count, 4), (records, 160)]);
     }
 
     /// Plain commands split as ever; a multi-draw's records count where asked, and no chunk is empty.
@@ -12110,7 +12315,7 @@ mod whole_run_tests {
     }
     #[test]
     fn whole_run_excludes_each_ordering_hazard() {
-        let mut s = PlanScan { ends: vec![4, 8], ats: vec![0, 4], draws: vec![1, 1], progs: vec![0, 0], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
+        let mut s = PlanScan { ends: Kept(vec![4, 8]), ats: Kept(vec![0, 4]), draws: Kept(vec![1, 1]), progs: Kept(vec![0, 0]), args: Kept(vec![]), cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
         assert!(s.pure_direct());
         s.args.push((1, 4)); assert!(!s.pure_direct()); s.args.clear();
         s.passed.push((1, 2, false)); assert!(!s.pure_direct()); s.passed.clear();

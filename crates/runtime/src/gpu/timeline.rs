@@ -287,12 +287,14 @@ fn gpu_on(track: &str, begin: u64, end: u64, name: impl FnOnce() -> String) {
     if !on() || end < begin {
         return;
     }
-    let period = super::hal::timestamp_period() as f64;
+    let period = super::hitch::measured_tick_ns();
     let f = freq() as f64;
     let mut g = STATE.lock();
     let Some(s) = g.as_mut() else { return };
     let Some((g0, q0)) = s.cal else { return };
-    let conv = |t: u64| q0 + (t.wrapping_sub(g0) as i64 as f64 * period * f / 1e9) as i64;
+    // (`card_lag`: the card may stamp with another counter than the pair's.)
+    let lag = super::hitch::card_lag();
+    let conv = |t: u64| q0 + ((t.wrapping_sub(g0) as i64).wrapping_add(lag) as f64 * period * f / 1e9) as i64;
     if s.spans.len() < MAX_SPANS {
         s.spans.push(Span { track: track.to_string(), name: name(), t0: conv(begin), t1: conv(end) });
     }

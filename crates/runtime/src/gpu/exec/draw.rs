@@ -4648,6 +4648,20 @@ impl Exec {
         if of_tris.map_or(tri_mesh || fused && mesh_draw, |t| !mesh_draw || t != tri_mesh || merged_lines && vs.tr.spec.fused_back == 0) {
             vs = prep_vs(cp)?;
         }
+        // (Which titles have such draws, and that none of them runs without its triangles: a domain
+        // pass that is no mesh stage gives its geometry half none.)
+        if fused && mesh_draw && shaders::tess_pass() != 0 {
+            static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+            let whole = vs.tr.spec.ngg_mesh;
+            let n = SEEN[whole as usize].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 2 || n.is_power_of_two() {
+                if whole {
+                    crate::info!("gpu[{}]: tessellated draw with a geometry stage, as a mesh stage: vs {:#x} ({n} so far)", self.name, vs.addr);
+                } else {
+                    crate::warn!("gpu[{}]: geometry stage of a tessellated draw without its triangles: vs {:#x} ({n} so far; `DS_TESS_GS`)", self.name, vs.addr);
+                }
+            }
+        }
         if buffer_source.is_some() && vs.tr.spec.ngg_mesh {
             return Err(NEEDS_CPU_ARGS.into());
         }
@@ -5214,6 +5228,10 @@ impl Exec {
                         }
                         images::with(|im| im.join_depth(old, s))?;
                     }
+                    // The same surface with another stencil buffer: its image has room for one.
+                    if (s_test || clear_s) && !self.swap_stencil(s) {
+                        return Err(super::STOPPED.into());
+                    }
                 }
                 let depth = if z_test || s_test || clear_z || clear_s {
                     let s = dsurf.as_ref().unwrap();
@@ -5553,7 +5571,7 @@ impl Exec {
             }
         }
         // Arguments the GPU takes: checked in this batch's prologue.
-        let mesh_group = mesh_group(cp.reg(Space::Uc, 0x25B), mesh_vpp(prim, fused).unwrap_or(1));
+        let mesh_group = shaders::tess_mesh_group(mesh_group(cp.reg(Space::Uc, 0x25B), mesh_vpp(prim, fused).unwrap_or(1)));
         let gpu_args = match a.gpu {
             // (With the draw's record: `draw_triangle_subgroups`.)
             Some(_) if tri_mesh => None,
@@ -6201,7 +6219,10 @@ impl Exec {
                     }
                     None => [index_at[0], index_at[1], base_vertex as u32, a.count, a.first_instance, group | mode | form],
                 };
-                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let mut bytes = [0u8; 24];
+                for (b, w) in bytes.chunks_exact_mut(4).zip(words) {
+                    b.copy_from_slice(&w.to_le_bytes());
+                }
                 // (With pushed bases the shared range, and the bases kept, `super::push_translated_at`.)
                 super::push_translated_at(cmd, layout, hal::ShaderStages::MESH, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
                 match gpu_args {

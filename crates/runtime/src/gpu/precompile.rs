@@ -159,6 +159,11 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
 /// The graphics pipelines draws ran, where a session recorded any (`used::told_graphics`).
 static USED_GFX: Mutex<Option<std::collections::HashSet<GfxRecipe>>> = Mutex::new(None);
 
+/// A complete draw-use record proves this version, independent of inventory/filter switches.
+fn graphics_witnessed(used: Option<&std::collections::HashSet<GfxRecipe>>, recipe: &GfxRecipe) -> bool {
+    used.is_some_and(|used| used.contains(recipe))
+}
+
 /// The compute versions dispatches ran or asked for, each exactly (`used::told_exact`).
 static USED_EXACT: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
 static USED_SPECS:Mutex<Option<HashMap<u64,(bool,Vec<Spec>)>>>=Mutex::new(None);
@@ -675,7 +680,7 @@ fn load() {
                 } else if let Some(r) = line.strip_prefix("G ").and_then(parse_gfx) {
                     if dead.contains(&recipe_digest(&r)) {
                         GFX_DEAD[1].fetch_add(1, Ordering::Relaxed);
-                    } else if !super::tablelearn::serves_here(r.vs_seen.learn) || r.ps_seen.as_ref().is_some_and(|p| !super::tablelearn::serves_here(p.learn)) {
+                    } else if !super::tablelearn::serves_here(r.vs_seen.learn, rdna::translate::Stage::Vertex) || r.ps_seen.as_ref().is_some_and(|p| !super::tablelearn::serves_here(p.learn, rdna::translate::Stage::Fragment)) {
                         // (Made ahead it would be a pipeline no draw asks for.)
                     } else if super::tune::odd_formats() == 1 && (super::shaders::odd_formats(&r.vs_seen.resources) || r.ps_seen.as_ref().is_some_and(|p| super::shaders::odd_formats(&p.resources))) {
                         // (Known, so that a draw making it does not write it again.)
@@ -688,7 +693,7 @@ fn load() {
                 } else if let Some(rest) = line.strip_prefix("W ") {
                     // (As a K line, of a program that waits for data: `exact_line`.)
                     if let Some(Ok((h, _, spec))) = parse_exact(rest) {
-                        if super::shaders::known_waiters() && super::tablelearn::serves_here(spec.learn) && local_ok(spec.cs_local_size) {
+                        if super::shaders::known_waiters() && super::tablelearn::serves_here(spec.learn, spec.stage) && local_ok(spec.cs_local_size) {
                             waiting.entry(h).or_insert_with(|| (rank, Vec::new())).1.push(spec);
                         }
                     }
@@ -700,7 +705,7 @@ fn load() {
                     // preparation is made again), kept under the hash its words give; one
                     // recorded under another counted, a sign that the hasher changed.)
                     match parse_exact(rest) {
-                        Some(Ok((_, _, spec))) if !super::tablelearn::serves_here(spec.learn) => {}
+                        Some(Ok((_, _, spec))) if !super::tablelearn::serves_here(spec.learn, spec.stage) => {}
                         Some(Ok((h, sh, spec))) => {
                             let got = spec_hash_of(&spec);
                             if got != sh {
@@ -717,7 +722,7 @@ fn load() {
                             EXACT_STATS[3].fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                } else if let Some((h, s)) = parse(line).filter(|(_, s)| local_ok(s.local) && super::tablelearn::serves_here(s.learn)) {
+                } else if let Some((h, s)) = parse(line).filter(|(_, s)| local_ok(s.local) && super::tablelearn::serves_here(s.learn, rdna::translate::Stage::Compute)) {
                     let v = &mut m.entry(h).or_insert_with(|| (rank, Vec::new())).1;
                     if !v.contains(&s) {
                         v.push(s);
@@ -1155,10 +1160,14 @@ fn keep_code(addr: u64, h: u64) {
     if STORED_CODES.lock().as_ref().is_some_and(|m| m.contains(&h)) {
         return;
     }
-    let Ok((words, hash)) = super::shaders::program_code(addr) else { return };
-    if hash != h {
-        return;
-    }
+    // (A program linked with the functions it calls has another name than its own words.)
+    let words = match super::shaders::farkept::kept(h) {
+        Some(words) => words,
+        None => match super::shaders::program_code(addr) {
+            Ok((words, hash)) if hash == h => words,
+            _ => return,
+        },
+    };
     let mut rec = Vec::with_capacity(12 + 4 * words.len());
     rec.extend_from_slice(&h.to_le_bytes());
     rec.extend_from_slice(&(words.len() as u32).to_le_bytes());
@@ -1753,7 +1762,10 @@ fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::Prep
         && crate::gpu::hal::caps().mesh_shader
         && ambiguous_mesh_recipe(r.state.topology_class, || code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i))));
     let skipped = std::cell::Cell::new(false);
-    let made = (|| -> Result<Option<bool>, String> {
+    let proven = graphics_witnessed(USED_GFX.lock().as_ref(), &r);
+    // The same provenance rule as compute preparation: a recorded draw's exact stages AND
+    // fixed state are required. This changes the guess classification, never the memory budget.
+    let made = super::admission::preparing(!proven, || -> Result<Option<bool>, String> {
         if mesh {
             skipped.set(true);
             return Err("a point list's vertex program that makes primitives (maybe a mesh stage)".into());
@@ -1818,7 +1830,7 @@ fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::Prep
             GFX_DONE[4].fetch_add(1, Ordering::Relaxed);
         }
         Ok(made)
-    })();
+    });
     #[cfg(gpu_vulkan)]
     if super::pcache::checking_binaries() {
         return if matches!(made,Ok(Some(_)))&&!skipped.get(){Outcome::Hit}else{Outcome::Skipped};
@@ -2389,7 +2401,7 @@ fn run_code_without_list(h: u64) {
                 continue;
             }
             let key=super::shaders::key_for_spec(h,&spec);
-            let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string())));
+            let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, super::shaders::farkept::alone(&code)).ok_or_else(|| "pipeline creation failed".to_string())));
             match r {
                 Ok(true) => {
                     DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -2432,7 +2444,7 @@ fn run_code(h: u64) {
             continue;
         }
         let key=super::shaders::key_for_spec(h,&spec);
-        let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string())));
+        let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, super::shaders::farkept::alone(&code)).ok_or_else(|| "pipeline creation failed".to_string())));
         match r {
             Ok(true) => {
                 DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -2564,14 +2576,30 @@ fn learn(code_hash: u64, spec: &Spec) {
             true
         }
     });
-    if !new {
-        return;
+    if new {
+        STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
+        store_line(&format_line(code_hash, &s));
     }
-    STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
-    store_line(&format_line(code_hash, &s));
+    // (Also where the spec was known: 20 of 1,195 compute programs of a GTA VI store of 2027-01-01
+    // had their specs without their code, which then no start could prepare. Those with far
+    // functions, learned before their code could be kept, `shaders::farkept`.)
     if let Some(a) = LEARN_ADDR.with(|c| c.get()) {
         keep_code(a, code_hash);
     }
+}
+
+/// As in a store that knows a program's specs but not its code.
+#[cfg(test)]
+pub(crate) fn forget_code(h: u64) -> bool {
+    if let Some(m) = STORED_CODES.lock().as_mut() {
+        m.remove(&h);
+    }
+    CODES.lock().as_mut().is_some_and(|m| m.remove(&h).is_some())
+}
+
+#[cfg(test)]
+pub(crate) fn has_code(h: u64) -> bool {
+    CODES.lock().as_ref().is_some_and(|m| m.contains_key(&h))
 }
 
 thread_local! {
@@ -2849,7 +2877,7 @@ fn rebuild_cs(h: u64) -> Option<bool> {
     for spec in specs {
         super::trcache::wait_backlog(32);
         let key=super::shaders::key_for_spec(h,&spec);
-        if let Ok(m) = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(||"pipeline creation failed".to_string()))) {
+        if let Ok(m) = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, super::shaders::farkept::alone(&code)).ok_or_else(||"pipeline creation failed".to_string()))) {
             made = Some(made.unwrap_or(false) | m);
         }
     }
@@ -3444,6 +3472,55 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_provenance_requires_a_complete_checked_draw_record() {
+        use crate::gpu::admission::{deferred, preparing, preparing_guard, SAFE_WORDS};
+        let stage = "4 1 - 0 0 m0/0/0/0/0/0/0/0/0/0/0/0/0/0/0/0 b0/0";
+        let recipe = parse_gfx(&format!("1 2 ; {stage} ; {stage} ; 0 0/0/0/0/0/0/0/0 0/0/0/0/0/0/0/0 0/0/0/0/0/0/0/0 0 2 0 0")).unwrap();
+        let line = format_gfx(&recipe);
+        let body = line.trim_end();
+        let row = format!("U {:016x} {body}\n", fnv64(body.as_bytes()));
+        let used = used::told_graphics(&row);
+        assert!(graphics_witnessed(Some(&used), &recipe));
+        assert!(!graphics_witnessed(None, &recipe));
+        assert!(!graphics_witnessed(Some(&used::told_graphics(&line)), &recipe), "an inventory row is not a use");
+        assert!(!graphics_witnessed(Some(&used::told_graphics(&format!("U 0000000000000000 {body}\n"))), &recipe), "a bad checksum is no proof");
+        for field in 0..6 {
+            let mut other = recipe.clone();
+            match field {
+                0 => other.ps ^= 1,
+                1 => other.vs_seen.resources.push(ResSpec::Sampler),
+                2 => other.ps_seen.as_mut().unwrap().ps_input_addr ^= 1,
+                3 => other.state.fill ^= 160,
+                4 => other.state.colors[0] ^= 1,
+                _ => other.state.masks[0] ^= 1,
+            }
+            assert!(!graphics_witnessed(Some(&used), &other), "field {field}");
+            assert!(preparing(!graphics_witnessed(Some(&used), &other), || preparing_guard(|| deferred(SAFE_WORDS + 1))));
+        }
+        if !crate::gpu::admission::pressure() {
+            assert!(!preparing(!graphics_witnessed(Some(&used), &recipe), || preparing_guard(|| deferred(SAFE_WORDS + 1))));
+        }
+        // The provenance scope must not leak to the next guessed build.
+        assert!(preparing_guard(|| deferred(SAFE_WORDS + 1)));
+    }
+
+    /// Uses the real store's records without running a shader or touching the card.
+    #[test]
+    #[ignore]
+    fn graphics_provenance_of_the_two_deferred_mw4_recipes() {
+        let dir = std::path::PathBuf::from(std::env::var("DS_RECIPE_STORE").expect("store path"));
+        let used = used::told_graphics(&std::fs::read_to_string(dir.join("shader-used.txt")).unwrap());
+        let text = std::fs::read_to_string(dir.join("shader-specs.txt")).unwrap();
+        let recipes: std::collections::HashSet<_> = text.lines().filter_map(|l| l.strip_prefix("G ")).filter_map(parse_gfx)
+            .filter(|r| r.vs == 0x38b741f363439ceb && r.ps == 0xe49aec4031aa1be2).collect();
+        assert_eq!(recipes.len(), 2);
+        for r in &recipes {
+            assert!(graphics_witnessed(Some(&used), r));
+            println!("MW4_GRAPHICS_PROVEN: full recipe {:016x}, fill {}", recipe_digest(r), r.state.fill);
+        }
+    }
 
     /// Lines and triangles take the vertex stage whatever the program could do: their recipes are
     /// made ahead; a point list's of a program that makes primitives stays left out.

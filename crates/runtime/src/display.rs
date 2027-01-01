@@ -1,11 +1,12 @@
-//! Monitors and display modes: the PC tab's Monitor, Resolution and Refresh Rate, exclusive
+//! Monitors and display modes: the panel's Monitor and Refresh Rate, exclusive
 //! fullscreen's mode changes (`gpu::window`, `gpu::vk::present`) and each monitor's HDR
 //! state (Windows' advanced color).
 //!
 //! The choices are kept in display.txt beside pcsettings.txt: `monitor=<GDI device name>`
-//! (empty: the primary monitor), `resolution=<w>x<h>` (empty: the desktop's) and
-//! `refresh=<Hz>` (0: the desktop's rate, or the highest one at another resolution). The
-//! menu's lists are made once, at the start, from the monitors then and the chosen one's modes.
+//! (empty: the primary monitor) and `refresh=<Hz>` (0: the desktop's rate). Exclusive fullscreen
+//! always keeps the desktop's resolution: a `resolution=` line an older version wrote is not read
+//! (the Output resolution setting is gone, and whoever chose one could no longer change it back).
+//! The menu's lists are made once, at the start, from the monitors then and the chosen one's modes.
 
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -54,7 +55,6 @@ pub fn os_hdr_by_surface() -> bool {
 #[derive(Default)]
 struct Choice {
     monitor: String,
-    res: Option<(u32, u32)>,
     hz: u32,
 }
 
@@ -66,7 +66,7 @@ static CHANGED: Mutex<Option<String>> = Mutex::new(None);
 /// The menu's options, made at the start.
 struct Lists {
     monitors: Vec<Monitor>,
-    resolutions: Vec<(u32, u32)>,
+    /// The refresh rates at the desktop's resolution.
     rates: Vec<u32>,
 }
 
@@ -100,16 +100,16 @@ pub fn apply_test_mode() {
     set_mode(&t.device, m);
 }
 
-/// The mode exclusive fullscreen takes on `device`: the chosen resolution and rate matched to
-/// its modes (the nearest rate at that resolution); None keeps the desktop's mode.
+/// The mode exclusive fullscreen takes on `device`: the desktop's resolution at the chosen rate
+/// matched to its modes (the nearest one); None keeps the desktop's mode.
 pub fn wanted_mode(device: &str) -> Option<Mode> {
     if let Some(hz) = test_hz() {
         let desk = registry_mode(device).or_else(|| current_mode(device))?;
         return Some(Mode { w: desk.w, h: desk.h, hz });
     }
-    let (res, hz) = CHOICE.lock().as_ref().map(|c| (c.res, c.hz)).unwrap_or((None, 0));
+    let hz = CHOICE.lock().as_ref().map_or(0, |c| c.hz);
     let desk = registry_mode(device).or_else(|| current_mode(device))?;
-    let (w, h) = res.unwrap_or((desk.w, desk.h));
+    let (w, h) = (desk.w, desk.h);
     let at: Vec<Mode> = modes(device).into_iter().filter(|m| m.w == w && m.h == h).collect();
     if at.is_empty() {
         crate::warn!("display: {w}x{h} is not a mode of {device}: the desktop's mode stays");
@@ -123,10 +123,8 @@ pub fn wanted_mode(device: &str) -> Option<Mode> {
         // (`displayclock`). A variable-refresh screen keeps its own rate: it shows each frame
         // as it comes at any rate.)
         Some(r)
-    } else if (w, h) == (desk.w, desk.h) {
-        Some(desk.hz)
     } else {
-        at.iter().map(|m| m.hz).max()
+        Some(desk.hz)
     }?;
     let m = Mode { w, h, hz: rate };
     (m != desk).then_some(m)
@@ -156,9 +154,8 @@ fn save() {
         let g = CHOICE.lock();
         let c = g.as_ref();
         let monitor = c.map(|c| c.monitor.clone()).unwrap_or_default();
-        let res = c.and_then(|c| c.res).map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
         let hz = c.map_or(0, |c| c.hz);
-        format!("# Display choices (the PC tab's Monitor, Resolution and Refresh Rate); written by the port\nmonitor={monitor}\nresolution={res}\nrefresh={hz}\n")
+        format!("# Display choices (the Monitor and the screen's Refresh Rate); written by PriSm5\nmonitor={monitor}\nrefresh={hz}\n")
     };
     if let Err(e) = std::fs::write(&p, text) {
         crate::warn!("display: write {}: {e}", p.display());
@@ -178,7 +175,6 @@ pub fn init(path: PathBuf) {
             let v = v.trim();
             match k.trim() {
                 "monitor" => c.monitor = v.to_string(),
-                "resolution" => c.res = v.split_once('x').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?))),
                 "refresh" => c.hz = v.parse().unwrap_or(0),
                 _ => {}
             }
@@ -188,12 +184,11 @@ pub fn init(path: PathBuf) {
     *PATH.lock() = Some(path);
     let mons = monitors();
     let t = target();
-    let (mut resolutions, mut rates) = (Vec::new(), Vec::new());
+    let mut rates = Vec::new();
     if let Some(t) = &t {
-        for m in modes(&t.device) {
-            if !resolutions.contains(&(m.w, m.h)) {
-                resolutions.push((m.w, m.h));
-            }
+        let all = modes(&t.device);
+        let desk = registry_mode(&t.device).or_else(|| current_mode(&t.device));
+        for m in all.iter().filter(|m| desk.is_none_or(|d| (m.w, m.h) == (d.w, d.h))) {
             if !rates.contains(&m.hz) {
                 rates.push(m.hz);
             }
@@ -208,11 +203,11 @@ pub fn init(path: PathBuf) {
             cur.map_or(0, |m| m.w),
             cur.map_or(0, |m| m.h),
             cur.map_or(0, |m| m.hz),
-            resolutions.len(),
+            all.len(),
             if t.hdr_on { format!("on (SDR white {:.0} nits)", t.sdr_white_nits) } else if t.hdr_supported { "off (supported)".into() } else { "not supported".into() }
         );
     }
-    let _ = LISTS.set(Lists { monitors: mons, resolutions, rates });
+    let _ = LISTS.set(Lists { monitors: mons, rates });
 }
 
 fn lists() -> Option<&'static Lists> {
@@ -237,12 +232,7 @@ pub fn monitor_options() -> Vec<String> {
     l.iter().enumerate().map(|(i, m)| short(&format!("{}: {}", i + 1, m.name), 15)).collect()
 }
 
-/// The Resolution list's options: the desktop's, then the start monitor's resolutions.
-pub fn resolution_options() -> Vec<String> {
-    std::iter::once("Desktop".to_string()).chain(lists().map(|l| l.resolutions.as_slice()).unwrap_or(&[]).iter().map(|(w, h)| format!("{w} x {h}"))).collect()
-}
-
-/// The Refresh Rate list's options: the desktop's (or the highest), then the rates.
+/// The Refresh Rate list's options: the desktop's, then the rates at the desktop's resolution.
 pub fn refresh_options() -> Vec<String> {
     std::iter::once("Automatic".to_string()).chain(lists().map(|l| l.rates.as_slice()).unwrap_or(&[]).iter().map(|hz| format!("{hz} Hz"))).collect()
 }
@@ -252,12 +242,6 @@ pub fn monitor_index() -> u32 {
     let Some(l) = lists() else { return 0 };
     let want = CHOICE.lock().as_ref().map(|c| c.monitor.clone()).unwrap_or_default();
     l.monitors.iter().position(|m| !want.is_empty() && m.device.eq_ignore_ascii_case(&want)).or_else(|| l.monitors.iter().position(|m| m.primary)).unwrap_or(0) as u32
-}
-
-pub fn resolution_index() -> u32 {
-    let Some(l) = lists() else { return 0 };
-    let res = CHOICE.lock().as_ref().and_then(|c| c.res);
-    res.and_then(|r| l.resolutions.iter().position(|&x| x == r)).map_or(0, |i| i as u32 + 1)
 }
 
 pub fn refresh_index() -> u32 {
@@ -277,15 +261,6 @@ pub fn set_monitor_index(i: u32) {
     }
     save();
     crate::info!("display: monitor {} ({})", m.name, m.device);
-    crate::gpu::window::reapply_mode();
-}
-
-pub fn set_resolution_index(i: u32) {
-    let res = if i == 0 { None } else { lists().and_then(|l| l.resolutions.get(i as usize - 1).copied()) };
-    if let Some(c) = CHOICE.lock().as_mut() {
-        c.res = res;
-    }
-    save();
     crate::gpu::window::reapply_mode();
 }
 

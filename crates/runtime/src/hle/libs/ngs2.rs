@@ -16,6 +16,7 @@ const ERR_INVALID_OUT_ADDRESS: i32 = 0x804A_0053u32 as i32;
 const ERR_INVALID_BUFFER_INFO: i32 = 0x804A_0207u32 as i32;
 const ERR_INVALID_SYSTEM_HANDLE: i32 = 0x804A_0230u32 as i32;
 const ERR_INVALID_RACK_HANDLE: i32 = 0x804A_0261u32 as i32;
+const ERR_INVALID_WAVEFORM_DATA: i32 = 0x804A_0408u32 as i32;
 const ERR_INVALID_VOICE_HANDLE: i32 = 0x804A_0300u32 as i32;
 const ERR_INVALID_PAN_UNIT_ANGLE: i32 = 0x804A_8450u32 as i32;
 const ERR_INVALID_PAN_SPEAKER: i32 = 0x804A_8451u32 as i32;
@@ -512,6 +513,33 @@ sysv! {
         stub_log("sceNgs2CalcWaveformBlock (not worked out here: an empty block)", 0);
         0
     }
+    /// A sound file in memory: its format, its samples' place and the blocks to play
+    /// (ngs2_wave.rs). Another kind of file: an error (its number is not checked against the
+    /// console) and a zeroed answer, no blocks.
+    fn sceNgs2ParseWaveformData(data: *const u8, size: u64, info: *mut u32) -> i32 {
+        if info.is_null() { return ERR_INVALID_OUT_ADDRESS; }
+        let there = !data.is_null() && guest_readable(data as usize, size as usize);
+        let file: &[u8] = if there { std::slice::from_raw_parts(::platform::guestspace::host(data as u64) as *const u8, size as usize) } else { &[] };
+        let w = super::ngs2_wave::parse(file);
+        static SAID: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+        if SAID[w.is_some() as usize].fetch_add(1, Ordering::Relaxed) < 8 {
+            match &w {
+                Some(w) => crate::info!("ngs2: waveform of {size} bytes: type {:#x}, {} channel(s), {} Hz, {} sample(s), {} block(s)", w[0], w[1], w[2], w[10], w[17]),
+                None => crate::warn!("ngs2: waveform of {size} bytes at {data:p} not understood, its sound is missing; VAG (version, rate, highest predictor) {:x?}; it begins with {:02x?}", super::ngs2_wave::vag(file), &file[..file.len().min(32)]),
+            }
+        }
+        let answer = w.unwrap_or([0; super::ngs2_wave::WORDS]);
+        std::ptr::copy_nonoverlapping(answer.as_ptr() as *const u8, ::platform::guestspace::host(info as u64) as *mut u8, 4 * answer.len());
+        if w.is_some() { 0 } else { ERR_INVALID_WAVEFORM_DATA }
+    }
+    /// The title changes several of a rack's voices at once between these two; here each change
+    /// is taken as it comes, so a grain rendered meanwhile may hear some of them a grain early.
+    fn sceNgs2RackLock(rack: u64) -> i32 {
+        if OBJECTS.lock().is_rack(rack) { 0 } else { ERR_INVALID_RACK_HANDLE }
+    }
+    fn sceNgs2RackUnlock(rack: u64) -> i32 {
+        if OBJECTS.lock().is_rack(rack) { 0 } else { ERR_INVALID_RACK_HANDLE }
+    }
     fn sceNgs2ReportRegisterHandler(kind: u32, handler: u64, user: u64, out: *mut u64) -> i32 {
         if !out.is_null() { *out = 0x4E47_0000_0001 + kind as u64; }
         0
@@ -637,7 +665,7 @@ pub fn register(r: &mut Registry) {
         sceNgs2RackDestroy, sceNgs2RackGetVoiceHandle, sceNgs2VoiceControl, sceNgs2VoiceRunCommands, sceNgs2VoiceGetState,
         sceNgs2VoiceGetPortInfo, sceNgs2CalcWaveformBlock, sceNgs2ReportRegisterHandler,
         sceNgs2VoiceGetStateFlags, sceNgs2SystemResetOption, sceNgs2PanInit, sceNgs2PanGetVolumeMatrix,
-        sceNgs2SystemSetGrainSamples, sceNgs2SystemSetSampleRate,
+        sceNgs2SystemSetGrainSamples, sceNgs2SystemSetSampleRate, sceNgs2ParseWaveformData, sceNgs2RackLock, sceNgs2RackUnlock,
     ]);
 }
 
@@ -846,6 +874,18 @@ mod tests {
         assert_eq!(pan_check(&w, 2, 3), ERR_INVALID_PAN_MATRIX_FORMAT);
         assert_eq!(pan_check(&w, 9, 2), ERR_INVALID_NUM_CHANNELS);
         assert_eq!(pan_check(&w, 2, 8), 0);
+    }
+
+    #[test]
+    fn racks_lock_by_their_handle_and_an_unknown_file_gives_no_blocks() {
+        let mut info = [0xFFFF_FFFFu32; super::super::ngs2_wave::WORDS + 1];
+        unsafe {
+            assert_eq!(sceNgs2RackLock(0), ERR_INVALID_RACK_HANDLE);
+            assert_eq!(sceNgs2RackUnlock(0), ERR_INVALID_RACK_HANDLE);
+            assert_eq!(sceNgs2ParseWaveformData(std::ptr::null(), 16, info.as_mut_ptr()), ERR_INVALID_WAVEFORM_DATA);
+        }
+        assert!(info[..58].iter().all(|&w| w == 0));
+        assert_eq!(info[58], 0xFFFF_FFFF, "232 bytes, no more");
     }
 
     #[test]

@@ -763,7 +763,7 @@ mod tests {
             assert!(out.status.success(), "{said}");
             assert!(said.contains("SKIP held pages") || said.contains("held pages: all parts done"), "the test did not run: {said}");
             if said.contains("SKIP held pages") {
-                eprintln!("NOT TESTED, held pages: this place forbids the async write watch (userfaultfd)");
+                crate::platform::write_watch::not_tested("held pages");
             }
             return;
         }

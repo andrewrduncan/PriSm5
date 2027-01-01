@@ -26,6 +26,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 mod journal;
+mod unfinished;
+pub(crate) use unfinished::end as end_entries;
+pub(crate) use unfinished::failed as failed_entries;
+#[cfg(unix)]
+pub(crate) use unfinished::asked_to_end as asked_to_end_entries;
 pub(crate) use journal::{EntryState, entry_states, note_entry, attempt_append, attempt_rows};
 pub(super) use journal::append as append_record;
 pub(crate) use journal::SuccessBatch;

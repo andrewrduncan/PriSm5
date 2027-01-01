@@ -221,11 +221,11 @@ pub fn partials_dead(code: &[Inst], s: &Section) -> bool {
 }
 
 /// A bounded merge of independent per-lane lists: replacing MinU by this lane's head only
-/// removes waiting iterations. This deliberately accepts one counted, straight-body loop form;
+/// removes waiting iterations. It accepts counted lists and four-register sentinel lists;
 /// unknown control, shared effects, escaping minima and partial input masks are refused.
 /// The caller still needs `partials_dead` and the result's SCC check.
 pub fn minimum_walks_list(code: &[Inst], s: &Section) -> bool {
-    list_walk(code, s).is_some()
+    list_walk(code, s).is_some() || sentinel_walk(code, s).is_some()
 }
 
 /// Fixed scalar writes only, for scratch liveness (a possible indexed/conditional write is no kill).
@@ -486,6 +486,183 @@ fn list_walk(code: &[Inst], s: &Section) -> Option<()> {
         live.retain(|r| !defs.contains(r));
     }
     walk_dead_after(code, done + 1, &scratch, wave64).then_some(())
+}
+
+/// A fixed four-element register list. The loop discards all occurrences of its minimum,
+/// and the selected lanes execute an independent straight body. At most four bodies run per
+/// lane; a wave minimum only schedules those bodies, it cannot change their local order.
+fn sentinel_walk(code: &[Inst], s: &Section) -> Option<()> {
+    if s.op != RedOp::MinU || s.widen >= s.input || s.input >= s.result || s.result + 2 >= code.len() { return None; }
+    let wide = code.get(s.widen)?.base_name()?.ends_with("b64");
+    let words = if wide { 2 } else { 1 };
+    let pair = |r: u16| (r..r + words).collect::<Vec<_>>();
+    let mask = |n: &str| format!("s_{n}_b{}", if wide { 64 } else { 32 });
+    let wait = |i: &Inst| i.base_name().is_some_and(|n| n == "s_nop" || n.starts_with("s_waitcnt"));
+    let plain = |i: &Inst| match i.ext {
+        Ext::None => i.enc != Enc::Vop3 || i.vop3_abs() == 0 && i.vop3_neg() == 0 && !i.vop3_clamp() && i.vop3_omod() == 0 && i.vop3_opsel() == 0,
+        Ext::Sdwa(d) => crate::bits(d, 16, 3) == 6 && crate::bits(d, 24, 3) == 6
+            && d & ((7 << 19) | (7 << 27) | (1 << 31)) == 0
+            && (i.enc == Enc::Vopc || crate::bits(d, 8, 3) == 6 && d & (7 << 13) == 0),
+        _ => false,
+    };
+    let cmp = |i: &Inst, name: &str| -> Option<(u16, u16, u16)> {
+        if i.base_name()? != name || !plain(i) { return None; }
+        let dst = if i.enc == Enc::Vopc { i.sdwa_sdst().unwrap_or(OP_VCC_LO) }
+            else if i.enc == Enc::Vop3 { i.vdst() } else { return None };
+        if dst >= 104 && dst != OP_VCC_LO || dst + words > 104 && dst < 104 { return None; }
+        Some((dst, sdwa_scalars(i)[0].unwrap_or(i.src(0)), sdwa_scalars(i)[1].unwrap_or(i.src(1))))
+    };
+    // First reject mutable global payloads, as for the counted walk. A waiting lane may load
+    // its value later, so immutability is required for every memory read of the body.
+    if code.iter().any(|i| matches!(i.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Global | Enc::Flat | Enc::Mimg | Enc::Smem)
+        && i.base_name().is_none_or(|n| n.contains("store") || n.contains("atomic"))) { return None; }
+    let header = s.widen.checked_sub(11)?;
+    let mut heads = Vec::new();
+    let mut predicates = crate::HashMap::default();
+    for i in &code[header..header + 4] {
+        let (dst, a, b) = cmp(i, "v_cmp_lg_u32")?;
+        let v = if const_value(i, a) == Some(u32::MAX) { b.checked_sub(OP_VGPR0)? }
+            else if const_value(i, b) == Some(u32::MAX) { a.checked_sub(OP_VGPR0)? } else { return None };
+        if v > 255 || heads.contains(&v) || pair(dst).iter().any(|r| predicates.contains_key(r)) { return None; }
+        heads.push(v);
+        for r in pair(dst) { predicates.insert(r, 1u8 << (heads.len() - 1)); }
+    }
+    for i in &code[header + 4..header + 7] {
+        if i.base_name()? != mask("or") || i.sdst() >= 104 && i.sdst() != OP_VCC_LO || i.sdst() < 104 && i.sdst() + words > 104 { return None; }
+        let (a, b) = (*predicates.get(&i.ssrc0())?, *predicates.get(&i.ssrc1())?);
+        if pair(i.ssrc0()).iter().any(|r| predicates.get(r) != Some(&a)) || pair(i.ssrc1()).iter().any(|r| predicates.get(r) != Some(&b)) { return None; }
+        let set = a | b;
+        for r in pair(i.sdst()) { predicates.insert(r, set); }
+    }
+    let set = &code[header + 7];
+    if set.base_name()? != mask("mov") || set.sdst() != OP_EXEC_LO || predicates.get(&set.ssrc0()) != Some(&15) { return None; }
+    let active = set.ssrc0();
+    if active >= 104 || code[header + 8].base_name()? != "s_cbranch_execz" { return None; }
+    let done_pc = code[header + 8].branch_target()?;
+    let done = code.binary_search_by_key(&done_pc, |i| i.pc).ok()?;
+    // Local minimum: two ordinary unsigned minima account for all four values, once each.
+    let a = &code[header + 9]; let b = &code[header + 10];
+    if a.base_name()? != "v_min_u32" || a.enc != Enc::Vop2 || !plain(a)
+        || b.base_name()? != "v_min3_u32" || b.enc != Enc::Vop3 || !plain(b) { return None; }
+    let mut inputs = Vec::new();
+    for r in [a.src(0), a.src(1)] { inputs.push(r.checked_sub(OP_VGPR0)?); }
+    let mut temporary = 0;
+    for r in [b.src(0), b.src(1), b.src(2)] {
+        if r == OP_VGPR0 + a.vdst() { temporary += 1; } else { inputs.push(r.checked_sub(OP_VGPR0)?); }
+    }
+    inputs.sort_unstable(); let mut expected = heads.clone(); expected.sort_unstable();
+    let head = b.vdst();
+    if temporary != 1 || inputs != expected || heads.contains(&a.vdst()) || heads.contains(&head)
+        || heads.iter().chain([head].iter()).any(|v| s.vgprs.contains(v)) { return None; }
+    if widens(code, s.widen, wide)? != OP_VCC_LO || code[s.widen].ssrc0() != active { return None; }
+    let input = &code[s.input];
+    if input.src(1) != OP_VGPR0 + head || (if input.enc == Enc::Vop2 { OP_VCC_LO } else { input.src(2) }) != OP_VCC_LO { return None; }
+    for k in s.widen + 1..s.result {
+        let i = &code[k];
+        let restore = i.base_name() == Some(mask("mov").as_str()) && i.sdst() == OP_EXEC_LO && i.ssrc0() == OP_VCC_LO;
+        if !s.steps.contains(&k) && !restore && !wait(i) { return None; }
+    }
+    let gate = &code[s.result + 1];
+    if gate.base_name()? != "v_cmpx_eq_u32" || gate.enc != Enc::Vopc || !plain(gate)
+        || gate.src(0) != s.dst || gate.src(1) != OP_VGPR0 + head { return None; }
+    let skip = &code[s.result + 2];
+    if skip.base_name()? != "s_cbranch_execz" { return None; }
+    let latch = code.binary_search_by_key(&skip.branch_target()?, |i| i.pc).ok()?;
+    if latch + 2 != done || latch <= s.result + 3 { return None; }
+    let lm = &code[latch];
+    if lm.base_name()? != mask("mov") || lm.sdst() != OP_EXEC_LO || lm.ssrc0() != active
+        || code[latch + 1].base_name()? != "s_branch" || code[latch + 1].branch_target()? != code[header].pc { return None; }
+    // An outer mask is restored before any vector instruction or control after the loop.
+    let restore = (done..code.len().min(done + 4)).find(|&k| code[k].base_name() == Some(mask("mov").as_str()) && code[k].sdst() == OP_EXEC_LO)?;
+    if code[done..restore].iter().any(|i| !wait(i) && i.enc != Enc::Smem) { return None; }
+    let outer = code[restore].ssrc0();
+    if outer >= 104 || pair(active).iter().any(|r| pair(outer).contains(r)) || !equals_exec(code, header, outer, wide) { return None; }
+    if code[header..done].iter().any(|i| pair(outer).iter().any(|r| walk_sdefs(i, wide).contains(r))) { return None; }
+    let protected: Vec<_> = pair(active).into_iter().chain(pair(outer)).collect();
+    if pair(OP_VCC_LO).iter().any(|r| protected.contains(r)) || protected.contains(&s.dst) { return None; }
+    for (k, i) in code.iter().enumerate() {
+        if k < header || k >= done {
+            if i.branch_target().is_some_and(|pc| code[header].pc <= pc && pc < done_pc)
+                || i.base_name().is_some_and(|n| n.contains("setpc") || n.contains("swappc")) { return None; }
+        }
+    }
+    let body = &code[s.result + 3..latch];
+    let mut scratch: Vec<_> = body.iter().flat_map(|i| walk_sdefs(i, wide)).chain(s.sgprs.iter().copied()).chain([s.dst, crate::OP_SCC]).collect();
+    scratch.sort_unstable(); scratch.dedup();
+    let mut undefined = scratch.clone(); undefined.retain(|r| *r != s.dst && !pair(OP_VCC_LO).contains(r));
+    let mut candidates = vec![s.dst];
+    let mut masks = crate::HashMap::default();
+    // Incoming EXEC/predicate words describe other lanes as well. Until replaced in this
+    // body they are neither private data nor an equality selector for one of its four IDs.
+    let mut old_masks: Vec<_> = predicates.keys().copied().chain(protected.iter().copied())
+        .chain(pair(OP_EXEC_LO)).chain(pair(OP_VCC_LO)).filter(|r| *r != s.dst).collect();
+    let mut consumed = Vec::new();
+    let mut partials = s.vgprs.clone();
+    for i in body {
+        let n = i.base_name()?;
+        let explicit_mask_read = |r: u16| match i.enc {
+            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc => {
+                (0..valu_sources(i)).any(|k| i.src(k) == r) || sdwa_scalars(i).into_iter().flatten().any(|s| s == r)
+                    || i.enc == Enc::Vop2 && (n == "v_cndmask_b32" || n.contains("_co_ci") || n.contains("addc") || n.contains("subb")) && pair(OP_VCC_LO).contains(&r)
+            }
+            _ => walk_sreads(i, r),
+        };
+        if old_masks.iter().any(|&r| explicit_mask_read(r)) { return None; }
+        if undefined.iter().any(|&r| walk_sreads(i, r)) || partials.iter().any(|&v| reads_vgpr(i, v)) { return None; }
+        if i.branch_target().is_some() || writes_by_index(i) || reads_by_index(i) || !matches!(i.ext, Ext::None | Ext::Sdwa(_))
+            || n.starts_with("v_cmpx") || n.starts_with("v_interp") || n.contains("lane") || n.contains("perm") || n.contains("barrier") || n.contains("sendmsg")
+            || n.contains("atomic") || n.contains("store") || n.contains("write") || n.contains("swap") || n.contains("setpc") || n.contains("swappc")
+            || n.contains("setreg") || n.contains("getreg") || n.contains("mbcnt") || n.contains("cmov") || n.contains("movrel") { return None; }
+        if !matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc | Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Smem | Enc::Sopp)
+            || i.enc == Enc::Sopp && !wait(i)
+            || i.enc == Enc::Smem && !(n.starts_with("s_load_dword") || n.starts_with("s_buffer_load_dword"))
+            || i.enc == Enc::Sopc && !n.starts_with("s_cmp_") { return None; }
+        let defs = walk_sdefs(i, wide);
+        if defs.iter().any(|&r| r >= 104 && !pair(OP_VCC_LO).contains(&r) && r != crate::OP_SCC) { return None; }
+        if matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk) && defs.is_empty()
+            || protected.iter().any(|&r| defs.contains(&r)) || defs.contains(&OP_EXEC_LO) || defs.contains(&(OP_EXEC_LO + 1))
+            || reads_special(i, crate::OP_VCCZ) || reads_special(i, crate::OP_EXECZ) { return None; }
+        let equality = cmp(i, "v_cmp_eq_u32").and_then(|(dst, a, b)| {
+            [(a,b), (b,a)].into_iter().find_map(|(a,b)| (a == s.dst && candidates.contains(&a)).then(|| b.checked_sub(OP_VGPR0)).flatten().filter(|v| heads.contains(v)).map(|v| (dst,v)))
+        });
+        let uses = candidates.iter().any(|&r| walk_sreads(i, r));
+        if uses && equality.is_none() && !matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Smem) { return None; }
+        if uses && equality.is_none() && i.enc != Enc::Smem && defs.is_empty() { return None; }
+        if n == "v_cndmask_b32" {
+            if !plain(i) { return None; }
+            let selector = if i.enc == Enc::Vop2 { OP_VCC_LO } else { i.src(2) };
+            let selected = *masks.get(&selector)?;
+            if pair(selector).iter().any(|r| masks.get(r) != Some(&selected)) { return None; }
+            if heads.contains(&i.vdst()) {
+                if selected != i.vdst() || i.src(0) != OP_VGPR0 + selected || const_value(i, i.src(1)) != Some(u32::MAX) || consumed.contains(&selected) { return None; }
+                consumed.push(selected);
+            }
+        } else if heads.iter().any(|&v| writes_vgpr(i, v)) { return None; }
+        // A predicate's words are selectors only, never raw data or an address.
+        for &r in masks.keys() {
+            if walk_sreads(i, r) {
+                let selector = if i.enc == Enc::Vop2 { OP_VCC_LO } else { i.src(2) };
+                let scalar = sdwa_scalars(i);
+                if n != "v_cndmask_b32" || !pair(selector).contains(&r)
+                    || scalar[0].unwrap_or(i.src(0)) == r || scalar[1].unwrap_or(i.src(1)) == r { return None; }
+            }
+        }
+        undefined.retain(|r| !defs.contains(r));
+        partials.retain(|&v| !vgpr_written(i, v));
+        candidates.retain(|r| !defs.contains(r));
+        if uses && equality.is_none() && i.enc != Enc::Smem { candidates.extend(defs.iter().copied()); }
+        old_masks.retain(|r| !defs.contains(r));
+        masks.retain(|r, _| !defs.contains(r));
+        if let Some((dst, v)) = equality { for r in pair(dst) { masks.insert(r, v); } }
+    }
+    consumed.sort_unstable(); if consumed != expected { return None; }
+    // No previous iteration's scalar scratch may feed the next header or escape the loop.
+    let mut live = scratch.clone();
+    for i in &code[header..=s.result] {
+        if live.iter().any(|&r| walk_sreads(i, r)) { return None; }
+        let defs = walk_sdefs(i, wide); live.retain(|r| !defs.contains(r));
+    }
+    walk_dead_after(code, done, &scratch, wide).then_some(())
 }
 
 /// Where [`partials_dead`] finds a partial value read (or gives up), if it does.
@@ -2076,6 +2253,174 @@ pub(crate) mod tests {
         patch(&mut words, back, header);
         if let Some(at) = external_entry { patch(&mut words, at, header); }
         words
+    }
+
+    /// Four immutable register values, consumed by equality and a sentinel, not a cursor.
+    pub fn sentinel_walk_words(wide: bool, change: u32) -> Vec<u32> {
+        use crate::asm::{Asm, Mods, Src::*};
+        let mut a = Asm::new();
+        let mov = if wide { "s_mov_b64" } else { "s_mov_b32" };
+        let or = if wide { "s_or_b64" } else { "s_or_b32" };
+        a.sop1(mov, 8, Code(OP_EXEC_LO));
+        let header = a.words().len();
+        for (mask, v) in [(32, 70), (34, 71), (36, 72), (38, 73)] {
+            a.vop3("v_cmp_lg_u32", mask, &[I(-1), V(v)], Mods::default());
+        }
+        a.sop2(or, OP_VCC_LO, S(32), S(34));
+        a.sop2(or, OP_VCC_LO, S(36), Code(OP_VCC_LO));
+        a.sop2(or, 10, S(38), Code(OP_VCC_LO));
+        a.sop1(mov, OP_EXEC_LO, S(10));
+        let exit = a.words().len(); a.sopp("s_cbranch_execz", 0);
+        a.vop2("v_min_u32", 75, V(70), 71);
+        a.vop3("v_min3_u32", 76, &[V(72), V(75), V(73)], Mods::default());
+        a.sop1(if wide { "s_orn2_saveexec_b64" } else { "s_orn2_saveexec_b32" }, OP_VCC_LO, S(10));
+        a.vop2("v_cndmask_b32", 79, I(-1), 76);
+        let mut words = a.words();
+        // Four row shifts: assembler-independent DPP controls, no title bytes.
+        words.extend_from_slice(&MIN32[7..15]);
+        let mut t = Asm::new();
+        t.vop3("v_permlanex16_b32", 78, &[V(79), I(-1), I(-1)], Mods { opsel: 2, ..Mods::default() });
+        t.vop2("v_min_u32", 79, V(79), 78);
+        t.sop1(mov, OP_EXEC_LO, Code(OP_VCC_LO));
+        t.vop3("v_readlane_b32", 74, &[V(79), I(31)], Mods::default());
+        if wide {
+            t.vop3("v_readlane_b32", 77, &[V(79), I(63)], Mods::default());
+            t.sop2("s_min_u32", 74, S(74), S(77));
+        }
+        t.vopc("v_cmpx_eq_u32", S(74), 76);
+        let skip = words.len() + t.words().len(); t.sopp("s_cbranch_execz", 0);
+        if change == 15 { t.vop1("v_mov_b32", 81, Code(OP_VCC_LO)); }
+        for (mask, v) in [(32, 70), (34, 71), (36, 72), (38, 73)] {
+            let mask = if change == 14 && v == 73 { OP_VCC_LO } else { mask };
+            t.vop3("v_cmp_eq_u32", mask, &[S(74), V(v)], Mods::default());
+        }
+        for (mask, v) in [(32, 70), (34, 71), (36, 72), (38, 73)] {
+            if change == 7 && v == 73 { continue; }
+            let mask = if change == 8 && v == 73 { 32 } else if change == 14 && v == 73 { OP_VCC_LO } else { mask };
+            t.vop3("v_cndmask_b32", v, &[V(v), I(if change == 1 && v == 73 { -2 } else { -1 }), S(mask)], Mods::default());
+        }
+        t.vop3("v_mul_lo_u32", 80, &[I(7), V(80)], Mods::default());
+        t.vop2("v_add_u32", 80, V(76), 80);
+        match change {
+            2 => t.vop1("v_mov_b32", 81, S(74)),
+            3 => t.mubuf("buffer_store_dword",80,0,64,I(0),0,false,true),
+            4 => t.vop1("v_readfirstlane_b32",40,V(80)),
+            5 => t.vop1("v_movreld_b32",1,V(2)),
+            6 => t.sop1(mov,10,I(0)),
+            9 => t.vop1("v_mov_b32",73,I(2)),
+            10 => t.vop1("v_mov_b32",81,S(32)),
+            11 => {t.vop1("v_mov_b32",81,S(44));t.sop2("s_add_u32",44,S(44),I(1));},
+            _ => {}
+        }
+        let latch = words.len() + t.words().len();
+        t.sop1(mov, OP_EXEC_LO, S(10));
+        let back = words.len() + t.words().len(); t.sopp("s_branch", 0);
+        let done = words.len() + t.words().len();
+        t.sop1(mov, OP_EXEC_LO, S(8));
+        if change == 12 {t.vop1("v_mov_b32",81,S(74));}
+        if change == 13 {t.mubuf("buffer_store_dword",80,0,64,I(0),0,false,true);}
+        t.end(); words.extend(t.words());
+        if change == 14 {
+            let code = crate::decode_program(&words).unwrap();
+            let add = code.iter().rfind(|i| i.base_name() == Some("v_add_u32")).unwrap();
+            let mut sdwa = Asm::new(); sdwa.vop2("v_cndmask_b32", 80, Code(249), 81);
+            let at = add.pc as usize / 4;
+            // Replace this 1-word add by a 2-word SDWA form; patch all relative branches below.
+            words.splice(at..at + add.len as usize, sdwa.words().into_iter().chain([0x0686_066a]));
+            // This mutation is handled by the caller below, before branch targets are decoded.
+            let delta = 2usize - add.len as usize;
+            for (at, to) in [(exit, done + delta), (skip, latch + delta), (back + delta, header)] {
+                words[at] |= ((to as i32 - at as i32 - 1) as i16 as u16) as u32;
+            }
+            return words;
+        }
+        for (at, to) in [(exit, done), (skip, latch), (back, header)] {
+            words[at] |= ((to as i32 - at as i32 - 1) as i16 as u16) as u32;
+        }
+        words
+    }
+
+    #[test]
+    fn a_sentinel_walk_proof_requires_consuming_all_four_values() {
+        for wide in [false, true] {
+            for change in 0..=15 {
+                let code = crate::decode_program(&sentinel_walk_words(wide, change)).unwrap();
+                let secs = find(&code, wide);
+                assert_eq!(secs.len(), 1, "fixture {wide}/{change}: {secs:?}");
+                assert!(partials_dead(&code, &secs[0]), "fixture {wide}/{change}");
+                assert_eq!(minimum_walks_list(&code, &secs[0]), change == 0, "fixture {wide}/{change}");
+            }
+        }
+    }
+
+    /// Independent execution of the original wave schedule, then each lane alone, for the
+    /// same decoded shader. Empty slots, duplicate/unsorted IDs and partial waves are included.
+    #[test]
+    fn sentinel_walk_wave_schedule_equals_each_lanes_order() {
+        use crate::asm::{Asm, Src::*};
+        struct Memory(Vec<u8>);
+        impl crate::emu::Env for Memory {
+            fn read(&mut self, a: u64, out: &mut [u8]) -> bool {
+                let at = a.checked_sub(0x1000).expect("input address") as usize;
+                out.copy_from_slice(self.0.get(at..at + out.len()).expect("input bounds")); true
+            }
+            fn write(&mut self, _: u64, _: &[u8]) { panic!("private walk wrote memory") }
+            fn texel(&mut self, _: &[u32;8], _:u32, _:u32, _:u32, _:u32) -> Option<[u32;4]> { None }
+            fn store_texel(&mut self, _: &[u32;8], _:u32, _:u32, _:u32, _:u32, _: [u32;4]) { panic!("image write") }
+        }
+        fn run(data: &[u32], wide: bool, active: u32, own: Option<u32>) -> Vec<u32> {
+            let mut a = Asm::new();
+            if let Some(l) = own { a.vop1("v_mov_b32", 0, L(l)); }
+            for (s,v) in [(64,0x1000),(65,16<<16),(66,64),(67,(1<<28)|(20<<12)|0xFAC)] { a.sop1("s_mov_b32",s,L(v)); }
+            a.mubuf("buffer_load_dwordx4",70,0,64,I(0),0,false,true);
+            a.vop1("v_mov_b32",80,I(0));
+            let mut words=a.words(); words.extend(sentinel_walk_words(wide,0));
+            let code=crate::decode_program(&words).unwrap();
+            let sections=find(&code,wide); assert_eq!(sections.len(),1);
+            assert!(minimum_walks_list(&code,&sections[0]));
+            let mut env=Memory(data.iter().flat_map(|v| v.to_le_bytes()).collect());
+            let size=if wide {64} else {32};
+            let launch=crate::emu::Launch {wave64:wide,local_size:[size,1,1],rsrc2:0,user:vec![],group:[0;3],
+                threads:[if own.is_some(){1}else{active},1,1],lds_bytes:0,code_base:0,float_mode:0xc0,probe:None};
+            let result=std::cell::RefCell::new(vec![0;size as usize]);
+            let mut group=crate::emu::Group::new(&code,&mut env,launch);
+            group.trace=Some(Box::new(|_,_,_,v| result.borrow_mut().copy_from_slice(&v[80][..size as usize])));
+            group.run(100_000).unwrap(); drop(group); result.into_inner()
+        }
+        for wide in [false,true] {
+            let lanes=if wide {64}else{32};
+            for seed in 0..4 {
+                let data:Vec<u32>=(0..64*4).map(|k| if (k+seed)%7==0 || k/4==0 {u32::MAX} else {((k*17+seed)%13) | if seed == 3 { 0x8000_0000 } else { 0 }}).collect();
+                for active in [1,17,lanes-1,lanes] {
+                    // Accurate whole-wave run first; the one-lane schedule follows it.
+                    let full=run(&data,wide,active,None);
+                    for lane in 0..active as usize {
+                        let mut ids=data[4*lane..4*lane+4].to_vec(); ids.sort_unstable();ids.dedup();ids.retain(|&v|v!=u32::MAX);
+                        let expected=ids.into_iter().fold(0u32,|a,v| a.wrapping_mul(7).wrapping_add(v));
+                        assert_eq!(full[lane],expected,"wave{lanes} seed{seed} lane{lane}");
+                        assert_eq!(run(&data,wide,active,Some(lane as u32))[0],expected,"own lane{lane}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "local binary in DS_SENTINEL_CODE; no title bytes in the repository"]
+    fn sentinel_walk_real_program_admission() {
+        let path=std::env::var_os("DS_SENTINEL_CODE").expect("local code");
+        let bytes=std::fs::read(path).unwrap();
+        let words:Vec<_>=bytes.chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let code=crate::decode_program(&words).unwrap();
+        let sections = find(&code,true);
+        assert!(sections.first().is_some_and(|sec| minimum_walks_list(&code, sec)), "the supplied loop's first reduction must be proved");
+        let mut proven=0;
+        for sec in sections {
+            let admitted=minimum_walks_list(&code,&sec);
+            eprintln!("SENTINEL result={:#x} dead={} admitted={admitted}",code[sec.result].pc,partials_dead(&code,&sec));
+            proven+=usize::from(admitted);
+        }
+        assert!(proven>0,"the actual sentinel loop must be proved");
     }
 
     #[test]

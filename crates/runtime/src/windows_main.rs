@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 pub use control::{INJECTED, thread_summary, thread_summary_ex};
 
 pub struct Config {
+    pub session_purpose: session::Purpose,
     /// Where the port keeps its files (`dsconfig::paths`: the checkout's local-data, a portable
     /// folder, or the player's AppData folders).
     pub paths: dsconfig::paths::Paths,
@@ -201,6 +202,7 @@ fn parse_args() -> Config {
     let mut safe_mode = false;
     let mut dispatch_bench = false;
     let mut record_bench = None;
+    let mut session_purpose = None;
     let mut prepare_play = None;
     let mut prepare_threads = 0usize;
     let mut prepare_chunk = None;
@@ -208,6 +210,13 @@ fn parse_args() -> Config {
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--session-purpose" => {
+                let value = args.next().unwrap_or_default();
+                session_purpose = Some(session::Purpose::parse(&value).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }));
+            }
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()),
             "--trace" => trace = true,
             "--lenient" => lenient = true,
@@ -304,6 +313,10 @@ fn parse_args() -> Config {
     // (The launcher's quick checks log apart from the game's sessions: `Paths::check_logs`.)
     let run_dir = if pb_check.is_some() || translation_fingerprint { paths.check_logs() } else { paths.logs() }.join(utc_stamp());
     Config {
+        session_purpose: session::Purpose::for_run(session_purpose, prepare_play.is_some()).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }),
         code,
         app,
         source,
@@ -699,6 +712,9 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     // (This session's crash suspects: a fatal compile crash was recorded by its report already,
     // and no other end here is one; left behind, the next session would have listed them.)
     gpu::pcache::clear_crash_suspects();
+    if reason != "fatal exception" {
+        gpu::before_play::end_entries(0);
+    }
     // After a fault, every thread's frames (what the others were doing:
     // the title's teardown when a job read freed memory).
     let summary = if reason == "fatal exception" { thread_summary_ex(true) } else { thread_summary() };
@@ -764,6 +780,8 @@ pub fn shutdown(code: i32) -> ! {
     pspad::motors_off();
     display::restore_on_exit();
     session_ended();
+    // (The preparation's entries under way did not end it: the next start makes them.)
+    gpu::before_play::end_entries(0);
     hle::libs::videoout::wait_shots();
     gpu::shutdown();
     // (A clean end: faults the driver took itself were not crashes, `pcache::note_crash_suspect`.)
@@ -873,6 +891,7 @@ This happens when other software takes that range. Restart the PC and try again.
         }
     };
     let mut cfg = parse_args();
+    session::init(cfg.session_purpose);
     // A folder for prepared shaders and logs that the player chose (the launcher's Move) and that
     // is not there now: said, rather than the default folder taking its place in silence, where
     // the shaders would be compiled again (issue #41). The launcher asks about it itself.
@@ -960,6 +979,7 @@ This happens when other software takes that range. Restart the PC and try again.
     // (From the checked game: `/app0` is mounted further down, nothing of it can be read yet.)
     gpu::precompile::shared::loading::configure(&cfg.id, &cfg.version);
     prepplay::start();
+    searchers::start();
     exception::install();
     heapsites::start();
     hosted::init();

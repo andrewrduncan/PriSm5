@@ -47,9 +47,15 @@ pub(super) fn at_dispatch(cp: &Cp, cs: u64) {
     let at = cp.reg(Space::Sh, 0x240 + sgpr) as u64 | (cp.reg(Space::Sh, 0x241 + sgpr) as u64 & 0xFFFF) << 32;
     let mut m = Guest::default();
     match m.u64(at + offset) {
-        Some(top) => report(&mut m, top),
+        Some(top) => report(&mut m, address(top)),
         None => crate::warn!("treecheck: {cs:#x} has no pointer at {at:#x}+{offset:#x}"),
     }
+}
+
+/// A pointer's 48 bits: a title may keep other things in the upper 16, which its program cuts off
+/// before the walk (Black Flag: 0x0100_0042_5F00_0000).
+fn address(pointer: u64) -> u64 {
+    pointer & 0xFFFF_FFFF_FFFF
 }
 
 /// Memory read by address, None where there is none.
@@ -220,6 +226,11 @@ mod tests {
         fn u32(&mut self, a: u64) -> Option<u32> {
             (0x1000..0x3000).contains(&a).then(|| self.0.get(&a).copied().unwrap_or(0))
         }
+    }
+
+    #[test]
+    fn the_upper_bits_of_a_pointer_are_no_part_of_the_address() {
+        assert_eq!((address(0x0100_0042_5F00_0000), address(0x42_5F00_0000)), (0x42_5F00_0000, 0x42_5F00_0000));
     }
 
     /// A root with two leaves' lists: whole; with the parent's link as its fourth child; with a list

@@ -25,7 +25,7 @@ We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)
 <table>
 <tr>
 <td align="center"><img src="docs/images/app/home-2.jpg" alt="The PriSm5 app with God of War Sons of Sparta chosen" width="400"><br>Each game brings its own art, read from your copy</td>
-<td align="center"><img src="docs/images/app/display-settings.jpg" alt="The PriSm5 app's display settings, with settings suggested for this computer" width="400"><br>Display settings, with suggestions for your computer</td>
+<td align="center"><img src="docs/images/app/display-settings.jpg" alt="The PriSm5 app's Display tab" width="400"><br>Settings: Display</td>
 </tr>
 </table>
 
@@ -39,7 +39,6 @@ Boot up, grab your controller and pick a game, like on a console. Point PriSm5 a
 - **Install a game as its own app**, or add it to Steam with its art.
 - **Prepare shaders ahead**, for less stutter the first time you play.
 - **Look after your saves:** back up, restore and import.
-- **Get suggested display settings** for your computer.
 
 [More about the app](docs/prism5-os.md)
 
@@ -162,13 +161,12 @@ PriSm5 has run natively on Apple silicon since the 0.1.0 release. The Astro Bot 
 What PriSm5 has so far. Most of it was made and tested with Demon's Souls; how much of it another game can use varies.
 
 - No CPU emulation on Windows and Linux: the game's own x86-64 code runs directly on your processor. On a Mac it is recompiled to run natively.
-- The port's settings (window, resolution, upscaler and the rest) live outside the game: in [the PriSm5 app](docs/prism5-os.md), and in the Advanced Settings panel of the game's window (the controller's PS / Guide button), which changes them while you play ([settings](docs/settings.md)). The game's own menus are left as they are ([content policy](docs/content-policy.md)).
-- Windowed, borderless or exclusive fullscreen with a choice of monitor, resolution and refresh rate.
+- The port's settings (what games are told about the console and TV, the window, the frame rate limit and the rest) live outside the game: in [the PriSm5 app](docs/prism5-os.md), and in the Advanced Settings panel of the game's window (the controller's PS / Guide button), which changes them while you play ([settings](docs/settings.md)). The game's own menus are left as they are ([content policy](docs/content-policy.md)).
+- Windowed, borderless or exclusive fullscreen with a choice of monitor and (Windows) the screen's refresh rate, always at the desktop's resolution.
 - 16:9 and 16:10 without stretching. A wider screen shows 16:9 with bars at the sides.
 - HDR output through the game's own HDR mode.
-- Upscalers fed the game's own motion vectors and jitter: NVIDIA DLSS, AMD FSR and Intel XeSS on Windows and MetalFX on macOS (Linux has none yet; it has FSR3 frame generation): upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which PriSm5 can download for you.
 - Every language of the game's releases, Thai, Korean and Chinese included.
-- Render scale, sharpening, geometry detail, shadow distance, texture filtering, bloom and vignette.
+- Sharpening and texture memory; games that ask for the TV's resolution can be told 1080p instead of 4K.
 - A frame rate limit of 30, 60, uncapped or automatic (60 where your machine holds it, else 30). The game is meant to keep its normal speed at any frame rate.
 - On Windows, a performance overlay with the frame rate, its 1% and 0.1% lows, and the CPU, GPU and memory use (Linux and macOS: to come).
 - Frame pacing meant to stay even at any refresh rate, with G-SYNC and FreeSync.

@@ -40,7 +40,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             tr.set_vreg_raw(8, i)?;
             tr.vertex_ids = Some((v, i));
             if let Some(t) = crate::translate::tess::Tess::unpack(tr.spec.tess).filter(|t| t.mode == crate::translate::tess::MODE_DS) {
-                tess_ds_inputs(tr, v, t)?;
+                tess_ds_inputs(tr, v, None, t)?;
             }
         }
         Stage::Fragment => {
@@ -338,6 +338,13 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let tris = tr.spec.cs_local_size[0] == crate::translate::mesh::NGG_TRI_THREADS;
     let tri = if tris { Some([word(tr, 3)?, word(tr, 4)?, word(tr, 5)?, word(tr, 6)?]) } else { None };
     // (Else the subgroup's vertices are `vpp` per primitive, numbered in order.)
+    // (The domain pass of a tessellated draw: the subgroup lies in one patch, `Tess::subgroup`,
+    // and has the triangles that patch has there.)
+    let domain = crate::translate::tess::Tess::unpack(tr.spec.tess).filter(|t| t.mode == crate::translate::tess::MODE_DS && !tris);
+    let n = match domain {
+        Some(t) => tess_subgroup(tr, t, first, n)?,
+        None => n,
+    };
     let (nverts, nprims) = match tri {
         Some([prims, ..]) => (n, prims),
         None => (e(tr.b.i_mul(u, None, n, vpp))?, n),
@@ -440,6 +447,9 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     } else {
         idx
     };
+    if let Some(t) = domain {
+        return tess_ds_inputs(tr, first, Some(idx), t);
+    }
     let vid = e(tr.b.i_add(u, None, first, at))?;
     tr.set_vreg_raw(5, vid)?;
     tr.set_vreg_raw(8, inst)?;
@@ -578,16 +588,106 @@ pub(super) fn tess_hs_inputs(tr: &mut T, idx: Word, wg: Word, t: crate::translat
     Ok(())
 }
 
+/// What the domain pass's ring says of patch `pi`: whether the tessellator keeps it, and the cells
+/// it has along u and v (with a grid, `Tess::side` above 1). None: the ring is not read (`Tess::cull`).
+fn tess_patch_cells(tr: &mut T, t: crate::translate::tess::Tess, pi: Word) -> R<Option<(Word, Option<[Word; 2]>)>> {
+    if !t.cull {
+        return Ok(None);
+    }
+    let (u, b, f) = (tr.t.u32, tr.t.bool_, tr.t.f32);
+    let side = t.side();
+    // (The ring's address / 256.)
+    let ring = tess_param(tr, t, 1)?;
+    let u64t = tr.t.u64;
+    let ring = e(tr.b.u_convert(u64t, None, ring))?;
+    let k8 = tr.u(8);
+    let base = e(tr.b.shift_left_logical(u64t, None, ring, k8))?;
+    let kb = tr.u(t.tf_bytes);
+    let off = e(tr.b.i_mul(u, None, pi, kb))?;
+    let off = e(tr.b.u_convert(u64t, None, off))?;
+    let rec = e(tr.b.i_add(u64t, None, base, off))?;
+    let zero = tr.f(0.0);
+    let outer = t.outer_factors();
+    let mut factors = Vec::new();
+    // (A quad's record: the edges u = 0, v = 0, u = 1, v = 1, then the inside along u and v.)
+    for k in 0..outer + if side > 1 { 2 } else { 0 } {
+        let ko = tr.u64c(4 * k as u64);
+        let a = e(tr.b.i_add(u64t, None, rec, ko))?;
+        let (ptr, _) = global::guest_ptr(tr, a, u)?;
+        let (ma, ops) = access::aligned(4);
+        let w = e(tr.b.load(u, None, ptr, ma, ops))?;
+        factors.push(e(tr.b.bitcast(f, None, w))?);
+    }
+    let mut kept: Option<Word> = None;
+    for &w in &factors[..outer as usize] {
+        // (Ordered: a NaN discards too.)
+        let on = e(tr.b.f_ord_greater_than(b, None, w, zero))?;
+        kept = Some(match kept {
+            Some(p) => e(tr.b.logical_and(b, None, p, on))?,
+            None => on,
+        });
+    }
+    let kept = kept.ok_or("a patch without outer factors")?;
+    if side <= 1 {
+        return Ok(Some((kept, None)));
+    }
+    let (one, most) = (tr.f(1.0), tr.f(side as f32));
+    let mut sides = [0; 2];
+    // Along u: the edges v = 0 and v = 1 and the inside's first; along v the others.
+    for (d, [x, y, z]) in [[1, 3, 4], [0, 2, 5]].into_iter().enumerate() {
+        let op = |tr: &mut T, op: rspirv::spirv::GlslStd450Op, a: &[Word]| e(tr.b.ext_inst(f, None, tr.glsl, op as u32, a.iter().map(|&w| Operand::IdRef(w)).collect::<Vec<_>>()));
+        use rspirv::spirv::GlslStd450Op as GLOp;
+        let m = op(tr, GLOp::NMax, &[factors[x], factors[y]])?;
+        let m = op(tr, GLOp::NMax, &[m, factors[z]])?;
+        let m = op(tr, GLOp::Ceil, &[m])?;
+        let m = op(tr, GLOp::NClamp, &[m, one, most])?;
+        sides[d] = e(tr.b.convert_f_to_u(u, None, m))?;
+    }
+    Ok(Some((kept, Some(sides))))
+}
+
+/// The triangles of a domain pass's subgroup (`Spec::ngg_mesh`): of the `n` from the draw's vertex
+/// `first` on, which lie in one patch (`Tess::subgroup`), those the patch has. Its cells are
+/// numbered without gaps (`tess_ds_inputs`), so they are the subgroup's first ones. The tessellator
+/// gives the geometry stage no others: one that records its triangles must not see points without
+/// area in the place of the cells a patch does not have.
+fn tess_subgroup(tr: &mut T, t: crate::translate::tess::Tess, first: Word, n: Word) -> R<Word> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let kv = tr.u(t.verts_per_patch());
+    let pi = e(tr.b.u_div(u, None, first, kv))?;
+    let Some((kept, sides)) = tess_patch_cells(tr, t, pi)? else { return Ok(n) };
+    let (z, k2, k3) = (tr.u(0), tr.u(2), tr.u(3));
+    let own = match sides {
+        Some([nu, nv]) => {
+            let cells = e(tr.b.i_mul(u, None, nu, nv))?;
+            e(tr.b.i_mul(u, None, cells, k2))?
+        }
+        None => tr.u(t.verts_per_patch() / 3),
+    };
+    let own = e(tr.b.select(u, None, kept, own, z))?;
+    let from = e(tr.b.u_mod(u, None, first, kv))?;
+    let from = e(tr.b.u_div(u, None, from, k3))?;
+    let left = e(tr.b.i_sub(u, None, own, from))?;
+    let none = e(tr.b.u_greater_than_equal(b, None, from, own))?;
+    let left = e(tr.b.select(u, None, none, z, left))?;
+    e(tr.b.ext_inst(u, None, tr.glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(left), Operand::IdRef(n)]))
+}
+
 /// `Spec::tess` DS pass ([`crate::translate::tess`]): the domain stage's registers for vertex
 /// `vid` of the pass's triangle list (patch `vid / verts_per_patch`, its corner the rest), from
 /// the pass's first patch (its parameter SGPR): v5/v6 = (u, v), v7 = the patch's relative id in
-/// its threadgroup, v8 = patch id, s4 = the threadgroup's off-chip slot.
-pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::Tess) -> R<()> {
+/// its threadgroup, v8 = patch id, s4 = the threadgroup's off-chip slot. `thread`: of a mesh
+/// stage's subgroup, whose first vertex is `vid`, this one is for vertex `vid + thread`; its patch
+/// is the subgroup's for every thread, also those without a vertex (s4 is the wave's).
+pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, thread: Option<Word>, t: crate::translate::tess::Tess) -> R<()> {
     let (u, b, f) = (tr.t.u32, tr.t.bool_, tr.t.f32);
     let first = tess_param(tr, t, 0)?;
     let kv = tr.u(t.verts_per_patch());
     let pi = e(tr.b.u_div(u, None, vid, kv))?;
-    let c = e(tr.b.u_mod(u, None, vid, kv))?;
+    let mut c = e(tr.b.u_mod(u, None, vid, kv))?;
+    if let Some(k) = thread {
+        c = e(tr.b.i_add(u, None, c, k))?;
+    }
     // The cell of the patch's grid and the corner in it.
     let side = t.side();
     let (cell, c) = if side > 1 {
@@ -600,72 +700,28 @@ pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::T
     let mut grid: Option<[Word; 4]> = None;
     // (A patch the hull stage discarded, or a cell past the patch's own: all its vertices at one
     // corner, triangles without area.)
-    let c = if t.cull {
-        // (The ring's address / 256.)
-        let ring = tess_param(tr, t, 1)?;
-        let u64t = tr.t.u64;
-        let ring = e(tr.b.u_convert(u64t, None, ring))?;
-        let k8 = tr.u(8);
-        let base = e(tr.b.shift_left_logical(u64t, None, ring, k8))?;
-        let kb = tr.u(t.tf_bytes);
-        let off = e(tr.b.i_mul(u, None, pi, kb))?;
-        let off = e(tr.b.u_convert(u64t, None, off))?;
-        let rec = e(tr.b.i_add(u64t, None, base, off))?;
-        let zero = tr.f(0.0);
-        let outer = t.outer_factors();
-        let mut factors = Vec::new();
-        // (A quad's record: the edges u = 0, v = 0, u = 1, v = 1, then the inside along u and v.)
-        for k in 0..outer + if side > 1 { 2 } else { 0 } {
-            let ko = tr.u64c(4 * k as u64);
-            let a = e(tr.b.i_add(u64t, None, rec, ko))?;
-            let (ptr, _) = global::guest_ptr(tr, a, u)?;
-            let (ma, ops) = access::aligned(4);
-            let w = e(tr.b.load(u, None, ptr, ma, ops))?;
-            factors.push(e(tr.b.bitcast(f, None, w))?);
-        }
-        let mut kept: Option<Word> = None;
-        for &w in &factors[..outer as usize] {
-            // (Ordered: a NaN discards too.)
-            let on = e(tr.b.f_ord_greater_than(b, None, w, zero))?;
-            kept = Some(match kept {
-                Some(p) => e(tr.b.logical_and(b, None, p, on))?,
-                None => on,
-            });
-        }
-        if let Some(cell) = cell {
-            let ks = tr.u(side);
-            let (one, most) = (tr.f(1.0), tr.f(side as f32));
-            let at = [e(tr.b.u_mod(u, None, cell, ks))?, e(tr.b.u_div(u, None, cell, ks))?];
-            let mut sides = [0; 2];
-            // Along u: the edges v = 0 and v = 1 and the inside's first; along v the others.
-            for (d, [x, y, z]) in [[1, 3, 4], [0, 2, 5]].into_iter().enumerate() {
-                let op = |tr: &mut T, op: rspirv::spirv::GlslStd450Op, a: &[Word]| e(tr.b.ext_inst(f, None, tr.glsl, op as u32, a.iter().map(|&w| Operand::IdRef(w)).collect::<Vec<_>>()));
-                use rspirv::spirv::GlslStd450Op as GLOp;
-                let m = op(tr, GLOp::NMax, &[factors[x], factors[y]])?;
-                let m = op(tr, GLOp::NMax, &[m, factors[z]])?;
-                let m = op(tr, GLOp::Ceil, &[m])?;
-                let m = op(tr, GLOp::NClamp, &[m, one, most])?;
-                sides[d] = e(tr.b.convert_f_to_u(u, None, m))?;
-                let own = e(tr.b.u_less_than(b, None, at[d], sides[d]))?;
-                kept = Some(e(tr.b.logical_and(b, None, kept.unwrap(), own))?);
-            }
-            grid = Some([at[0], at[1], sides[0], sides[1]]);
-        }
-        let z = tr.u(0);
-        match kept {
-            Some(k) => {
-                // (Its cell too: all of them at the patch's first corner.)
-                if let Some(g) = &mut grid {
-                    for w in &mut g[..2] {
-                        *w = e(tr.b.select(u, None, k, *w, z))?;
-                    }
+    let c = match tess_patch_cells(tr, t, pi)? {
+        Some((mut kept, sides)) => {
+            if let (Some(cell), Some([nu, nv])) = (cell, sides) {
+                // (A subgroup's: the patch's own cells in a row, `tess_subgroup`.)
+                let row_of = if thread.is_some() { nu } else { tr.u(side) };
+                let at = [e(tr.b.u_mod(u, None, cell, row_of))?, e(tr.b.u_div(u, None, cell, row_of))?];
+                for (at, n) in at.into_iter().zip([nu, nv]) {
+                    let own = e(tr.b.u_less_than(b, None, at, n))?;
+                    kept = e(tr.b.logical_and(b, None, kept, own))?;
                 }
-                e(tr.b.select(u, None, k, c, z))?
+                grid = Some([at[0], at[1], nu, nv]);
             }
-            None => c,
+            let z = tr.u(0);
+            // (Its cell too: all of them at the patch's first corner.)
+            if let Some(g) = &mut grid {
+                for w in &mut g[..2] {
+                    *w = e(tr.b.select(u, None, kept, *w, z))?;
+                }
+            }
+            e(tr.b.select(u, None, kept, c, z))?
         }
-    } else {
-        c
+        None => c,
     };
     let corners = t.corners();
     let (mut cu, mut cv) = (tr.f(corners[0].0), tr.f(corners[0].1));

@@ -1033,7 +1033,23 @@ fn rec_live(rec: u64, start: u64, end: u64) -> bool {
 /// None outside every record. The records are read again when the one found
 /// no longer holds, or when an address an allocator owns (the MiB table) has
 /// none (at most every 50 ms).
+#[inline]
 pub fn record_extent(base: u64) -> Option<u64> {
+    // (In every other title there are no records: known without the lock and the counts, which all
+    // recording threads share. They asked here for each buffer without a size.)
+    if !known() {
+        return None;
+    }
+    record_looked_up(base)
+}
+
+/// Whether this title's engine is the one whose page allocator is read here.
+#[inline]
+pub fn known() -> bool {
+    BASE.load(Ordering::Relaxed) != 0
+}
+
+fn record_looked_up(base: u64) -> Option<u64> {
     for attempt in 0..2 {
         let found = {
             let g = RECS.read();
@@ -1944,4 +1960,52 @@ pub fn sites_weighted(items: &[(u64, u8, u64)], n: usize, per: f64) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+#[cfg(test)]
+mod no_engine {
+    use super::*;
+
+    /// Without the engine the short answer is the long one's.
+    #[test]
+    fn without_the_engine_there_is_no_record() {
+        assert!(!known(), "no test sets the engine's base");
+        for base in [0, 1, 0x1000, 0x80_0000_0000, 0x4044_f708_000, u64::MAX] {
+            assert_eq!(record_extent(base), record_looked_up(base));
+            assert_eq!(record_extent(base), None);
+        }
+    }
+
+    /// The isolated race: what a buffer without a size paid, by 1, 4 and 8 threads at once.
+    #[test]
+    #[ignore]
+    fn race_without_the_engine() {
+        const N: u64 = 400_000;
+        let run = |threads: usize, long: bool| {
+            let t0 = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for k in 0..threads as u64 {
+                    s.spawn(move || {
+                        for i in 0..N {
+                            let base = std::hint::black_box(0x40_0000_0000 + (k << 24) + (i << 8));
+                            if long {
+                                if std::hint::black_box(record_looked_up(base)).is_none() {
+                                    unb_count(UNB_LEFT, 1);
+                                }
+                            } else if known() {
+                                std::hint::black_box(record_extent(base));
+                            }
+                        }
+                    });
+                }
+            });
+            t0.elapsed().as_nanos() as f64 / N as f64
+        };
+        for threads in [1, 4, 8] {
+            for pair in 0..6 {
+                let (a, b) = if pair % 2 == 0 { let a = run(threads, true); (a, run(threads, false)) } else { let b = run(threads, false); (run(threads, true), b) };
+                println!("{threads} threads, pair {pair}: as before {a:.1} ns a buffer, now {b:.1} ns");
+            }
+        }
+    }
 }

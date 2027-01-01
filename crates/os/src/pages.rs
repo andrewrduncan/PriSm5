@@ -1,11 +1,11 @@
 //! The list screens' contents and what their rows do: a game's options (Play, Install as an app,
 //! Add to Steam, Prepare shaders, Saves, Convert to .zar, what the player owns), the Install,
-//! Shaders and Saves pages; Settings with Display settings and This computer; and the questions
+//! Shaders and Saves pages; Settings' tabs (Console, Display, Controller, Folders, System,
+//! Advanced) and the pages they open; and the questions
 //! asked before something is undone or deleted. What was the setup app's pages
 //! lives here now, made for a controller; the logic stays `setup_core`'s.
 
 use crate::app::{App, Screen};
-use crate::config::saves_in_games;
 use crate::jobs;
 use crate::menu::{Kind, Page, Row};
 use dsconfig::advanced::{self, Setting};
@@ -33,51 +33,59 @@ fn file_manager() -> &'static str {
     }
 }
 
-fn size(s: (u32, u32)) -> String {
-    format!("{} x {}", s.0, s.1)
-}
-
 /// The display's size in pixels as the window system reports it for the window's screen.
-fn screen_size(ctx: &egui::Context) -> Option<(u32, u32)> {
-    ctx.input(|i| {
-        let v = i.viewport();
-        let size = v.monitor_size?;
-        let ppp = v.native_pixels_per_point.unwrap_or(1.0);
-        let (w, h) = ((size.x * ppp).round() as u32, (size.y * ppp).round() as u32);
-        (w > 0 && h > 0).then_some((w, h))
-    })
+/// The Frame rate limit's sentence for the limit chosen.
+fn frame_limit_text(c: FrameCap) -> &'static str {
+    match c {
+        FrameCap::Fps30 => "Steadier picture and less heat if a game can't hold 60. It doesn't make a slow game faster.",
+        FrameCap::Fps60 => "The game's own limit.",
+        FrameCap::Uncapped => "Some games may run too fast.",
+        FrameCap::Automatic => "60 where this computer holds it, else 30, for an even picture.",
+    }
 }
 
-/// Settings' Advanced section (`dsconfig::advanced`): the switch that shows it, and while it is
-/// on, a row of choices for each of `settings` (this system's, `advanced::here`; Automatic first,
-/// the one in use chosen) with its sentence under it, when a change takes effect, and Reset all.
-/// Nothing here names a setting: a new one in the catalogue is a new row.
-fn advanced_rows(on: bool, settings: &[&Setting], paths: &Paths) -> Vec<Row> {
-    let mut rows = vec![Row::toggle("advanced", "Show advanced settings", on)];
-    if !on {
-        return rows;
-    }
-    rows.push(Row::heading("Advanced"));
-    if settings.is_empty() {
-        rows.push(Row::info("There are no advanced settings on this system.", ""));
-        return rows;
-    }
-    rows.push(Row::info(advanced::TAKES_EFFECT, ""));
-    for (i, s) in settings.iter().enumerate() {
+/// A row of choices for each of `settings` (Automatic first, the one in use chosen; its `arg`, the
+/// setting's place in `advanced::here`) with its sentence under it.
+fn setting_rows(settings: &[(usize, &Setting)], paths: &Paths) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (i, s) in settings {
         let options = s.options();
         let chosen = s.chosen(paths);
         let at = options.iter().position(|(k, _)| *k == chosen).unwrap_or(0);
-        rows.push(Row::choice("advanced-setting", s.name, options.into_iter().map(|(_, l)| l).collect(), at).arg(i));
+        rows.push(Row::choice("advanced-setting", s.name, options.into_iter().map(|(_, l)| l).collect(), at).arg(*i));
         rows.push(Row::info(s.about, ""));
     }
-    let any = settings.iter().any(|s| s.chosen(paths).is_some());
-    rows.push(Row::action("advanced-reset", "Reset all to Automatic").enabled(any));
     rows
 }
 
+/// Where each advanced setting (`dsconfig::advanced`, all in advanced.txt) is shown: HDR on the
+/// Console tab, the harmless everyday ones on System, touch mode on Controller. The rest, and
+/// any new one in the catalogue, on Advanced.
+const CONSOLE_SETTINGS: [&str; 5] = ["hdr", "hdr_range", "hdr_peak", "hdr_full_screen", "hdr_black"];
+const SYSTEM_SETTINGS: [&str; 4] = ["shader_progress", "build_shaders_first", "pause_panel", "pause_focus"];
+const CONTROLLER_SETTINGS: [&str; 2] = ["touchpad_sticks", "touchpad_auto"];
+
+fn tab_of(id: &str) -> Screen {
+    if CONSOLE_SETTINGS.contains(&id) {
+        Screen::Console
+    } else if SYSTEM_SETTINGS.contains(&id) {
+        Screen::Settings
+    } else if CONTROLLER_SETTINGS.contains(&id) {
+        Screen::Controller
+    } else {
+        Screen::Advanced
+    }
+}
+
+/// This system's advanced settings (`advanced::here`) shown on the tab `tab`, with their places
+/// in `advanced::here` (a row's `arg`).
+fn advanced_for(tab: Screen) -> Vec<(usize, &'static Setting)> {
+    advanced::here().enumerate().filter(|(_, s)| tab_of(s.id) == tab).collect()
+}
+
 /// Every advanced setting of `settings` back to Automatic; the ones that could not be, with why.
-fn reset_advanced(settings: &[&Setting], paths: &Paths) -> Vec<String> {
-    settings.iter().filter(|s| s.chosen(paths).is_some()).filter_map(|s| s.choose(paths, None).err().map(|e| format!("{}: {e}", s.name))).collect()
+fn reset_advanced(settings: &[(usize, &Setting)], paths: &Paths) -> Vec<String> {
+    settings.iter().map(|(_, s)| s).filter(|s| s.chosen(paths).is_some()).filter_map(|s| s.choose(paths, None).err().map(|e| format!("{}: {e}", s.name))).collect()
 }
 
 /// The values of a row of choices and the one in use; a value not among them (written elsewhere)
@@ -96,14 +104,13 @@ fn options_of(list: &[(u32, String)], value: u32, unknown: impl Fn(u32) -> Strin
     (values, labels, at)
 }
 
-/// The display settings' monitors and modes (Windows: exclusive fullscreen's resolutions and
-/// rates for the game's monitor; the other systems list none).
+/// The Display page's monitors and the screen's refresh rates (Windows: exclusive fullscreen's
+/// rates at the desktop's resolution on the game's monitor; the other systems list none).
 #[derive(Default)]
 pub struct Modes {
     pub monitors: Vec<dsconfig::display::Monitor>,
     /// Which of them the game opens on.
     pub monitor: usize,
-    pub resolutions: Vec<(u32, u32)>,
     pub rates: Vec<u32>,
 }
 
@@ -114,16 +121,14 @@ impl Modes {
         let at = monitors.iter().position(|m| !want.is_empty() && m.device.eq_ignore_ascii_case(want)).or_else(|| monitors.iter().position(|m| m.primary)).unwrap_or(0);
         let mut md = Modes { monitor: at, ..Modes::default() };
         if let Some(m) = monitors.get(at) {
-            for x in dsconfig::display::modes(&m.device) {
-                if !md.resolutions.contains(&(x.w, x.h)) {
-                    md.resolutions.push((x.w, x.h));
-                }
+            // (Exclusive fullscreen keeps the desktop's resolution: its rates only.)
+            let desk = dsconfig::display::current_mode(&m.device);
+            for x in dsconfig::display::modes(&m.device).into_iter().filter(|x| desk.is_none_or(|d| (x.w, x.h) == (d.w, d.h))) {
                 if !md.rates.contains(&x.hz) {
                     md.rates.push(x.hz);
                 }
             }
         }
-        md.resolutions.sort_by(|a, b| b.cmp(a));
         md.rates.sort_by(|a, b| b.cmp(a));
         md.monitors = monitors;
         md
@@ -153,7 +158,12 @@ impl App {
             }
             Screen::Settings => self.settings_page(),
             Screen::Controller => self.controller_page(),
-            Screen::Display => self.display_page(ctx),
+            Screen::GamesFolders | Screen::AddonsFolders | Screen::FolderRemove => self.folders_page(),
+            Screen::Display => self.display_page(),
+            Screen::Console => self.console_page(),
+            Screen::Folders => self.folders_tab_page(),
+            Screen::Advanced => self.advanced_page(),
+            Screen::QuitConfirm => Page { title: "Quit PriSm5?".into(), note: None, rows: vec![Row::action("back", "Cancel"), Row::action("quit", "Quit PriSm5")] },
             Screen::PerGameConfirm => {
                 let dir = self.cfg.saves.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
                 Page {
@@ -162,11 +172,13 @@ impl App {
                     rows: vec![Row::action("back", "Cancel"), Row::action("per-game-off-yes", "Stop using them")],
                 }
             }
-            Screen::ResetConfirm => Page {
-                title: "Reset settings?".into(),
-                note: Some("Every setting, the display choices and the key bindings go back to their defaults. The current files are kept as .bak files. Saves, games and shaders are not touched.".into()),
-                rows: vec![Row::action("back", "Cancel"), Row::action("reset-yes", "Reset")],
-            },
+            Screen::ResetConfirm => {
+                let (title, note) = match self.reset_tab {
+                    Screen::Console => ("Reset Console?", "TV resolution and the HDR settings go back to their defaults. Nothing else is changed."),
+                    _ => ("Reset Display?", "Window mode, monitor, screen refresh rate, frame rate limit, sharpening and texture memory go back to their defaults. Nothing else is changed."),
+                };
+                Page { title: title.into(), note: Some(note.into()), rows: vec![Row::action("back", "Cancel"), Row::action("reset-yes", "Reset")] }
+            }
             Screen::Computer => self.computer_page(),
             Screen::Saves => self.saves_page(),
             Screen::RestoreConfirm => {
@@ -182,14 +194,14 @@ impl App {
             }
             Screen::Shaders => self.shaders_page(ctx),
             Screen::SteamConfirm => self.steam_confirm_page(),
-            Screen::ConvertAsk | Screen::Converted | Screen::DeleteConfirm => self.convert_page(),
+            Screen::ConvertAsk => self.convert_page(),
             Screen::Updates | Screen::UpdateNotice | Screen::UpdateNotes => self.update_page(),
-            Screen::DlssConfirm | Screen::CacheFolder | Screen::CacheConfirm | Screen::CacheMissing | Screen::PrismUninstall | Screen::PrismUninstalled => self.windows_page(),
+            Screen::CacheFolder | Screen::CacheConfirm | Screen::CacheMissing | Screen::PrismUninstall | Screen::PrismUninstalled => self.windows_page(),
             _ => Page::default(),
         }
     }
 
-    fn sel_title(&self) -> String {
+    pub(crate) fn sel_title(&self) -> String {
         self.games.get(self.sel).map(|g| g.e.title.clone()).unwrap_or_default()
     }
 
@@ -197,7 +209,7 @@ impl App {
 
     fn options_page(&mut self, ctx: &egui::Context) -> Page {
         let Some(g) = self.games.get(self.sel) else { return Page::default() };
-        let (title, problem, owned, addons, convertible, has_id, path) = (g.e.title.clone(), g.e.problem.clone(), g.owned, g.addons, g.e.convertible(), !g.e.id.is_empty(), g.e.path.clone());
+        let (title, problem, owned, addons, has_id, path) = (g.e.title.clone(), g.e.problem.clone(), g.owned, g.addons, !g.e.id.is_empty(), g.e.path.clone());
         let checked = if problem.is_none() { self.check_of_sel(ctx) } else { None };
         let ok = checked.as_ref().is_some_and(|c| c.ok());
         let note = match (&problem, &checked) {
@@ -221,13 +233,43 @@ impl App {
         };
         rows.push(Row::action("shaders", "Prepare shaders").value(prep).enabled(ok));
         rows.push(Row::action("saves", "Saves").enabled(has_id));
-        if convertible && problem.is_none() {
-            rows.push(Row::action("convert", "Convert to .zar"));
+        // (Greyed out once there is nothing left to convert; a .zar game with add-ons still packages
+        // or folders converts only those.)
+        let (game_left, addons_left) = (self.game_convertible(), !self.convertible_addons().is_empty());
+        let optimize = match (game_left, addons_left) {
+            (true, _) => "Convert to .zar",
+            (false, true) => "Add-ons to .zar",
+            (false, false) => "Already .zar",
+        };
+        if has_id || game_left {
+            rows.push(Row::action("convert", "Optimize").value(optimize).enabled(game_left || addons_left));
         }
         rows.push(Row::toggle("owned", "I own this game", owned).enabled(has_id));
         rows.push(Row::toggle("addons", "I own its add-on content (DLC, Deluxe Edition)", addons).enabled(has_id && owned));
+        rows.extend(self.addon_rows());
         rows.push(Row::action("back", "Back"));
         Page { title, note, rows }
+    }
+
+    /// The chosen game's add-ons found in the add-ons folders (`dsconfig::addons`): name, label
+    /// and size, or why one cannot be read.
+    fn addon_rows(&self) -> Vec<Row> {
+        let Some(g) = self.games.get(self.sel).filter(|g| !g.e.id.is_empty()) else { return Vec::new() };
+        let Some(found) = &self.addons_found else { return vec![Row::info("Add-ons", "Looking…")] };
+        let mine: Vec<&dsconfig::addons::Addon> = found.of(&g.e.id).filter(|a| a.title_id.is_some() || a.problem.is_some()).collect();
+        if mine.is_empty() {
+            return vec![Row::info("Add-ons", "None found (Settings, Add-ons folders)")];
+        }
+        let mut rows = vec![Row::heading(format!("Add-ons found: {}", mine.len()))];
+        for a in mine {
+            let size = a.size.map(|b| format!("  ·  {}", crate::library::size_text(b))).unwrap_or_default();
+            let value = match &a.problem {
+                Some(p) => format!("{}  ·  {p}", a.label),
+                None => format!("{}{size}", a.label),
+            };
+            rows.push(Row::info(a.name.clone().unwrap_or_else(|| a.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), value));
+        }
+        rows
     }
 
     // ---- Install as an app ----
@@ -542,13 +584,28 @@ impl App {
 
     // ---- Settings ----
 
+    /// The System tab: everyday settings, this computer, updates, Steam, logs and Quit.
     fn settings_page(&mut self) -> Page {
         let steam = self.steam_own_row();
+        let mut rows = setting_rows(&advanced_for(Screen::Settings), &self.paths);
+        rows.push(Row::action("computer", this_computer()));
+        rows.push(self.updates_row());
+        rows.extend(steam);
+        rows.push(Row::action("rescan", "Look for games again"));
+        rows.push(Row::action("open-logs", "Open logs"));
+        rows.push(Row::action("open-settings", "Open the settings folder"));
+        rows.extend(self.windows_system_rows());
+        rows.push(Row::action("quit", "Quit PriSm5"));
+        Page { title: "System".into(), note: Some(format!("PriSm5 {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
+    }
+
+    /// The Folders tab: games, add-ons, saves (and the shader cache on Windows).
+    fn folders_tab_page(&mut self) -> Page {
         let dir = |d: Option<&PathBuf>, none: &str| d.map(|d| setup_core::short(d, 56)).unwrap_or_else(|| none.to_string());
-        let mut rows = vec![Row::action("games-folder", "Games folder").value(dir(self.cfg.games_dir(), "Not chosen"))];
+        let mut rows = self.folders_rows();
         if self.cfg.saves.is_some() {
-            // (os.txt's per-game folders, before 0.3: each game's saves, settings and shaders in
-            // its own folder. Kept working; the shared saves folder replaces them.)
+            // (os.txt's per-game folders, before 0.3: each game's saves and shaders in its own
+            // folder. Kept working; the shared saves folder replaces them. Settings are shared.)
             rows.push(Row::info("Each game's own folder", dir(self.cfg.saves.as_ref(), "")));
             rows.push(Row::action("per-game-off", "Stop using per-game folders"));
         } else {
@@ -560,24 +617,65 @@ impl App {
                 rows.push(Row::action("per-game-on", "Use per-game folders again").value(dir(self.cfg.saves_before.as_ref(), "")));
             }
         }
-        rows.push(Row::toggle("fullscreen", "Start games fullscreen", self.cfg.fullscreen));
-        rows.push(Row::action("controller", "Controller").value("Touch mode, menu buttons"));
-        rows.push(Row::action("display", "Display settings"));
-        rows.push(Row::action("computer", this_computer()));
-        rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
-        rows.push(self.updates_row());
-        rows.extend(steam);
-        rows.push(Row::action("open-logs", "Open logs"));
-        rows.push(Row::action("rescan", "Look for games again"));
-        rows.extend(self.windows_settings_rows());
-        rows.extend(advanced_rows(self.cfg.advanced, &advanced::here().collect::<Vec<_>>(), &self.paths));
-        rows.push(Row::action("quit", "Quit PriSm5"));
-        Page { title: "Settings".into(), note: Some(format!("PriSm5 {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
+        rows.extend(self.windows_folder_rows());
+        Page { title: "Folders".into(), note: Some("Where PriSm5 finds your games and add-ons, and keeps your saves.".into()), rows }
     }
 
-    fn display_page(&mut self, ctx: &egui::Context) -> Page {
+    /// The Advanced tab: settings that can stop games from working, here in case one helps a
+    /// game run; the PriSm5 program; Reset all.
+    fn advanced_page(&mut self) -> Page {
+        let settings = advanced_for(Screen::Advanced);
+        let mut rows = setting_rows(&settings, &self.paths);
+        rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
+        rows.push(Row::info("The program that starts games. Change it only to try another PriSm5 build.", ""));
+        let any = self.cfg.program.is_some() || settings.iter().any(|(_, s)| s.chosen(&self.paths).is_some());
+        rows.push(Row::action("advanced-reset", "Reset all to Automatic").enabled(any));
+        let note = format!("Change these only if a game has problems. A wrong choice can stop games from working. {}", advanced::TAKES_EFFECT);
+        Page { title: "Advanced".into(), note: Some(note), rows }
+    }
+
+    /// The Console tab: what PriSm5 tells games about the console and TV (`console`), and the
+    /// HDR settings (advanced.txt).
+    fn console_page(&mut self) -> Page {
+        let c = self.console;
+        let mut rows = Vec::new();
+        let at = crate::console::TV_RESOLUTIONS.iter().position(|(l, _)| *l == c.tv_lines).unwrap_or(0);
+        rows.push(Row::choice("tv-resolution", "TV resolution", crate::console::TV_RESOLUTIONS.iter().map(|(_, l)| l.to_string()).collect(), at));
+        rows.push(Row::info("Only some games ask for this. At 1080p some of them may draw less and run faster; others look the same or softer.", ""));
+        if crate::console::SHOW_PRESET {
+            let at = crate::console::Preset::ALL.iter().position(|p| *p == c.preset).unwrap_or(0);
+            rows.push(Row::choice("game-preset", "Game preset", crate::console::Preset::ALL.iter().map(|p| p.label().to_string()).collect(), at));
+            rows.push(Row::info("Used by some games to choose their starting mode. You can change it, and find more modes, in the game's own menu.", ""));
+        }
+        if crate::console::SHOW_TV_HZ {
+            let at = crate::console::TV_RATES.iter().position(|(h, _)| *h == c.tv_hz).unwrap_or(0);
+            rows.push(Row::choice("tv-refresh", "TV refresh rate", crate::console::TV_RATES.iter().map(|(_, l)| l.to_string()).collect(), at));
+        }
+        let hdr = advanced_for(Screen::Console);
+        if !hdr.is_empty() {
+            rows.push(Row::heading("HDR"));
+            // (The brightness rows only while HDR is not Off.)
+            let (on, rest): (Vec<_>, Vec<_>) = hdr.into_iter().partition(|(_, s)| s.id == dsconfig::hdr::HDR.id);
+            rows.extend(setting_rows(&on, &self.paths));
+            if dsconfig::hdr::HDR.chosen(&self.paths) != Some("off") {
+                rows.push(Row::info("Find these values with Calibrate HDR in the in-game menu.", ""));
+                rows.extend(setting_rows(&rest, &self.paths));
+            }
+        }
+        rows.push(Row::action("reset", "Reset"));
+        let note = "What PriSm5 tells games about your console and TV. Each game decides what to do with it. Changes take effect the next time a game starts.";
+        Page { title: "Console".into(), note: Some(note.into()), rows }
+    }
+
+    fn save_console(&mut self) {
+        if let Err(e) = self.console.save(&self.paths) {
+            self.toast(format!("Could not save the settings: {e}"));
+        }
+    }
+
+    /// Display: what PriSm5 does with the finished picture on this screen, one set for every game.
+    fn display_page(&mut self) -> Page {
         let Some(s) = self.display.clone() else { return Page::default() };
-        let screen = screen_size(ctx);
         let mut rows = Vec::new();
         let modes: Vec<(u32, String)> = st::window_modes().iter().map(|(v, l)| (*v, l.to_string())).collect();
         let (_, labels, at) = options_of(&modes, s.window_mode, |v| format!("Mode {v}"));
@@ -586,53 +684,23 @@ impl App {
             let labels = self.modes.monitors.iter().enumerate().map(|(i, m)| format!("{}: {}{}", i + 1, m.name, if m.primary { " (primary)" } else { "" })).collect();
             rows.push(Row::choice("monitor", "Monitor", labels, self.modes.monitor));
         }
-        let desktop = screen.map_or("The display's own".to_string(), |d| format!("The display's own ({})", size(d)));
-        if cfg!(windows) && !self.modes.resolutions.is_empty() && s.window_mode == st::EXCLUSIVE {
-            let mut labels = vec![desktop.clone()];
-            labels.extend(self.modes.resolutions.iter().map(|r| size(*r)));
-            let at = s.display.res.and_then(|r| self.modes.resolutions.iter().position(|x| *x == r)).map_or(0, |i| i + 1);
-            rows.push(Row::choice("resolution", "Output resolution", labels, at));
+        if cfg!(windows) && !self.modes.rates.is_empty() && s.window_mode == st::EXCLUSIVE {
             let mut labels = vec!["Automatic".to_string()];
             labels.extend(self.modes.rates.iter().map(|r| format!("{r} Hz")));
             let at = self.modes.rates.iter().position(|r| *r == s.display.hz).map_or(0, |i| i + 1);
-            rows.push(Row::choice("refresh", "Refresh rate", labels, at));
-        } else {
-            rows.push(Row::info("Output resolution", desktop));
+            rows.push(Row::choice("refresh", "Screen refresh rate", labels, at));
+            rows.push(Row::info("Your screen's own rate in fullscreen. Games are not told about it.", ""));
         }
-        let (_, labels, at) = options_of(&st::anti_aliasing(), s.aa, |v| format!("Not on this system ({v})"));
-        rows.push(Row::choice("upscaler", "Upscaler", labels, at));
-        let out = screen.map(|d| st::output_size(&s, d));
-        let at_size = |t: &Settings| out.map(|o| format!(" ({})", size(st::render_size(t, o)))).unwrap_or_default();
-        if st::is_upscaler(s.aa) {
-            let labels: Vec<String> = st::UPSCALE_MODES.iter().enumerate().map(|(i, (name, _))| format!("{name}{}", at_size(&Settings { upscale_mode: i as u32, ..s.clone() }))).collect();
-            rows.push(Row::choice("upscale-mode", "Render resolution", labels, s.upscale_mode as usize));
-        } else {
-            let mut labels = vec![format!("The game's own ({})", size(st::GAME_RENDER))];
-            labels.extend(st::RENDER_SCALES.iter().enumerate().map(|(i, p)| format!("{p}% of the output{}", at_size(&Settings { render_scale: i as u32 + 1, ..s.clone() }))));
-            rows.push(Row::choice("render-scale", "Render resolution", labels, s.render_scale as usize));
-        }
-        let caps: Vec<String> = FrameCap::ALL.iter().map(|c| c.label().to_string()).collect();
+        let limits: Vec<String> = FrameCap::ALL.iter().map(|c| c.label().to_string()).collect();
         let at = FrameCap::ALL.iter().position(|c| *c == s.frame_cap).unwrap_or(0);
-        rows.push(Row::choice("frame-cap", "Frame rate cap", caps, at));
-        rows.extend(self.dlss_rows());
-        let sug = st::suggest(&self.pc, screen, &s);
-        rows.push(Row::heading(if cfg!(target_os = "macos") { "Suggested for this Mac" } else { "Suggested for this computer" }));
-        for w in &sug.why {
-            rows.push(Row::info(w.clone(), ""));
-        }
-        let same = sug.settings == s;
-        rows.push(Row::action("use-suggested", "Use suggested").value(if same { "In use" } else { "" }).enabled(!same));
-        rows.push(Row::action("reset", "Reset settings…"));
-        rows.push(Row::action("open-settings", "Open the settings folder"));
-        rows.push(Row::action("back", "Back"));
-        let mut note = "How games start: these are their defaults, one set for every game. In a game, the PS button's Advanced Settings changes the same values.".to_string();
-        if self.cfg.saves.is_some() {
-            note.push_str(" Each game keeps its own settings in its own folder (Settings): these are the shared ones.");
-        }
-        if s.aa == st::AA_DLSS && !self.paths.upscalers().join("nvngx_dlss.dll").is_file() {
-            note.push_str("\n\nDLSS needs NVIDIA's nvngx_dlss.dll in the upscalers folder (an NVIDIA RTX card). Until then the game uses its own anti-aliasing.");
-        }
-        Page { title: "Display settings".into(), note: Some(note), rows }
+        rows.push(Row::choice("frame-cap", "Frame rate limit", limits, at));
+        rows.push(Row::info(frame_limit_text(s.frame_cap), ""));
+        rows.push(Row::choice("sharpness", "Sharpening", st::SHARPNESS.iter().map(|l| l.to_string()).collect(), s.sharpness as usize));
+        rows.push(Row::info("Changes the finished picture only.", ""));
+        rows.push(Row::choice("texture-memory", "Texture memory", st::TEXTURE_MEMORY.iter().map(|l| l.to_string()).collect(), s.texture_memory as usize));
+        rows.push(Row::info("Smaller textures, less video memory.", ""));
+        rows.push(Row::action("reset", "Reset"));
+        Page { title: "Display".into(), note: Some("How games are shown on this screen.".into()), rows }
     }
 
     fn save_display(&mut self) {
@@ -810,33 +878,12 @@ impl App {
                 let d = sv::import_dir(&self.paths);
                 self.open(&d);
             }
-            "convert" => self.go(Screen::ConvertAsk),
+            "convert" => self.open_optimize(),
             "convert-go" => self.start_convert(ctx),
-            "convert-keep" => {
-                self.conversion = None;
-                self.screen = Screen::Home;
-            }
-            "convert-delete" => self.go(Screen::DeleteConfirm),
-            "delete-yes" => {
-                self.screen = Screen::Home;
-                self.delete_original(ctx);
-            }
-            "games-folder" => {
-                if let Some(d) = self.pick_folder("Choose the folder with your games", self.cfg.games_dir()) {
-                    if self.cfg.saves.clone().or_else(|| self.paths.chosen_saves()).is_some_and(|s| saves_in_games(&s, &d)) {
-                        self.toast("The saves folder is inside that folder, which games cannot write to. Choose another saves folder first.");
-                        return;
-                    }
-                    self.cfg.games = Some(d);
-                    self.cfg.games_once = None;
-                    self.save_cfg();
-                    self.rescan(ctx);
-                }
-            }
             "saves-folder" => {
                 if let Some(d) = self.pick_folder("Where to keep your games' saves", self.paths.chosen_saves().as_ref()) {
-                    if self.cfg.games_dir().is_some_and(|g| saves_in_games(&d, g) || saves_in_games(&d.join("saves"), g)) {
-                        self.toast("Games cannot write inside the games folder. Choose a saves folder outside it.");
+                    if let Some(g) = self.cfg.readonly_holding(&d).or_else(|| self.cfg.readonly_holding(&d.join("saves"))) {
+                        self.toast(format!("Games cannot write inside {}, a games or add-ons folder. Choose a saves folder outside it.", g.display()));
                         return;
                     }
                     self.choose_saves(Some(&d));
@@ -848,11 +895,11 @@ impl App {
                 self.cfg.saves_before = self.cfg.saves.take();
                 self.save_cfg();
                 self.toast("Games use PriSm5's own folders now. The per-game folders were left as they are.");
-                self.go(Screen::Settings);
+                self.open_tab(Screen::Folders);
             }
             "per-game-on" => {
-                if self.cfg.saves_before.as_ref().is_some_and(|s| self.cfg.games_dir().is_some_and(|g| saves_in_games(s, g))) {
-                    self.toast("That folder is inside the games folder, which games cannot write to.");
+                if self.cfg.saves_before.as_ref().is_some_and(|s| self.cfg.readonly_holding(s).is_some()) {
+                    self.toast("That folder is inside a games or add-ons folder, which games cannot write to.");
                     return;
                 }
                 self.cfg.saves = self.cfg.saves_before.take();
@@ -871,36 +918,35 @@ impl App {
                     self.save_cfg();
                 }
             }
-            "display" => {
-                let s = Settings::load(&self.paths);
-                self.modes = Modes::read(&s);
-                self.display = Some(s);
-                self.go(Screen::Display);
+            "reset" => {
+                self.reset_tab = self.screen;
+                self.go(Screen::ResetConfirm);
             }
-            "use-suggested" => {
-                if let Some(s) = &self.display {
-                    let sug = st::suggest(&self.pc, screen_size(ctx), s);
-                    self.display = Some(sug.settings);
-                    self.save_display();
-                }
-            }
-            "reset" => self.go(Screen::ResetConfirm),
             "reset-yes" => {
-                let failed = st::reset(&self.paths);
-                self.display = Some(Settings::load(&self.paths));
-                self.toast(if failed.is_empty() { "Settings reset. Games start with their defaults.".to_string() } else { format!("Some settings could not be reset: {}", failed.join("; ")) });
-                self.screen = Screen::Display;
-                self.row = 0;
+                let tab = self.reset_tab;
+                let failed = match tab {
+                    Screen::Console => {
+                        self.console = crate::console::Console::default();
+                        let mut failed: Vec<String> = self.console.save(&self.paths).err().map(|e| e.to_string()).into_iter().collect();
+                        failed.extend(reset_advanced(&advanced_for(Screen::Console), &self.paths));
+                        failed
+                    }
+                    _ => st::reset_display(&self.paths).err().map(|e| e.to_string()).into_iter().collect(),
+                };
+                self.toast(if failed.is_empty() { format!("{} is back to its defaults.", tab.tab_name()) } else { format!("Some settings could not be reset: {}", failed.join("; ")) });
+                self.open_tab(tab);
             }
             "open-settings" => {
                 let d = self.paths.user.clone();
                 self.open(&d);
             }
             "computer" => self.go(Screen::Computer),
-            "controller" => self.go(Screen::Controller),
             "open-logs" => self.open_logs(),
             "advanced-reset" => {
-                let failed = reset_advanced(&advanced::here().collect::<Vec<_>>(), &self.paths);
+                if self.cfg.program.take().is_some() {
+                    self.save_cfg();
+                }
+                let failed = reset_advanced(&advanced_for(Screen::Advanced), &self.paths);
                 self.toast(if failed.is_empty() { format!("Advanced settings are Automatic again. {}", advanced::TAKES_EFFECT) } else { format!("Could not reset: {}", failed.join("; ")) });
             }
             "rescan" => {
@@ -909,7 +955,7 @@ impl App {
             }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             id => {
-                if !self.controller_activate(id) && !self.update_activate(id, ctx) && !self.windows_activate(id, ctx) {
+                if !self.folders_activate(row, ctx) && !self.controller_activate(id) && !self.update_activate(id, ctx) && !self.windows_activate(id, ctx) {
                     self.steam_activate(id, ctx);
                 }
             }
@@ -925,7 +971,7 @@ impl App {
             "update-channel" => self.update_choose_channel(at, ctx),
             // (Steam's overlay and Xbox Game Bar may also take the PS / Guide button: View + Menu
             // only keeps the game's panel off it.)
-            // (The row's `arg`: its setting's place in `advanced::here`, as `advanced_rows` made it.)
+            // (The row's `arg`: its setting's place in `advanced::here`, as `setting_rows` made it.)
             "advanced-setting" => {
                 let Some(s) = advanced::here().nth(row.arg) else { return };
                 let Some((key, _)) = s.options().get(at).cloned() else { return };
@@ -954,6 +1000,18 @@ impl App {
                     self.toast(format!("Could not keep the choice ({e})."));
                 }
             }
+            "tv-resolution" => {
+                self.console.tv_lines = crate::console::TV_RESOLUTIONS[at.min(crate::console::TV_RESOLUTIONS.len() - 1)].0;
+                self.save_console();
+            }
+            "game-preset" => {
+                self.console.preset = crate::console::Preset::ALL[at.min(crate::console::Preset::ALL.len() - 1)];
+                self.save_console();
+            }
+            "tv-refresh" => {
+                self.console.tv_hz = crate::console::TV_RATES[at.min(crate::console::TV_RATES.len() - 1)].0;
+                self.save_console();
+            }
             id => {
                 let Some(s) = self.display.as_mut() else { return };
                 match id {
@@ -967,18 +1025,13 @@ impl App {
                     "monitor" => {
                         let Some(m) = self.modes.monitors.get(at) else { return };
                         s.display.monitor = if m.primary { String::new() } else { m.device.clone() };
-                        (s.display.res, s.display.hz) = (None, 0);
+                        s.display.hz = 0;
                         self.modes = Modes::read(s);
                     }
-                    "resolution" => s.display.res = at.checked_sub(1).and_then(|i| self.modes.resolutions.get(i).copied()),
                     "refresh" => s.display.hz = at.checked_sub(1).and_then(|i| self.modes.rates.get(i).copied()).unwrap_or(0),
-                    "upscaler" => {
-                        let (values, _, _) = options_of(&st::anti_aliasing(), s.aa, |_| String::new());
-                        s.aa = values[at.min(values.len() - 1)];
-                    }
-                    "upscale-mode" => s.upscale_mode = at as u32,
-                    "render-scale" => s.render_scale = at as u32,
                     "frame-cap" => s.frame_cap = FrameCap::ALL[at.min(FrameCap::ALL.len() - 1)],
+                    "sharpness" => s.sharpness = at.min(st::SHARPNESS.len() - 1) as u32,
+                    "texture-memory" => s.texture_memory = at.min(st::TEXTURE_MEMORY.len() - 1) as u32,
                     _ => return,
                 }
                 self.save_display();
@@ -987,17 +1040,12 @@ impl App {
     }
 
     fn toggle(&mut self, id: &str, on: bool, ctx: &egui::Context) {
+        if self.optimize_toggle(id, on) {
+            return;
+        }
         match id {
             "owned" => self.set_owned(on),
             "addons" => self.set_addons(on),
-            "fullscreen" => {
-                self.cfg.fullscreen = on;
-                self.save_cfg();
-            }
-            "advanced" => {
-                self.cfg.advanced = on;
-                self.save_cfg();
-            }
             "update-auto" => self.update_toggle_auto(on),
             "prepare-tour" | "prepare-after-update" => {
                 if id == "prepare-tour" {
@@ -1024,25 +1072,59 @@ impl App {
         self.list_top = 0;
     }
 
+    /// Settings' tab `tab` shown, what it shows read anew.
+    pub(crate) fn open_tab(&mut self, tab: Screen) {
+        match tab {
+            Screen::Display => {
+                let s = Settings::load(&self.paths);
+                self.modes = Modes::read(&s);
+                self.display = Some(s);
+            }
+            Screen::Console => self.console = crate::console::Console::load(&self.paths),
+            _ => {}
+        }
+        self.last_tab = tab;
+        self.go(tab);
+    }
+
+    /// os.txt's old "Start games fullscreen", moved to Window mode once (on: the player's own
+    /// fullscreen kind, else borderless; off: a window) and then left out of os.txt.
+    pub(crate) fn move_start_fullscreen(&mut self) {
+        let Some(on) = self.cfg.start_fullscreen else { return };
+        let mut s = Settings::load(&self.paths);
+        s.window_mode = st::window_mode_for_start_fullscreen(on, s.window_mode);
+        if let Err(e) = s.save(&self.paths) {
+            self.toast(format!("Could not keep the window mode: {e}"));
+            return;
+        }
+        self.cfg.start_fullscreen = None;
+        self.save_cfg();
+    }
+
     /// Back: the page this one was opened from.
     pub(crate) fn back(&mut self) {
+        // (Settings' tabs go back to the games; with no games folder chosen there is nothing to
+        // go back to.)
+        if self.screen.tab().is_some() {
+            if !self.cfg.no_games_folder() {
+                self.go(Screen::Home);
+            }
+            return;
+        }
         let to = match self.windows_back() {
             Some(Some(to)) => to,
             Some(None) => return,
             None if self.controller_back().is_some() => self.controller_back().unwrap_or(Screen::Settings),
+            None if self.folders_back().is_some() => self.folders_back().unwrap_or(Screen::Settings),
             None => match self.screen {
-                Screen::Display | Screen::Computer | Screen::PerGameConfirm | Screen::Updates => Screen::Settings,
+                Screen::Computer | Screen::Updates => Screen::Settings,
+                Screen::PerGameConfirm => Screen::Folders,
                 Screen::UpdateNotes => self.upd.notes_from,
-                Screen::ResetConfirm => Screen::Display,
+                Screen::ResetConfirm => self.reset_tab,
                 Screen::SteamConfirm if self.steam.from_settings => Screen::Settings,
                 Screen::Saves | Screen::Install | Screen::Shaders | Screen::ConvertAsk | Screen::SteamConfirm => Screen::Options,
                 Screen::RestoreConfirm => Screen::Saves,
                 Screen::UninstallConfirm => Screen::Install,
-                Screen::Settings if self.cfg.games_dir().is_none() => return,
-                Screen::Converted | Screen::DeleteConfirm => {
-                    self.conversion = None;
-                    Screen::Home
-                }
                 _ => Screen::Home,
             },
         };
@@ -1050,20 +1132,6 @@ impl App {
         let from = self.screen;
         self.go(to);
         self.return_row = Some(from);
-    }
-
-    fn convert_page(&self) -> Page {
-        let rows = match self.screen {
-            Screen::ConvertAsk => vec![Row::action("convert-go", "Convert"), Row::action("back", "Cancel")],
-            Screen::Converted => vec![Row::action("convert-keep", "Keep the original"), Row::action("convert-delete", "Delete the original")],
-            _ => vec![Row::action("back", "Cancel"), Row::action("delete-yes", "Delete it")],
-        };
-        let title = match self.screen {
-            Screen::ConvertAsk => format!("Convert {} to .zar", self.sel_title()),
-            Screen::Converted => format!("{} is converted", self.conversion.as_ref().map(|c| c.title.clone()).unwrap_or_default()),
-            _ => "Delete the original?".to_string(),
-        };
-        Page { title, note: Some(self.convert_note()), rows }
     }
 }
 
@@ -1103,37 +1171,42 @@ mod tests {
         }
     }
 
-    /// Off: the switch alone. On: every setting given, Automatic first and in use until one is
-    /// chosen, its sentence under it, when changes take effect said once, and Reset all.
+    /// Every setting given, Automatic first and in use until one is chosen, its sentence under
+    /// it; Reset all brings them back.
     #[test]
-    fn the_advanced_section_follows_the_settings_list() {
+    fn setting_rows_follow_the_list() {
         let (p, dir) = folders("rows");
-        let list = [&FIRST, &SECOND];
-        assert_eq!(advanced_rows(false, &list, &p), [Row::toggle("advanced", "Show advanced settings", false)]);
-        let rows = advanced_rows(true, &list, &p);
-        assert_eq!(rows.iter().filter(|r| r.label == advanced::TAKES_EFFECT).count(), 1);
+        let list = [(0, &FIRST), (1, &SECOND)];
+        let rows = setting_rows(&list, &p);
         let settings: Vec<&Row> = rows.iter().filter(|r| r.id == "advanced-setting").collect();
         assert_eq!(settings.iter().map(|r| r.arg).collect::<Vec<_>>(), [0, 1]);
         assert_eq!(chosen_at(settings[0]), ("First", vec!["Automatic (A)".into(), "A".into(), "B".into()], 0));
         assert!(rows.iter().any(|r| r.label == "The second."));
-        let reset = |rows: &[Row]| rows.iter().find(|r| r.id == "advanced-reset").unwrap().enabled;
-        assert!(!reset(&rows), "nothing chosen: nothing to reset");
-
         FIRST.choose(&p, Some("b")).unwrap();
-        let rows = advanced_rows(true, &list, &p);
+        let rows = setting_rows(&list, &p);
         assert_eq!(chosen_at(rows.iter().find(|r| r.id == "advanced-setting").unwrap()).2, 2);
-        assert!(reset(&rows));
         assert!(reset_advanced(&list, &p).is_empty());
         assert_eq!(FIRST.chosen(&p), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A system no setting is read on says so instead of an empty section.
+    /// Each advanced setting is on one tab: HDR on Console, the harmless ones on System, touch
+    /// mode on Controller, the rest on Advanced; each keeps its place in `advanced::here`.
     #[test]
-    fn no_settings_here_is_said() {
-        let (p, _) = folders("none");
-        let rows = advanced_rows(true, &[], &p);
-        assert!(rows.iter().any(|r| r.label.starts_with("There are no advanced settings")));
-        assert!(!rows.iter().any(|r| r.id == "advanced-reset"));
+    fn advanced_settings_are_on_their_tabs() {
+        let ids = |t| advanced_for(t).iter().map(|(_, s)| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(Screen::Console), ["hdr", "hdr_range", "hdr_peak", "hdr_full_screen", "hdr_black"]);
+        assert!(ids(Screen::Settings).iter().all(|id| SYSTEM_SETTINGS.contains(id)));
+        assert!(ids(Screen::Settings).contains(&"build_shaders_first"));
+        assert!(ids(Screen::Controller).iter().all(|id| CONTROLLER_SETTINGS.contains(id)));
+        let adv = ids(Screen::Advanced);
+        assert!(adv.iter().all(|id| !CONSOLE_SETTINGS.contains(id) && !SYSTEM_SETTINGS.contains(id) && !CONTROLLER_SETTINGS.contains(id)));
+        let total: usize = crate::app::TABS.iter().map(|t| advanced_for(*t).len()).sum();
+        assert_eq!(total, advanced::here().count(), "every setting on exactly one tab");
+        for t in crate::app::TABS {
+            for (i, s) in advanced_for(t) {
+                assert_eq!(advanced::here().nth(i).map(|x| x.id), Some(s.id));
+            }
+        }
     }
 }

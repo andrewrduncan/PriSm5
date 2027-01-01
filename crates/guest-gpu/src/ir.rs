@@ -186,7 +186,7 @@ impl Dma {
 pub enum Sync {
     /// EVENT_WRITE: the event word; occlusion counter dumps name where they go.
     Event { event: u32, counters: Option<u64> },
-    /// ACQUIRE_MEM: its cache actions (GCR_CNTL) are in the packet's words.
+    /// ACQUIRE_MEM: its cache actions (GCR_CNTL, the packet's last word) are in the packet's words.
     Acquire { words: Body },
     /// PFP_SYNC_ME.
     PfpSyncMe,
@@ -195,6 +195,9 @@ pub enum Sync {
 impl Sync {
     pub const ZPASS_DONE: u32 = 0x15;
     pub const PIXEL_PIPE_STAT_DUMP: u32 = 0x39;
+    /// The place of ACQUIRE_MEM's GCR_CNTL in its words, and that word's GL2_WB: the L2 is written back.
+    pub const GCR_WORD: u32 = 6;
+    pub const GCR_GL2_WB: u32 = 1 << 15;
 }
 
 /// RELEASE_MEM: a label or timestamp after the work before it, cache actions, an interrupt.

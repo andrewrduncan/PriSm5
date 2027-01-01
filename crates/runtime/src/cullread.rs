@@ -14,13 +14,13 @@
 //! went missing for a frame, showing black or the beams behind them (the user's videos,
 //! 2026-11-15). The wait (`read_wait`, 2026-11-15): a read waits until the GPU work submitted
 //! so far that writes the array has completed (an inline check of two counters; the call only
-//! while a writer is in flight). The hold: a blank record (the clear's state; a culled object's
-//! record keeps its other words: instances, first index and instance, with a count of 0) read
-//! non-zero within the last `HOLD_FLIPS` flips, in the same array, reads as non-zero (a static
-//! 1; the title only tests it) instead of 0, for the culls not yet submitted at the read. Real
-//! culls pass as they are (a hold of every recent zero kept culled objects visible for two
-//! more flips: in the four-cutscene script ~270 a flip and the title's GPU memory ~300 MB
-//! higher).
+//! while a writer is in flight).
+//!
+//! Until 2027-01-01 a hold stood beside the wait: a blank record (the clear's state) read non-zero
+//! within the last two flips read as non-zero, for culls not yet submitted at the read. With the
+//! wait in place it had no case left: switched off and counted, 0 reads in two runs (the tunnel
+//! with the camera turning, 10,424 frames; on foot from there into the open, ~21,500 frames, where
+//! 22,379 reads waited). `DS_CULLREAD_DIAG=1` still has it.
 //!
 //! The view masks (2026-11-15): the title's frustum culling also runs on the GPU. Per object set
 //! a dispatch (eboot+0xa1f930) writes four bit masks (a bit an object) and publishes them in the
@@ -34,13 +34,11 @@
 //! other objects' triangles (the user's 0.1.0 videos 3 and 4). Each walk now first waits for the
 //! GPU work in flight that writes the masks it reads (`wait_masks`).
 //!
-//! One array is read (0x1008a9ea10) where this was measured; the table still keys entries by
-//! array (a hash of r10 picks a slot of `HOLD_LEN` entries, r10's low half tags the entry), so
-//! a view with arrays of its own would not hold another's objects.
+//! One array is read (0x1008a9ea10) where this was measured.
 //!
-//! The hold is an inline insertion (`hold_code`: the read runs ~3,400 times a frame in the
+//! The wait is an inline insertion (`wait_code`: the read runs ~3,400 times a frame in the
 //! tunnel; a hook's register save would cost more). Diagnosis (`DS_CULLREAD_DIAG`, a hook in
-//! its place, DIAGNOSTICS.md): 1 the same hold, with reads, zeros and holds logged per flip and
+//! its place, DIAGNOSTICS.md): 1 the former hold, with reads, zeros and holds logged per flip and
 //! array; 0 no hold; 2 the hold with held reads sampled for a refill; 3 the hold with record 0's
 //! words logged at its 0 reads; 4 the hold with each read waiting for the GPU work in flight
 //! that writes the array (at most 100 ms); 5 that wait without the hold; 7 as 4, and first a
@@ -53,7 +51,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Flips a non-zero read holds a record.
+/// Diagnosis (`read_hook`): flips a non-zero read holds a record. Its table keys entries by array
+/// (a hash of r10 picks a slot, r10's low half tags the entry).
 pub const HOLD_FLIPS: u32 = 2;
 /// Records a slot covers (dword index of the first word; the title's arrays have 75,000).
 const HOLD_BITS: u32 = 17;
@@ -75,12 +74,6 @@ fn entry(r10: u64, rbx: u64) -> &'static AtomicU64 {
 }
 
 static ONE: u32 = 1;
-
-/// The inline hold's addresses: the table, the current flip's counter and the word a held read
-/// is pointed at.
-fn hold_addrs() -> (u64, u64, u64) {
-    (table().as_ptr() as u64, crate::hle::libs::videoout::QUEUED_FLIP.as_ptr() as u64, &ONE as *const u32 as u64)
-}
 
 /// The array the title reads (its first byte; 0 until its first read: `read_wait`).
 static ARRAY: AtomicU64 = AtomicU64::new(0);
@@ -568,24 +561,20 @@ pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
 }
 
 /// The code inserted before the read (registers kept, flags clobbered: the displaced `cmp`
-/// sets them; the red zone stepped over): first the wait (`read_wait`, called with every
-/// caller-saved register and the SSE state kept, only when r10 is not the known array or a
-/// batch writing it has not completed), then the hold. `counter` counts the held reads.
-pub fn hold_code(counter: u64) -> Vec<u8> {
+/// sets them; the red zone stepped over): the wait (`read_wait`, called with every caller-saved
+/// register and the SSE state kept, only when r10 is not the known array or a batch writing it
+/// has not completed). `counter` counts those calls.
+pub fn wait_code(counter: u64) -> Vec<u8> {
     use iced_x86::code_asm::*;
-    let (tab, flip, one) = hold_addrs();
     let (array, array_seq, done) = (&ARRAY as *const AtomicU64 as u64, &ARRAY_SEQ as *const AtomicU64 as u64, crate::gpu::exec::done_atomic_addr());
     let wait = read_wait as *const () as usize as u64;
     let asm = || -> Result<Vec<u8>, IcedError> {
         let mut a = CodeAssembler::new(64)?;
-        let mut zero = a.create_label();
         let mut done_l = a.create_label();
         let mut slow = a.create_label();
-        let mut hold = a.create_label();
         a.lea(rsp, ptr(rsp - 0x80))?;
         a.push(rax)?;
         a.push(rcx)?;
-        a.push(rdx)?;
         // The wait: nothing to do while r10 is the known array and its latest writer completed.
         a.mov(rax, array)?;
         a.cmp(r10, qword_ptr(rax))?;
@@ -594,11 +583,13 @@ pub fn hold_code(counter: u64) -> Vec<u8> {
         a.mov(rax, qword_ptr(rax))?;
         a.mov(rcx, done)?;
         a.cmp(rax, qword_ptr(rcx))?;
-        a.jbe(hold)?;
+        a.jbe(done_l)?;
         a.set_label(&mut slow)?;
+        a.mov(rax, counter)?;
+        a.lock().inc(qword_ptr(rax))?;
         // `read_wait(r10)`: the other caller-saved registers, rbx and rbp (the stack's
         // alignment), the SSE state.
-        for r in [rsi, rdi, r8, r9, r10, r11, rbx, rbp] {
+        for r in [rdx, rsi, rdi, r8, r9, r10, r11, rbx, rbp] {
             a.push(r)?;
         }
         a.mov(rbp, rsp)?;
@@ -610,62 +601,16 @@ pub fn hold_code(counter: u64) -> Vec<u8> {
         a.call(rax)?;
         a.fxrstor64(ptr(rsp))?;
         a.mov(rsp, rbp)?;
-        for r in [rbp, rbx, r11, r10, r9, r8, rdi, rsi] {
+        for r in [rbp, rbx, r11, r10, r9, r8, rdi, rsi, rdx] {
             a.pop(r)?;
         }
-        a.set_label(&mut hold)?;
-        a.cmp(rbx, HOLD_LEN as i32)?;
-        a.jae(done_l)?;
-        // The entry: slot (r10 * HASH) >> (64 - SLOT_BITS), then the record.
-        a.mov(rax, HASH)?;
-        a.imul_2(rax, r10)?;
-        a.shr(rax, 64 - SLOT_BITS)?;
-        a.shl(rax, HOLD_BITS)?;
-        a.add(rax, rbx)?;
-        a.mov(rdx, tab)?;
-        a.lea(rdx, ptr(rdx + rax * 8))?;
-        a.mov(rcx, flip)?;
-        a.mov(ecx, dword_ptr(rcx))?;
-        a.mov(eax, dword_ptr(r10 + rbx * 4))?;
-        a.test(eax, eax)?;
-        a.jz(zero)?;
-        // Seen: (flip << 32) | r10's low half.
-        a.shl(rcx, 32)?;
-        a.mov(eax, r10d)?;
-        a.or(rax, rcx)?;
-        a.mov(qword_ptr(rdx), rax)?;
-        a.jmp(done_l)?;
-        a.set_label(&mut zero)?;
-        // Only a blank record (the clear's state; a culled object's record keeps its other
-        // words) ...
-        a.mov(eax, dword_ptr(r10 + rbx * 4 + 4))?;
-        a.or(eax, dword_ptr(r10 + rbx * 4 + 8))?;
-        a.or(eax, dword_ptr(r10 + rbx * 4 + 12))?;
-        a.or(eax, dword_ptr(r10 + rbx * 4 + 16))?;
-        a.jnz(done_l)?;
-        // ... read non-zero lately in the same array.
-        a.mov(rax, qword_ptr(rdx))?;
-        a.test(rax, rax)?;
-        a.jz(done_l)?;
-        a.cmp(eax, r10d)?;
-        a.jne(done_l)?;
-        a.shr(rax, 32)?;
-        a.sub(ecx, eax)?;
-        a.cmp(ecx, HOLD_FLIPS as i32)?;
-        a.ja(done_l)?;
-        a.mov(rax, counter)?;
-        a.lock().inc(qword_ptr(rax))?;
-        a.mov(r10, one)?;
-        a.lea(rax, ptr(rbx * 4))?;
-        a.sub(r10, rax)?;
         a.set_label(&mut done_l)?;
-        a.pop(rdx)?;
         a.pop(rcx)?;
         a.pop(rax)?;
         a.lea(rsp, ptr(rsp + 0x80))?;
         a.assemble(0)
     };
-    asm().expect("culling read hold: assembly")
+    asm().expect("culling read wait: assembly")
 }
 
 /// Diagnosis: per flip, each array's reads, zeros and holds; mode 2's sampled holds (still 0,
@@ -738,7 +683,7 @@ fn wait_pending(r10: u64) {
 }
 
 guest! {
-/// Diagnosis: at the read (before it), the hold of `hold_code` (unless mode 0 or 5) and the log.
+/// Diagnosis: at the read (before it), the former hold (unless mode 0 or 5) and the log.
 pub extern "sysv64" fn read_hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     let (rbx, r10) = (r(3), r(10));
@@ -890,10 +835,9 @@ pub extern "sysv64" fn read_hook(regs: *const u64, _arg: u32) {
 }
 
 guest! {
-/// The native build's form of `hold_code` (a translation patch's hook before the read): the
-/// wait for the GPU's writes of the array (`read_wait`), then the hold (`read_hook`).
-pub extern "sysv64" fn hold_hook(regs: *const u64, arg: u32) {
+/// The native build's form of `wait_code` (a translation patch's hook before the read): the
+/// wait for the GPU's writes of the array (`read_wait`).
+pub extern "sysv64" fn wait_hook(regs: *const u64, _arg: u32) {
     read_wait(unsafe { *regs.add(10) });
-    read_hook(regs, arg);
 }
 }

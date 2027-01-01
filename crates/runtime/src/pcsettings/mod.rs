@@ -60,7 +60,6 @@ impl Item {
             ItemKind::AntiAliasing => aa_list().iter().map(|(_, o)| o.to_string()).collect(),
             ItemKind::Display(k) => match k {
                 0 => crate::display::monitor_options(),
-                1 => crate::display::resolution_options(),
                 _ => crate::display::refresh_options(),
             },
         }
@@ -98,13 +97,9 @@ pub fn items() -> Vec<Item> {
             id: s("WindowMode"),
             label: s("Window Mode"),
             tooltip: s("A window or fullscreen. F11, Alt+Enter, Ctrl+F or Cmd+F on a Mac switch too."),
-            kind: ItemKind::Choice(vec![s("Windowed"), s("Borderless Fullscreen"), s("Fullscreen")], 0),
-        },
-        Item {
-            id: s("Resolution"),
-            label: s("Resolution"),
-            tooltip: s("The screen's resolution in Fullscreen mode."),
-            kind: ItemKind::Display(1),
+            // (Borderless fullscreen by default since 2027-01-01: PriSm5 OS's old "Start games
+            // fullscreen", on by default, is gone.)
+            kind: ItemKind::Choice(vec![s("Windowed"), s("Borderless Fullscreen"), s("Fullscreen")], 1),
         },
         Item {
             id: s("RenderScale"),
@@ -127,7 +122,7 @@ pub fn items() -> Vec<Item> {
         Item {
             id: s("FrameRateLimit"),
             label: s("Frame Rate Limit"),
-            tooltip: s("60 FPS is the original. Uncapped shows frames as soon as they are ready. Automatic keeps 60 where this computer holds it and 30 where it does not, for even pacing."),
+            tooltip: s("60 FPS is the original. 30 FPS: a steadier picture and less heat if a game can't hold 60; it doesn't make a slow game faster. Uncapped: some games may run too fast. Automatic keeps 60 where this computer holds it and 30 where it does not."),
             kind: ItemKind::Choice(vec![s("30 FPS"), s("60 FPS"), s("Uncapped"), s("Automatic")], 1),
         },
     ]
@@ -171,13 +166,13 @@ pub fn graphics_items() -> Vec<Item> {
             label: s("Texture Memory"),
             // (`gpu::images::MIP_DROP`: large textures made without their first one or two
             // levels, which then never draw sharper than the next. Textures loaded after a change.)
-            tooltip: s("Less memory for large textures, for computers with 16 GB of memory. Reduced (about 1.6 GB less) and Low (about 2 GB less) draw them a little softer up close and cost up to about 1 fps. Applies to textures loaded from now on."),
+            tooltip: s("Smaller textures, less video memory. Reduced and Low draw large textures a little softer up close. Applies to textures loaded from now on."),
             kind: ItemKind::Choice(vec![s("Full"), s("Reduced"), s("Low")], 0),
         },
         Item {
             id: s("Sharpness"),
             label: s("Sharpening"),
-            tooltip: s("Sharpens the image. Off is the original."),
+            tooltip: s("Changes the finished picture only. Off is the original."),
             kind: ItemKind::Choice(vec![s("Off"), s("25%"), s("50%"), s("75%"), s("100%")], 0),
         },
         #[cfg(windows)]
@@ -227,8 +222,8 @@ pub fn graphics_items() -> Vec<Item> {
         },
         Item {
             id: s("RefreshRate"),
-            label: s("Refresh Rate"),
-            tooltip: s("The screen's refresh rate in Fullscreen mode (Automatic keeps motion even)."),
+            label: s("Screen Refresh Rate"),
+            tooltip: s("The screen's own refresh rate in Fullscreen mode, not what the game is told (Automatic keeps motion even)."),
             kind: ItemKind::Display(2),
         },
         Item {
@@ -248,11 +243,13 @@ pub fn graphics_items() -> Vec<Item> {
 }
 
 /// The window's Advanced Settings panel (`crate::panel`): the catalog's settings it offers, in
-/// its order (the owner's list of 2026-12-10: the frame rate limit, the render size, the output,
-/// the upscaler and its mode, sharpening). The game's own settings and the key and button
-/// bindings are not in it. `panel_items` takes these from the catalog and keeps those this
+/// its order: what PriSm5 does with the finished picture on this screen (the frame rate limit,
+/// the window, the monitor and its refresh rate, sharpening, texture memory). The render size,
+/// the upscaler and its mode and the output resolution are gone from it (2027-01-01): a PS5 game
+/// chooses its own render size, and they worked in one game only. The game's own settings and the
+/// key and button bindings are not in it. `panel_items` takes these from the catalog and keeps those this
 /// platform has (`panel_offers`).
-pub const PANEL_IDS: [&str; 10] = ["FrameRateLimit", "RenderScale", "WindowMode", "Monitor", "Resolution", "RefreshRate", "AntiAliasing", "UpscaleMode", "Sharpness", "TextureMemory"];
+pub const PANEL_IDS: [&str; 6] = ["FrameRateLimit", "WindowMode", "Monitor", "RefreshRate", "Sharpness", "TextureMemory"];
 
 /// The platforms the panel tells apart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -274,28 +271,25 @@ impl Platform {
     }
 }
 
-/// What this session has that the panel's choices depend on: an upscaler ready beyond the
-/// game's TAA (DLSS, FSR, XeSS or MetalFX) and the monitor's lists (Windows' exclusive mode).
+/// What this session has that the panel's choices depend on: the system (Windows' exclusive
+/// mode and monitor choice).
 #[derive(Clone, Copy, Debug)]
 pub struct PanelHost {
     pub platform: Platform,
-    pub upscaler: bool,
 }
 
 impl PanelHost {
     pub fn now() -> Self {
-        PanelHost { platform: Platform::this(), upscaler: aa_list().iter().any(|(c, _)| *c >= AA_DLSS) }
+        PanelHost { platform: Platform::this() }
     }
 }
 
-/// Whether the panel offers the setting `id` of options `options` on `host`: the monitor,
-/// fullscreen resolution and refresh rate only on Windows (the only window with an exclusive
-/// mode and a monitor choice) and only with more than one choice; the Upscaling mode only with
-/// an upscaler ready (Linux has none yet).
+/// Whether the panel offers the setting `id` of options `options` on `host`: the monitor and the
+/// screen's refresh rate only on Windows (the only window with an exclusive mode and a monitor
+/// choice) and only with more than one choice.
 pub fn panel_offers(id: &str, options: usize, host: PanelHost) -> bool {
     match id {
-        "Monitor" | "Resolution" | "RefreshRate" => host.platform == Platform::Windows && options > 1,
-        "UpscaleMode" => host.upscaler,
+        "Monitor" | "RefreshRate" => host.platform == Platform::Windows && options > 1,
         _ => true,
     }
 }
@@ -497,21 +491,10 @@ pub fn apply() {
     // `DS_FULLSCREEN` (0, 1 or 2; test runs) holds over the setting for the whole run, not only
     // at the window's opening: until 2026-12-01 the first application here turned a test's
     // window (`DS_FULLSCREEN=0`) into the dev settings' exclusive fullscreen on the user's screen.
-    // `PRISM5_START_FULLSCREEN` (PriSm5 OS's Start games fullscreen) only chooses the mode the
-    // game opens in: a fullscreen one (the player's own fullscreen kind, else borderless) or the
-    // window. It becomes the setting, so the panel shows it and the player changes it as ever.
-    // (Until 2026-12-18 PriSm5 OS gave DS_FULLSCREEN, which held, and Window Mode did nothing.)
+    // (PriSm5 OS's Start games fullscreen, PRISM5_START_FULLSCREEN, overwrote Window Mode at
+    // every start until 2027-01-01; Window Mode is the only setting now.)
     static WINDOW_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     let forced = std::env::var("DS_FULLSCREEN").ok().and_then(|v| v.trim().parse::<u32>().ok());
-    if forced.is_none() && WINDOW_MODE.load(std::sync::atomic::Ordering::Relaxed) == u32::MAX {
-        if let Some(start) = std::env::var("PRISM5_START_FULLSCREEN").ok().map(|v| v.trim() == "1") {
-            let own = get("WindowMode").unwrap_or(0);
-            let m = start_mode(start, own);
-            if m != own {
-                let _ = store::set_by_name("Setting_PC_WindowMode", &m.to_string());
-            }
-        }
-    }
     if let Some(m) = forced.or_else(|| get("WindowMode")) {
         if WINDOW_MODE.swap(m, std::sync::atomic::Ordering::Relaxed) != m {
             crate::gpu::window::set_window_mode(m.min(2));
@@ -639,16 +622,6 @@ pub fn region_param(own: i32) -> i32 {
     }
 }
 
-/// The mode a game opens in when PriSm5 OS says fullscreen or not (`start`): the player's
-/// own fullscreen kind (borderless or exclusive), else borderless; or the window.
-fn start_mode(start: bool, own: u32) -> u32 {
-    match (start, own) {
-        (false, _) => 0,
-        (true, 1 | 2) => own,
-        (true, _) => 1,
-    }
-}
-
 /// The PC tab's Window Mode (0 windowed, 1 borderless, 2 exclusive fullscreen).
 pub fn window_mode() -> Option<u32> {
     store::value("Setting_PC_WindowMode")
@@ -699,8 +672,9 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
     // the display path most likely to differ between drivers). The PC settings' HDR Off of
     // before is carried over from this file's text.
     crate::hdr::init(path.with_file_name("advanced.txt"), safe, &std::fs::read_to_string(&path).unwrap_or_default());
+    // (Safe mode starts in a window, whatever the default.)
     if safe {
-        store::init_session(defs, &[]);
+        store::init_session(defs, &[("Setting_PC_WindowMode", 0)]);
     } else {
         store::init(path, defs);
     }
@@ -709,15 +683,6 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
 
 #[cfg(test)]
 mod frame_generation_tests {
-    /// PriSm5 OS's Start games fullscreen keeps the player's fullscreen kind; off, the window.
-    #[test]
-    fn start_mode_keeps_the_players_fullscreen_kind() {
-        assert_eq!(super::start_mode(true, 0), 1);
-        assert_eq!(super::start_mode(true, 1), 1);
-        assert_eq!(super::start_mode(true, 2), 2);
-        assert_eq!(super::start_mode(false, 2), 0);
-    }
-
     /// Linux keeps its FSR3 row whatever the Streamline side says (`gpu::framegen`; the 0.1.10
     /// merge's filter hid it, and the bench replays ran without frame generation).
     #[test]

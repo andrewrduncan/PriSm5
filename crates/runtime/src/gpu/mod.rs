@@ -19,6 +19,7 @@ pub mod cp;
 pub mod front;
 pub mod ircheck;
 pub mod labelhold;
+pub mod linearback;
 pub mod pace;
 pub mod shaderpause;
 pub mod buildfirst;
@@ -48,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 348] = [
+    static ALL: [Tunable; 369] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -64,8 +65,7 @@ pub mod tune {
         Tunable { name: "lod_stats", env: "DS_LOD_STATS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "cmp_emulate", env: "DS_CMP_EMULATE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_waits", env: "DS_TEX_WAITS", default: 1, value: AtomicU64::new(UNSET) },
-        // (0 on Metal: batch-start copies into video memory are copies within the one memory there.)
-        Tunable { name: "pre_max", env: "DS_PRE_MAX", default: if cfg!(gpu_metal) { 0 } else { 8 << 20 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "pre_max", env: "DS_PRE_MAX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scratch_writes", env: "DS_SCRATCH_WRITES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "trace_sync", env: "DS_TRACE_SYNC_N", default: 0, value: AtomicU64::new(UNSET) },
         // (Off on Metal: the CPU and GPU share one memory there, so a home's video-memory copy
@@ -128,7 +128,7 @@ pub mod tune {
         Tunable { name: "wait_ahead", env: "DS_WAIT_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "marks_unlocked", env: "DS_MARKS_UNLOCKED", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lock_relief", env: "DS_LOCK_RELIEF", default: 3, value: AtomicU64::new(UNSET) },
-        Tunable { name: "prep_pool", env: "DS_PREP_POOL", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "prep_pool", env: "DS_PREP_POOL", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "ww_probe", env: "DS_WW_PROBE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cmdbuf_merge", env: "DS_CMDBUF_MERGE", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_spins", env: "DS_PAR_SPINS", default: 512, value: AtomicU64::new(UNSET) },
@@ -375,7 +375,7 @@ pub mod tune {
         Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_ahead", env: "DS_TABLE_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "list_memo", env: "DS_LIST_MEMO", default: 1, value: AtomicU64::new(UNSET) },
@@ -406,6 +406,33 @@ pub mod tune {
         Tunable { name: "pause_direct", env: "DS_PAUSE_DIRECT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_sample", env: "DS_FIRST_SAMPLE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "picked_null", env: "DS_PICKED_NULL", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "first_feeds", env: "DS_FIRST_FEEDS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "whole_arrays", env: "DS_WHOLE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "two_stencils", env: "DS_TWO_STENCILS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "table_memo", env: "DS_TABLE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "depth_looks", env: "DS_DEPTH_LOOKS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "map_run_memo", env: "DS_MAP_RUN_MEMO", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "texture_facts", env: "DS_TEXTURE_FACTS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "sync_census", env: "DS_SYNC_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "stock_holds", env: "DS_STOCK_HOLDS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "unbind_words", env: "DS_UNBIND_WORDS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "page_sums", env: "DS_PAGE_SUMS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reset_twins", env: "DS_RESET_TWINS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mark_blocks", env: "DS_MARK_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
+        // The absolute ends of the title's waits count from its own time of day (0: from the host's).
+        Tunable { name: "abs_wait_clock", env: "DS_ABS_WAIT_CLOCK", default: 1, value: AtomicU64::new(UNSET) },
+        // A thread that only asks with waits of zero, over and over, waits this long (us; 0: never).
+        Tunable { name: "spin_wait", env: "DS_SPIN_WAIT", default: 200, value: AtomicU64::new(UNSET) },
+        Tunable { name: "linear_kin", env: "DS_LINEAR_KIN", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "stock_apart", env: "DS_STOCK_APART", default: 1, value: AtomicU64::new(UNSET) },
+        // Microseconds a thread rests that is caught searching for work (`searchers`; 0: off), and the
+        // bytes of the place such threads stand in (0: its own size).
+        Tunable { name: "search_rest", env: "DS_SEARCH_REST", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "search_place", env: "DS_SEARCH_PLACE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 0, value: AtomicU64::new(UNSET) },
+        // (Off: a title that makes its linear images anew all the time has each of them put under watch:
+        // GTA VI's frame took 72.6 ms instead of 60.0, 2027-01-01. The packs that need it set it.)
+        Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1791,7 +1818,8 @@ pub mod tune {
 
     /// The image keys of a stage's textures are taken as a whole where this thread has met the same
     /// list (`images::stage_keys`); 0: one look-up a texture. 2: both, compared (`profile report`
-    /// counts differences). Live.
+    /// counts differences). 3: the lists of all threads are shared, and made under the image
+    /// cache's lock too where a look-up took it; 4: as 3, compared. Live.
     #[inline]
     pub fn key_lists() -> u64 {
         get(KEY_LISTS)
@@ -1872,6 +1900,17 @@ pub mod tune {
     #[inline]
     pub fn order_stamps() -> u64 {
         get(ORDER_STAMPS)
+    }
+
+    const HOLE_PIECES: usize = 367;
+
+    /// A buffer of at most this many MiB that goes on past a hole in the guest's mappings is
+    /// placed in front end 2's mirror with every mapped piece of it, and bound up to the end of the
+    /// last one (`exec::Exec::fe2_place`). 0: placed and bound up to the first hole; what lies
+    /// behind reads 0 and stores there are lost. Live.
+    #[inline]
+    pub fn hole_pieces() -> u64 {
+        get(HOLE_PIECES)
     }
 
     const WHOLE_RUNS: usize = 327;
@@ -1969,6 +2008,107 @@ pub mod tune {
     const LABEL_MERGES: usize = 342;
     const STENCIL_SIDES: usize = 343;
     const PICKED_NULL: usize = 347;
+    const FIRST_FEEDS: usize = 348;
+    const WHOLE_ARRAYS: usize = 349;
+    const TWO_STENCILS: usize = 350;
+    const MAP_RUN_MEMO: usize = 353;
+    const TEXTURE_FACTS: usize = 354;
+    const SYNC_CENSUS: usize = 355;
+
+    /// Why the original quick sync refuses, and whether its full path then waited. Census only.
+    #[inline]
+    pub fn sync_census() -> bool {
+        get(SYNC_CENSUS) != 0
+    }
+
+    /// Retained-stage texture-range facts, admission counter ONLY: rebuilds the original
+    /// list and compares identity hits. No native image, upload or hazard work is omitted.
+    #[inline]
+    pub fn texture_facts() -> bool {
+        get(TEXTURE_FACTS) != 0
+    }
+    const PAGE_SUMS: usize = 358;
+    /// A texture marked written by the CPU compares the marked pages' own bytes with what its
+    /// image is known to hold before it asks for an upload (`pagesums`). 0: every mark goes the
+    /// long way. Live.
+    #[inline]
+    pub fn page_sums() -> bool {
+        get(PAGE_SUMS) != 0
+    }
+
+    const RESET_TWINS: usize = 359;
+    /// A fast clear of a metadata block two images share reaches both when their formats differ in
+    /// sRGB only (`Images::meta_reach`). 0: only images of exactly one format. Live.
+    #[inline]
+    pub fn reset_twins() -> bool {
+        get(RESET_TWINS) != 0
+    }
+
+    const STOCK_HOLDS: usize = 356;
+    const ABS_WAIT_CLOCK: usize = 361;
+    const SPIN_WAIT: usize = 362;
+    const STOCK_APART: usize = 364;
+    #[cfg(any(target_os = "linux", windows))]
+    const SEARCH_REST: usize = 365;
+    #[cfg(any(target_os = "linux", windows))]
+    const SEARCH_PLACE: usize = 366;
+    /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
+    /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
+    /// for it first. Live.
+    #[inline]
+    pub fn stock_holds() -> bool {
+        get(STOCK_HOLDS) != 0
+    }
+
+
+    /// Mapping-run memo admission census ONLY: always returns the original walk. 1 counts
+    /// exact would-be hits and compares every one; 2 also records the first 200,000 requests.
+    /// No memo acceleration is enabled by this switch. Off by default, live.
+    #[inline]
+    pub fn map_run_memo() -> u64 {
+        get(MAP_RUN_MEMO)
+    }
+
+    /// The first use of an array as a whole finds the layers the GPU wrote through a smaller view
+    /// (`Images::first_whole`). 0: they join at the second use, and the first reads guest memory's
+    /// bytes in their place. Live.
+    #[inline]
+    pub fn whole_arrays() -> bool {
+        get(WHOLE_ARRAYS) != 0
+    }
+
+    /// A depth surface drawn with another stencil buffer than before keeps each one's contents
+    /// (`Exec::swap_stencil`). 0: one stencil for all of them, what is drawn into one is in the
+    /// other too. Live, from the next change of buffers on.
+    #[inline]
+    pub fn two_stencils() -> bool {
+        get(TWO_STENCILS) != 0
+    }
+
+    /// The first store of GPU work through a view of a depth or stencil plane finds the surface's
+    /// contents in it too (`Images::depth_first_feed`). 0: that view starts out as guest memory has
+    /// it, and what the program does not write goes back to the surface so. Live.
+    #[inline]
+    pub fn first_feeds() -> bool {
+        get(FIRST_FEEDS) != 0
+    }
+
+    const DEPTH_LOOKS: usize = 352;
+    /// A recorder in parallel looks itself whether depth images have layers to take from memory
+    /// (`Images::depth_looked`), and goes on where none has; 0: it gives its run up to the recorder
+    /// in order for the look, as before. Live.
+    #[inline]
+    pub fn depth_looks() -> bool {
+        get(DEPTH_LOOKS) != 0
+    }
+    const TABLE_MEMO: usize = 351;
+    /// The views of an image table of 64 entries and more are kept and found again as a whole
+    /// while its words and their images stand (`tableviews`); 2: and compared with the look-up
+    /// entry by entry; 0: entry by entry, as before. Live.
+    #[inline]
+    pub fn table_memo() -> u64 {
+        get(TABLE_MEMO)
+    }
 
     /// A stencil write of a draw, clear or copy expires what lookups remember of the colour view of
     /// its plane, and a write to that view what they remember of the stencil
@@ -2005,6 +2145,46 @@ pub mod tune {
     #[inline]
     pub fn ring_stock() -> u64 {
         get(RING_STOCK)
+    }
+
+    /// Blocks of the written-bit maps' pages zeroed in one piece when their first page is bound (1),
+    /// not each page at its own bind (0), a submission and a wait every 2 MiB of the mirror. A bind
+    /// alone 21 us instead of 268 (2027-01-01, integrated AMD card, by turns); that GTA VI's stop at
+    /// the film's first frame gets shorter is not shown (four starts).
+    const MARK_BLOCKS: usize = 360;
+    #[inline]
+    pub fn mark_blocks() -> u64 {
+        get(MARK_BLOCKS)
+    }
+
+    const LINEAR_GIVEBACK: usize = 368;
+    /// A linear image whose bytes went back to guest memory after the card's store is read from there
+    /// again once the CPU wrote that memory or the title mapped it anew (`images::lend_linear`). 0:
+    /// it stays the card's for good. Live (images lent before stay so).
+    #[inline]
+    pub fn linear_giveback() -> bool {
+        get(LINEAR_GIVEBACK) != 0
+    }
+
+    const LINEAR_KIN: usize = 363;
+    /// Linear images go back to guest memory after every store of a program once seen storing to
+    /// memory the CPU writes too, whatever their address (`CpuSide::stored`), without what the CPU writes
+    /// there meanwhile (`linearback`). 0: each image's own
+    /// memory has to show it. Live.
+    #[inline]
+    pub fn linear_kin() -> bool {
+        get(LINEAR_KIN) != 0
+    }
+
+    const UNBIND_WORDS: usize = 357;
+
+    /// How many cold words of the mirror (4 MiB each with pages of 64 KiB) one unbind takes, with a
+    /// pause before the next (`resident::unback_cold`). 0: all that are ready in one call (GTA VI,
+    /// RX 9070 XT, Linux: 930 MiB took 460 ms and five frames of 244 to 577 ms followed; word by
+    /// word 1,034 MiB took 279 steps, 15 ms the longest, and no long frame). Live: read once a sweep.
+    #[inline]
+    pub fn unbind_words() -> u64 {
+        get(UNBIND_WORDS)
     }
 
     /// Expand only proven HTILE fill bytes at the next draw; 0 leaves the metadata unchanged.
@@ -2144,7 +2324,7 @@ pub mod tune {
         assert_eq!(ALL[LOD_STATS].name, "lod_stats");
         assert_eq!(ALL[CMP_EMULATE].name, "cmp_emulate");
         assert_eq!(ALL[TEX_WAITS].name, "tex_waits");
-        assert_eq!(ALL[PRE_MAX].name, "pre_max");
+        assert_eq!((ALL[PRE_MAX].name, ALL[PRE_MAX].default), ("pre_max", 0));
         assert_eq!(ALL[SCRATCH_WRITES].name, "scratch_writes");
         assert_eq!(ALL[TRACE_SYNC].name, "trace_sync");
         assert_eq!(ALL[HOMES].name, "homes");
@@ -2395,10 +2575,13 @@ pub mod tune {
         assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
         assert_eq!(ALL[ORDER_STAMPS].name, "order_stamps");
         assert_eq!(ALL[WHOLE_RUNS].name, "whole_runs");
+        assert_eq!(ALL[HOLE_PIECES].name, "hole_pieces");
         assert_eq!(ALL[RAY_WALK].name, "ray_walk");
         assert_eq!(ALL[RING_STOCK].name, "ring_stock");
         assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
         assert_eq!(ALL[SEEN_RAW].name, "seen_raw");
+        assert_eq!(ALL[TABLE_MEMO].name, "table_memo");
+        assert_eq!(ALL[DEPTH_LOOKS].name, "depth_looks");
         assert_eq!(ALL[KEY_LIST_ROOM].name, "key_list_room");
         assert_eq!(ALL[MOVES_BESIDE_COPIES].name, "moves_beside_copies");
         assert_eq!(ALL[MIRROR_COLD_SECS].name, "mirror_cold_secs");
@@ -2410,6 +2593,27 @@ pub mod tune {
         assert_eq!(ALL[LABEL_MERGES].name, "label_merges");
         assert_eq!(ALL[STENCIL_SIDES].name, "stencil_sides");
         assert_eq!(ALL[PICKED_NULL].name, "picked_null");
+        assert_eq!(ALL[FIRST_FEEDS].name, "first_feeds");
+        assert_eq!(ALL[WHOLE_ARRAYS].name, "whole_arrays");
+        assert_eq!(ALL[TWO_STENCILS].name, "two_stencils");
+        assert_eq!(ALL[MAP_RUN_MEMO].name, "map_run_memo");
+        assert_eq!(ALL[TEXTURE_FACTS].name, "texture_facts");
+        assert_eq!(ALL[SYNC_CENSUS].name, "sync_census");
+        assert_eq!(ALL[SYNC_CENSUS].default, 0);
+        assert_eq!(ALL[STOCK_HOLDS].name, "stock_holds");
+        assert_eq!(ALL[PAGE_SUMS].name, "page_sums");
+        assert_eq!(ALL[RESET_TWINS].name, "reset_twins");
+        assert_eq!(ALL[351].name, "table_memo");
+        assert_eq!(ALL[352].name, "depth_looks");
+        assert_eq!(ALL[UNBIND_WORDS].name, "unbind_words");
+        assert_eq!(ALL[MARK_BLOCKS].name, "mark_blocks");
+        assert_eq!(ALL[ABS_WAIT_CLOCK].name, "abs_wait_clock");
+        assert_eq!(ALL[SPIN_WAIT].name, "spin_wait");
+        assert_eq!(ALL[LINEAR_KIN].name, "linear_kin");
+        assert_eq!(ALL[STOCK_APART].name, "stock_apart");
+        #[cfg(any(target_os = "linux", windows))]
+        assert_eq!((ALL[SEARCH_REST].name, ALL[SEARCH_PLACE].name), ("search_rest", "search_place"));
+        assert_eq!(ALL[LINEAR_GIVEBACK].name, "linear_giveback");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -2556,6 +2760,10 @@ pub mod tune {
     /// place (~9 ms of draw time per courtyard frame); GPU time per frame
     /// ~11% lower in each of three A/B cycles, rate median +3.9% (run
     /// 20261012-132127; 16 MiB was worse earlier).
+    /// 0 since 2027-01-01: switched live on a card on PCIe 4 x16, three titles that made such
+    /// copies were 0.7, 1.3 and 5.1 ms a frame faster without them in still views, a fourth was no
+    /// slower (its view kept changing), and two that made none were unchanged. (On Metal always 0:
+    /// copies within the one memory there.) Not measured on a narrower bus.
     #[inline]
     pub fn pre_max() -> u64 {
         get(PRE_MAX)
@@ -3163,10 +3371,11 @@ pub mod tune {
     }
 
     /// Stage preparations take their vectors from a per-thread pool that
-    /// finished preparations refill (`shaders::pool`; 0: allocate each).
+    /// finished preparations refill (`shaders::pool`; 0: allocate each, 1: all but the lists of
+    /// image tables).
     #[inline]
-    pub fn prep_pool() -> bool {
-        get(PREP_POOL) != 0
+    pub fn prep_pool() -> u64 {
+        get(PREP_POOL)
     }
 
 
@@ -3493,6 +3702,40 @@ pub mod tune {
     #[inline]
     pub fn job_idle() -> u64 {
         get(JOB_IDLE)
+    }
+
+    /// Microseconds a thread of the title that searches for work without ever sleeping rests
+    /// each time it is caught at it, in any title (`searchers`; 0: off).
+    #[cfg(any(target_os = "linux", windows))]
+    #[inline]
+    pub fn search_rest() -> u64 {
+        get(SEARCH_REST)
+    }
+
+    /// Bytes of the place the searching threads stand in (`searchers::SIZE`; 0: its own size).
+    #[cfg(any(target_os = "linux", windows))]
+    #[inline]
+    pub fn search_place() -> u64 {
+        get(SEARCH_PLACE)
+    }
+
+    /// Microseconds a thread waits that only asks with waits of zero, over and over.
+    #[inline]
+    pub fn spin_wait() -> u64 {
+        get(SPIN_WAIT)
+    }
+
+    /// Whether the absolute ends of the title's waits count from its own time of day.
+    #[inline]
+    pub fn abs_wait_clock() -> bool {
+        get(ABS_WAIT_CLOCK) != 0
+    }
+
+    /// The stock of system memory (`sysstock`) is asked for apart from the driver's common lock,
+    /// so nobody waits for its thread: it fills up at once, whatever the kernel has, and the first
+    /// filling goes by the memory that is free. 0: as until 2027-01-01.
+    pub fn stock_apart() -> bool {
+        get(STOCK_APART) != 0
     }
 
     /// Microseconds such a worker sleeps before each further look
@@ -4100,10 +4343,16 @@ pub mod tune {
     /// on (`cp::cp_waited`: GPU-to-GPU synchronization; those threads read
     /// GPU-written data on the CPU only once the writer's batch is done, its
     /// close's write-back included); labels no CP waits on keep theirs (a
-    /// title thread may poll them). Left open: a title thread polling a label
-    /// our CPs wait on too, and reading data before the batch completes.
-    pub fn fe2_cpw_waited() -> bool {
-        get(FE2_CPW_WAITED) != 0
+    /// title thread may poll them). Labels whose packet writes the L2 back keep
+    /// theirs too (`Exec::label_for_cpu`): the title asks for that where its CPU
+    /// reads the results, whoever else waits; so does a label behind an
+    /// ACQUIRE_MEM that writes the L2 back. 2: those behind an ACQUIRE_MEM go
+    /// without, 3: all do, as before 2027-01-01 (a title thread waiting on such
+    /// a label can read older data). 0: no label goes without. 4: no write-back before any, but
+    /// those of level 1 reach guest memory only behind the next one, with their results
+    /// (`Exec::labels_behind`); our queues pass them at once as ever. Live.
+    pub fn fe2_cpw_waited() -> u64 {
+        get(FE2_CPW_WAITED)
     }
 
     /// Diagnosis: ns of spin at each draw and dispatch of the executors
@@ -4508,6 +4757,7 @@ pub mod aside;
 pub mod pool;
 pub mod lodstats;
 pub mod tablelearn;
+pub mod tableviews;
 #[cfg_attr(gpu_metal, path = "off/pstats.rs")]
 pub mod pstats;
 pub mod ranges;
@@ -4517,6 +4767,7 @@ pub mod resident;
 pub mod slab;
 #[cfg(gpu_vulkan)]
 mod sysstock;
+mod pagesums;
 mod segreserve;
 mod stagesupply;
 mod copysupply;

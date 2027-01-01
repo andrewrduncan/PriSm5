@@ -2,7 +2,8 @@
 use std::{collections::{HashMap,HashSet},io,sync::Mutex};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Attempt { Begun, Done, Failed }
+/// `Unfinished`: begun, and the process ended for another reason (`before_play::end_entries`).
+pub(crate) enum Attempt { Begun, Done, Failed, Unfinished }
 pub(crate) trait Journal: Send+Sync {
     fn states(&self)->io::Result<HashMap<u64,Attempt>>;
     /// `forced`: on the drive before this returns. Not forced, the row outlives this process, not a
@@ -16,7 +17,7 @@ struct State { blocked:HashSet<u64>, active:HashSet<u64>, done:HashSet<u64> }
 pub(crate) struct Guard<J> { journal:J,state:Mutex<State>, finished:std::sync::Condvar }
 impl<J:Journal> Guard<J> {
     pub(crate) fn new(journal:J)->io::Result<Self> {
-        let (done,blocked):(Vec<_>,Vec<_>)=journal.states()?.into_iter().partition(|(_,s)|*s==Attempt::Done);
+        let (done,blocked):(Vec<_>,Vec<_>)=journal.states()?.into_iter().filter(|(_,s)|*s!=Attempt::Unfinished).partition(|(_,s)|*s==Attempt::Done);
         let ids=|v:Vec<(u64,Attempt)>|v.into_iter().map(|(id,_)|id).collect();
         Ok(Self {journal,state:Mutex::new(State{blocked:ids(blocked),active:HashSet::new(),done:ids(done)}),finished:std::sync::Condvar::new()})
     }
@@ -41,7 +42,9 @@ impl<J:Journal> Guard<J> {
         };
         // A failed write must not hand anything to the translator or driver.
         if let Err(e)=self.journal.note(id,Attempt::Begun,forced) {
-            self.state.lock().unwrap().active.remove(&id);self.finished.notify_all();return Err(Error::Journal(e));
+            self.state.lock().unwrap().active.remove(&id);self.finished.notify_all();
+            // (The process is ending: the next start makes it.)
+            return Err(if e.kind()==io::ErrorKind::Interrupted {Error::Busy} else {Error::Journal(e)});
         }
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
         let okay=result.as_ref().is_ok_and(success);
@@ -74,13 +77,13 @@ impl Journal for RuntimeJournal {
     fn states(&self)->io::Result<HashMap<u64,Attempt>> {
         use crate::gpu::before_play::EntryState;
         Ok(crate::gpu::before_play::entry_states()?.into_iter().map(|(id,s)|(id,match s {
-            EntryState::Begun=>Attempt::Begun,EntryState::Done=>Attempt::Done,EntryState::Failed=>Attempt::Failed
+            EntryState::Begun=>Attempt::Begun,EntryState::Done=>Attempt::Done,EntryState::Failed=>Attempt::Failed,EntryState::Unfinished=>Attempt::Unfinished
         })).collect())
     }
     fn note(&self,id:u64,s:Attempt,forced:bool)->io::Result<()> {
         use crate::gpu::before_play::EntryState;
         crate::gpu::before_play::note_entry(id,match s {
-            Attempt::Begun=>EntryState::Begun,Attempt::Done=>EntryState::Done,Attempt::Failed=>EntryState::Failed
+            Attempt::Begun=>EntryState::Begun,Attempt::Done=>EntryState::Done,Attempt::Failed=>EntryState::Failed,Attempt::Unfinished=>EntryState::Unfinished
         },forced)
     }
 }
@@ -161,7 +164,7 @@ mod tests {
                 let mut f=std::fs::File::create(&self.path)?;writeln!(f,"{}",self.scope)?;f.sync_all()?;
             }
             let mut f=std::fs::OpenOptions::new().append(true).open(&self.path)?;
-            let s=match state{Attempt::Begun=>"b",Attempt::Done=>"d",Attempt::Failed=>"f"};
+            let s=match state{Attempt::Begun=>"b",Attempt::Done=>"d",Attempt::Failed=>"f",Attempt::Unfinished=>"u"};
             writeln!(f,"{id:016x} {s} .")?;f.sync_data()
         }
     }
@@ -217,6 +220,177 @@ mod tests {
         }
         let key=std::env::var("PRISM_UNLISTED_KEY").ok().map(|v|u64::from_str_radix(&v,16).unwrap()).unwrap_or(0x1234);
         eprintln!("unlisted child: translation {key:016x}, guarded entry {:016x}, first death86, retry skipped, neighbor admitted",super::super::reconcile::compute_id(key));
+    }
+    /// One session of `an_orderly_end_leaves_its_entries_to_the_next_start`: `begins` an entry on a
+    /// worker and ends meanwhile (by the player's quit, a SIGTERM or a kill), or asks for it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore="child of an_orderly_end_leaves_its_entries_to_the_next_start; no game or GPU"]
+    fn session_child() {
+        let path=PathBuf::from(std::env::var_os("PRISM_UNLISTED_STORE").expect("child store"));
+        let how=std::env::var("PRISM_SESSION_ENDS").unwrap();
+        crate::platform::signals::install(-1).unwrap();
+        crate::gpu::precompile::set_store(path.join("shader-specs.txt"));
+        if how=="asks" {
+            let ran=std::cell::Cell::new(false);
+            let r=build(0x77,||{ran.set(true);Ok(())});
+            assert_eq!(r.is_ok(),ran.get());
+            std::process::exit(if ran.get() {10} else {11});
+        }
+        if how=="quit then worker crash" {
+            let (ready, entered) = std::sync::mpsc::channel();
+            let (crash, crash_now) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _stack = crate::platform::signals::SignalStack::new().unwrap();
+                let _: Result<(), String> = build(0x77, || {
+                    ready.send(()).unwrap();
+                    crash_now.recv().unwrap();
+                    unsafe { libc::raise(libc::SIGSEGV) };
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    Ok(())
+                });
+            });
+            entered.recv().unwrap();
+            crate::platform::signals::end_compiles_asked();
+            crash.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            panic!("the crash did not end the child");
+        }
+        if how=="quit then worker fault" {
+            let (ready, entered) = std::sync::mpsc::channel();
+            let (crash, crash_now) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _: Result<(), String> = build(0x77, || {
+                    ready.send(()).unwrap();
+                    crash_now.recv().unwrap();
+                    // The runtime panic hook ends compiles on this same worker, then exits101.
+                    crate::platform::signals::end_compiles(0);
+                    unsafe { libc::_exit(101) }
+                });
+            });
+            entered.recv().unwrap();
+            // SIGTERM/window quit can leave workers running until shutdown completes.
+            crate::platform::signals::end_compiles(0);
+            crash.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            panic!("worker did not end the child");
+        }
+        if how=="by itself" {
+            // (A panic in a translation ends the process through the same call.)
+            let _:Result<(),String>=build(0x77,||{crate::platform::signals::end_compiles(0);unsafe{libc::_exit(101)}});
+        }
+        let (tx,rx)=std::sync::mpsc::channel();
+        let worker=std::thread::spawn(move||{
+            // (Finished before the other begins: an end does not touch it.)
+            build(0x78,||Ok(())).unwrap();
+            build(0x77,||->Result<(),String>{
+                tx.send(()).unwrap();std::thread::sleep(std::time::Duration::from_secs(60));Ok(())
+            })
+        });
+        rx.recv().unwrap();
+        match how.as_str() {
+            "worker term"=>{
+                use std::os::unix::thread::JoinHandleExt;
+                // External sender, signal delivered on the innocent compiling thread.
+                assert_eq!(unsafe{libc::pthread_kill(worker.as_pthread_t(),libc::SIGTERM)},0);
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+            "quit after compact"=>{
+                let p=path.join("built-ahead.txt");
+                let mut f=std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+                f.write_all(&vec![b'#';(33<<20)+1]).unwrap();f.write_all(b"\n").unwrap();drop(f);
+                // (A large journal stays the same file while the worker's entry is live.)
+                crate::gpu::before_play::note_entry(0xDEAD,crate::gpu::before_play::EntryState::Done,true).unwrap();
+                assert!(std::fs::metadata(p).unwrap().len()>32<<20);
+                // (And no other entry is admitted to it meanwhile.)
+                assert!(build(0x79,||->Result<(),String>{unreachable!()}).is_err());
+                crate::platform::signals::end_compiles(0);unsafe{libc::_exit(0)}
+            }
+            "quit"=>{crate::platform::signals::end_compiles(0);unsafe{libc::_exit(0)}}
+            "term"=>unsafe{libc::raise(libc::SIGTERM);}
+            "kill"=>unsafe{libc::raise(libc::SIGKILL);}
+            _=>unreachable!(),
+        }
+        panic!("still here after {how}");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_orderly_end_leaves_its_entries_to_the_next_start() {
+        let session=|t:&Temp,how:&str|std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::precompile::shared::guard::tests::session_child","--test-threads=1"])
+            .env("PRISM_UNLISTED_STORE",&t.0).env("PRISM_SESSION_ENDS",how).output().unwrap().status.code();
+        let mut wrong=Vec::new();
+        for (sessions,made) in [
+            (&["quit"][..],true),
+            (&["term"],true),
+            (&["quit","term"],true),
+            (&["kill"],false),
+            (&["by itself"],false),
+            (&["quit","kill"],false),
+            (&["quit","by itself"],false),
+            (&["quit then worker crash"],false),
+            // One that never comes to its end is given up: nothing says it ever would.
+            (&["quit","quit","quit"],false),
+        ] {
+            let t=Temp::new();
+            for s in sessions {session(&t,s);}
+            let got=session(&t,"asks");
+            if got!=Some(if made{10}else{11}) {wrong.push(format!("after {sessions:?}: made {made} expected, the child ended with {got:?}"));}
+            if made&&session(&t,"asks")!=Some(10) {wrong.push(format!("after {sessions:?}: not made a second time"));}
+        }
+        // A store of a version before this one: nothing there tells a quit from a crash, so its
+        // unfinished entries are tried once more, and once only.
+        for (sessions,made) in [(&[][..],true),(&["kill"][..],false)] {
+            let t=Temp::new();
+            session(&t,"kill");
+            let p=t.0.join("built-ahead.txt");
+            let old=std::fs::read_to_string(&p).unwrap().lines().map(|l|if l.starts_with("E1 ")&&!l.ends_with(" D .") {format!("{} B .\n",l.rsplitn(3,' ').nth(2).unwrap())}else{format!("{l}\n")}).collect::<String>();
+            assert_eq!(old.matches(" B .\n").count(),2,"{old}");
+            std::fs::write(&p,old).unwrap();
+            for s in sessions {session(&t,s);}
+            let got=session(&t,"asks");
+            if got!=Some(if made{10}else{11}) {wrong.push(format!("old store, then {sessions:?}: made {made} expected, the child ended with {got:?}"));}
+        }
+        assert!(wrong.is_empty(),"{}",wrong.join("\n"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn review_orderly_end_followed_by_worker_fault_stays_blocked() {
+        let t=Temp::new();
+        let session=|how:&str|std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::precompile::shared::guard::tests::session_child","--test-threads=1"])
+            .env("PRISM_UNLISTED_STORE",&t.0).env("PRISM_SESSION_ENDS",how).output().unwrap().status.code();
+        assert_eq!(session("quit then worker fault"),Some(101));
+        let journal=std::fs::read_to_string(t.0.join("built-ahead.txt")).unwrap();
+        eprintln!("review journal after quit then worker fault:\n{journal}");
+        assert_eq!(session("asks"),Some(11),"worker really failed after quit; it must remain quarantined");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn review_orderly_end_after_compaction_is_retryable() {
+        let t=Temp::new();
+        let session=|how:&str|std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::precompile::shared::guard::tests::session_child","--test-threads=1"])
+            .env("PRISM_UNLISTED_STORE",&t.0).env("PRISM_SESSION_ENDS",how).output().unwrap().status.code();
+        assert_eq!(session("quit after compact"),Some(0));
+        let journal=std::fs::read_to_string(t.0.join("built-ahead.txt")).unwrap();
+        eprintln!("review journal after compact then quit:\n{journal}");
+        assert_eq!(session("asks"),Some(10),"orderly quit after compaction must not quarantine the live worker");
+        // (And that start, with nothing under way yet, wrote the large one anew.)
+        assert!(std::fs::metadata(t.0.join("built-ahead.txt")).unwrap().len()<16<<20);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn review_orderly_end_signal_on_worker_is_retryable() {
+        let t=Temp::new();
+        let session=|how:&str|std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::precompile::shared::guard::tests::session_child","--test-threads=1"])
+            .env("PRISM_UNLISTED_STORE",&t.0).env("PRISM_SESSION_ENDS",how).output().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(session("worker term").status.signal(),Some(libc::SIGTERM));
+        let journal=std::fs::read_to_string(t.0.join("built-ahead.txt")).unwrap();
+        eprintln!("review journal after SIGTERM on worker:\n{journal}");
+        assert_eq!(session("asks").status.code(),Some(10),"external SIGTERM is not the worker's fault");
     }
     #[test]
     fn child_dies_inside_guarded_entry() {

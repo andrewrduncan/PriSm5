@@ -29,6 +29,12 @@
 //! the program's start like the SGPRs would be. The tessellator discards a patch with an outer factor that is not above zero (how
 //! hull programs cull; such a patch's outputs may never have been written): the domain pass reads
 //! its patch's outer factors and gives a discarded one three times the same corner.
+//!
+//! A domain program with a geometry stage behind it (`Spec::fused_back`) is a mesh stage
+//! (`Spec::ngg_mesh`), as such pairs are in other draws: the geometry half takes its triangle's
+//! vertices from LDS. Its subgroups lie in one patch each ([`Tess::subgroup`]) and have the patch's
+//! own triangles alone. As a vertex stage it had neither LDS nor a triangle: Black Flag's terrain
+//! recorded its corners' numbers for the ray trees as what lay in the registers.
 
 /// The merged LS-HS program as a compute stage.
 pub const MODE_HS: u32 = 1;
@@ -162,6 +168,13 @@ impl Tess {
         if self.domain == DOMAIN_TRI { 3 } else { 6 * self.side() * self.side() }
     }
 
+    /// Triangles of a mesh stage's subgroup in the domain pass, at most `most`: a divisor of a
+    /// patch's, so that every subgroup lies in one patch.
+    pub fn subgroup(&self, most: u32) -> u32 {
+        let n = self.verts_per_patch() / 3;
+        (1..=most.clamp(1, n)).rev().find(|k| n % k == 0).unwrap_or(1)
+    }
+
     /// Threads of a threadgroup: the larger of its LS (input control points) and HS (output
     /// control points) threads, whole waves.
     pub fn threads(&self, wave: u32) -> u32 {
@@ -213,6 +226,19 @@ mod tests {
         let ta = Tess { appended: true, ..ti };
         assert_eq!((Tess::unpack(ta.pack()), ta.pack() ^ ti.pack()), (Some(ta), 1 << 52));
         assert_eq!(Tess::unpack(0), None);
+    }
+
+    #[test]
+    fn a_subgroup_lies_in_one_patch() {
+        let t = |domain, level| Tess { mode: MODE_DS, domain, level, cull: true, ..Tess::default() };
+        assert_eq!(t(DOMAIN_QUAD, 9).subgroup(21), 18);
+        assert_eq!(t(DOMAIN_QUAD, 8).subgroup(21), 16);
+        assert_eq!((t(DOMAIN_QUAD, 1).subgroup(21), t(DOMAIN_TRI, 1).subgroup(21)), (2, 1));
+        assert_eq!((t(DOMAIN_QUAD, 9).subgroup(0), t(DOMAIN_QUAD, 9).subgroup(1)), (1, 1));
+        for level in 1..=16 {
+            let t = t(DOMAIN_QUAD, level);
+            assert_eq!(t.verts_per_patch() / 3 % t.subgroup(21), 0);
+        }
     }
 
     #[test]

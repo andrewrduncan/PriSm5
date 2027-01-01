@@ -121,16 +121,30 @@ Remove diagnostic overrides before comparing performance.
 
 ## Add-ons and PS5 save import
 
-Put your own pre-order or Digital Deluxe packages in `Add-ons` under the settings folder.
-Keep names such as `EP9000-PPSA01341_00-DEMONSSOULSGIFT1.pkg` or `...GIFT2.pkg`; unpacked
-folders with those names also work. This works for any game: a package counts when its name or
-header holds the game's title ID (its last digit, the region's, may differ). PriSm5 tells the
-game that it is installed and opens its content when the game asks for it: an unpacked folder, or
-a package that is not encrypted. An unpacked folder of another name works too while it keeps its
-`sce_sys/param.json`. `DS_ADDONS_DIR` names one more folder to look in, such as one on another
-drive. Restart to detect them. Upstream also searches `Add-ons`
-under the cache and executable directories; avoid those locations when you need isolated
-preparation settings.
+Put your add-on packages (DLC, pre-order or Digital Deluxe content) in an `Add-ons` folder in
+your games folder, or in the folders chosen in PriSm5 OS (**Settings > Add-ons folders**). An
+`Add-ons` folder under the settings folder, the cache folder or beside the program also works.
+This works for any game.
+
+- Packages can be `.pkg` packages, `.zar` archives or unpacked folders, at most three folders
+  down, with any names. What each one is comes from inside it: its `sce_sys/param.json`
+  (`titleId`, the label at the end of `contentId`, `titleName`), else a package's header, and
+  only when neither can be read its name (`EP0102-PPSA02633_00-SF6DLC0000000001.pkg`, or the
+  label alone). When a name and the contents disagree, the contents win and the log says so.
+- A package is the game's when its title ID matches, ignoring the last digit (the region's).
+  Base games are skipped (they have `eboot.bin` and an `applicationCategoryType`), so the games
+  folder itself can be the add-ons folder.
+- PriSm5 tells the game each add-on is installed and mounts its content read-only when the game
+  asks for it.
+- What each package is, is kept in `add-ons-seen.txt` in the cache folder by path, size and
+  time, so packages are reopened only when they change. Restart the game to find new ones.
+- `DS_ADDONS_DIR` is a path list (`:` between folders; `;` on Windows) looked in first. PriSm5
+  OS sets it to the add-ons folders that are there, unless you set it yourself. PriSm5 OS also
+  adds those folders to `DS_READONLY_ROOTS`. A game started another way (installed as an app)
+  reads the add-ons folders from PriSm5 OS's `os.txt`.
+- The log's `add-ons:` lines say what was found where, the package content types, and why a
+  package was skipped or could not be read. Avoid the cache and program `Add-ons` folders when
+  you need isolated preparation settings.
 
 Some games also ask about content you bought that has no package in your dump, or about the base
 game itself (Ghost of Yotei does not start without it). If you own it, tick the box on the setup

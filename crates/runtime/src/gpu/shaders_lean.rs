@@ -235,7 +235,7 @@ struct Res {
     expr: bool,
     /// A read-only image table the lane takes (`lean_tables`): its instructions' facts, and whether
     /// the plan lists records that pick its entries (then taken only when listed whole).
-    table: Option<(super::ImageFacts, bool)>,
+    table: Option<(super::ImageFacts, bool, bool)>,
     image_dim: Option<super::ImageDimKey>,
 }
 
@@ -713,7 +713,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
         let learned = r.kind == ResKind::ImageTable && (translate::learned_table(&plan, i, translate::Learn::Tables(0)) || translate::learned_table(&plan, i, translate::Learn::Pools(0)));
         let table_ok = r.kind == ResKind::ImageTable && !r.written && if learned_too() { r.table.is_none_or(|pc| !plan.table_choices.contains_key(&pc)) } else { !learned && lean_tables() != 0 };
-        let table = table_ok.then(|| (super::image_facts_of(key, insts, &plan, i), r.table.is_some_and(|pc| plan.table_picks.contains_key(&pc))));
+        let table = table_ok.then(|| (super::image_facts_of(key, insts, &plan, i), r.table.is_some_and(|pc| plan.table_picks.contains_key(&pc)), r.table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|l| l.by_branch())));
         if r.kind == ResKind::ImageTable && !table_ok || (r.runtime && !runtime_ok) || r.open || r.picked {
             let w = if r.kind == ResKind::ImageTable { if learned && lean_tables() != 0 { 11 } else { 2 } } else if r.picked { 7 } else if r.runtime { 3 } else { 4 };
             if ok {
@@ -1475,7 +1475,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 // (The full path's own loop, `table_entries`: the same reads in the same order. A
                 // table its records pick from, not listed whole, is left to the full path: its
                 // picks walk the records.)
-                let (facts, listed) = r.table.unwrap();
+                let (facts, listed, bounded) = r.table.unwrap();
                 let res = &lp.plan.resources[i];
                 let sh = super::table_shape(res, &w);
                 if learned_tables {
@@ -1485,7 +1485,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     #[cfg(not(gpu_vulkan))]
                     let resident = false;
                     let shape = super::TableShape { tbase: sh.tbase + res.layout.start as u64, ..sh };
-                    let made = if resident { None } else { tables.table(&mut rd, i, &w, shape, 0, facts).ok() };
+                    let made = if resident { None } else { tables.table(&mut rd, i, &w, shape, 0, facts, Some(bounded)).ok() };
                     let Some((entries, dim, class)) = made else {
                         FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
                         fail(resources, res_addrs);
@@ -1503,7 +1503,11 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 }
                 let l = &res.layout;
                 let offset = |k: u64| u32::try_from(l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64).ok();
-                let picked: Option<Vec<u32>> = listed.then(|| (0..sh.n).filter_map(offset).collect());
+                let picked: Option<Vec<u32>> = listed.then(|| {
+                    let mut p = pool::picks(sh.n as usize);
+                    p.extend((0..sh.n).filter_map(offset));
+                    p
+                });
                 let n = picked.as_ref().map_or(sh.n, |p| p.len() as u64);
                 let tbase = if picked.is_some() { Vsharp::decode(&w).base } else { sh.tbase + l.start as u64 };
                 match super::table_entries(&mut rd, res, i, tbase, l.stride as u64, n, sh.stop, sh.cut, picked.as_deref(), facts, addr, stage) {
@@ -1511,7 +1515,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                         specs.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                         resources.push(Resolved::ImageTable(entries));
                         if let Some(p) = picked {
-                            tables.picks.push((i, p));
+                            tables.pick_list(i, p);
                         }
                     }
                     Err(_) => {
@@ -1619,6 +1623,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         list[..p.len()].copy_from_slice(p);
     }
     tables.write_lists(&mut sgpr_data, &te.tr.plan);
+    tables.give_back();
     for (k, r) in resources.iter().enumerate() {
         match r {
             Resolved::Image(t) => {
@@ -2999,6 +3004,57 @@ mod joined_tests {
             assert_eq!(super::super::same_calls(p.code_hash, &first, &other), k >= 4, "user word {k}");
         }
         assert!(super::super::same_calls(p.code_hash ^ 1, &first, &[0; 16]), "a program without calls");
+    }
+
+    /// What is kept of a program with far functions is the program: the preparation of a later
+    /// start comes to the translation its dispatch looks for. Another word, a function within reach
+    /// (its address is part of the name) or the other wave size: none.
+    #[test]
+    fn a_program_with_far_functions_can_be_made_ahead() {
+        use super::super::{decode_named, farkept, names_code};
+        let code = guest(crate::mem::MMAP_BASE);
+        let far = guest(code + (5 << 30));
+        put_program(code, &main_program(true));
+        put(far, &function(1, 11));
+        put(far + 0x400, &function(2, 13));
+        let p = shaders::prepare_compute(&command(code, [far, far + 0x400], code), false).unwrap();
+        let form = farkept::kept(p.code_hash).expect("kept under the name it runs by");
+        assert!(names_code(&form, p.code_hash) && !names_code(&form, p.code_hash ^ 1));
+        assert!(decode_named(&form, p.code_hash).unwrap().iter().all(|i| i.name() != Some("s_swappc_b64")));
+        assert!(farkept::alone(&form) && !farkept::alone(&main_program(true)), "kept alive by the start's own job");
+        let spec = p.tr.spec.clone();
+        let made = shaders::translate_code_for_spec(&form, p.code_hash, spec.clone()).unwrap();
+        assert_eq!(made.key, p.tr.key, "the translation the dispatch uses");
+        // Its code is kept with its specs, also where a store has those from before (until
+        // 2027-01-01 only with specs seen for the first time: 20 programs of a store had none).
+        use crate::gpu::precompile;
+        let insts = decode_named(&form, p.code_hash).unwrap();
+        let plan = shaders::kept_plan(&insts, p.code_hash, spec.user_sgprs, spec.user_base);
+        precompile::first_translation(code, &insts, &plan, p.code_hash, &spec);
+        assert!(precompile::has_code(p.code_hash), "kept as its specs are learned");
+        assert!(precompile::forget_code(p.code_hash));
+        precompile::first_translation(code, &insts, &plan, p.code_hash, &spec);
+        assert!(precompile::has_code(p.code_hash), "kept though its specs were known");
+        let mut other = spec;
+        other.wave64 = !other.wave64;
+        assert!(shaders::translate_code_for_spec(&form, p.code_hash, other).is_err(), "the other wave size");
+        for at in 2..form.len() {
+            let mut bad = form.clone();
+            bad[at] ^= 1 << 8;
+            assert!(!names_code(&bad, p.code_hash), "word {at} of {}", form.len());
+            assert!(!names_code(&form[..at], p.code_hash), "cut off at {at}");
+        }
+        // The same functions elsewhere: the same name.
+        let away = guest(far + (1 << 30));
+        put(away, &function(1, 11));
+        put(away + 0x400, &function(2, 13));
+        let q = shaders::prepare_compute(&command(code, [away, away + 0x400], code), false).unwrap();
+        assert_eq!(q.code_hash, p.code_hash);
+        // One of them within reach.
+        let near = guest(code + (1 << 28));
+        put(near, &function(2, 13));
+        let n = shaders::prepare_compute(&command(code, [far, near], code), false).unwrap();
+        assert!(n.code_hash != p.code_hash && farkept::kept(n.code_hash).is_none(), "named by an address");
     }
 
     /// The same through `join_items`: a later command with other data is taken, one that calls

@@ -109,6 +109,23 @@ sysv! {
         *count = 0;
         0
     }
+    /// A trophy's details and the player's state of it, from the game's own trophy set and the
+    /// unlocks kept here (`achievements`); nothing is unlocked by asking.
+    fn sceNpTrophy2GetTrophyInfo(ctx: i32, handle: i32, trophy: i32, details: *mut u8, data: *mut u8) -> i32 {
+        if details.is_null() && data.is_null() { return 0x8055_1604u32 as i32; } // INVALID_ARGUMENT
+        let Some((t, unlocked)) = u32::try_from(trophy).ok().and_then(crate::achievements::get) else {
+            return 0x8055_160Au32 as i32; // INVALID_TROPHY_ID
+        };
+        if !details.is_null() {
+            let d = trophy_details(&t);
+            std::ptr::copy_nonoverlapping(d.as_ptr(), ::platform::guestspace::host(details as u64) as *mut u8, d.len());
+        }
+        if !data.is_null() {
+            let d = trophy_data(&t, unlocked);
+            std::ptr::copy_nonoverlapping(d.as_ptr(), ::platform::guestspace::host(data as u64) as *mut u8, d.len());
+        }
+        0
+    }
     /// The game's trophy totals and unlocks by grade, from the trophies kept here
     /// (`achievements`): GameDetails {u32 groups, trophies, platinum, gold, silver, bronze,
     /// char title[128]}, GameData {u32 unlocked, platinum, gold, silver, bronze, percent}.
@@ -422,6 +439,9 @@ fixed! {
     sceNpGetParentalControlInfo => NP_ERROR_SIGNED_OUT,
     // NpTrophy
     sceNpTrophyRegisterContext => 0,
+    // Nothing waits on a trophy handle, and no unlock callback is kept.
+    sceNpTrophy2AbortHandle => 0,
+    sceNpTrophy2UnregisterUnlockCallback => 0,
     // NpScore
     sceNpScoreCreateNpTitleCtx => NP_ERROR_SIGNED_OUT,
     sceNpScoreDeleteNpTitleCtx => 0,
@@ -559,6 +579,45 @@ fixed! {
     sceNpCommerceDialogTerminate => 0,
 }
 
+/// `sceNpTrophy2GetTrophyInfo`'s details, 0x520 bytes: {i32 trophy, grade (1 platinum .. 4 bronze),
+/// group (-1: none), u8 hidden, has a reward, 2 unused, i32 kind (0 gained at once, 1 by progress),
+/// 4 unused, u64 target, char name[128], description[1024], reward[128]}. Shown by a title: the
+/// size (it clears 0x520 bytes) and the kind at 0x10 (it posts an unlock for 0, a progress for 1).
+/// The rest is the older console's order, which fills the size exactly; no title showed it yet.
+/// The reward's text is not read from the set: empty.
+fn trophy_details(t: &crate::achievements::Trophy) -> [u8; 0x520] {
+    let mut d = [0u8; 0x520];
+    let grade = match t.grade { 'P' => 1, 'G' => 2, 'S' => 3, _ => 4i32 };
+    d[..4].copy_from_slice(&t.id.to_le_bytes());
+    d[4..8].copy_from_slice(&grade.to_le_bytes());
+    d[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+    d[12] = t.hidden as u8;
+    d[13] = t.reward as u8;
+    if let (true, Some((_, _, target))) = (t.progressive, &t.cond) {
+        d[0x10..0x14].copy_from_slice(&1i32.to_le_bytes());
+        d[0x18..0x20].copy_from_slice(&target.to_le_bytes());
+    }
+    text_field(&mut d[0x20..0xA0], &t.name);
+    text_field(&mut d[0xA0..0x4A0], &t.detail);
+    d
+}
+
+/// `sceNpTrophy2GetTrophyInfo`'s data, 32 bytes: {i32 trophy, u8 unlocked, ...}. Where the time of
+/// the unlock and the progress stand is not shown by a title yet: they stay zero.
+fn trophy_data(t: &crate::achievements::Trophy, unlocked: bool) -> [u8; 32] {
+    let mut d = [0u8; 32];
+    d[..4].copy_from_slice(&t.id.to_le_bytes());
+    d[4] = unlocked as u8;
+    d
+}
+
+/// UTF-8 text into a zeroed field, cut at a character's start so that a zero ends it.
+fn text_field(to: &mut [u8], s: &str) {
+    let mut n = s.len().min(to.len() - 1);
+    while !s.is_char_boundary(n) { n -= 1; }
+    to[..n].copy_from_slice(&s.as_bytes()[..n]);
+}
+
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceRudp", [sceRudpInit, sceRudpEnd, sceRudpEnableInternalIOThread, sceRudpSetEventHandler, sceRudpTerminate]);
     reg!(r, "libSceNpManager", [
@@ -580,7 +639,7 @@ pub fn register(r: &mut Registry) {
     ] {
         r.func("libSceNpTrophy2", name, f as u64);
     }
-    reg!(r, "libSceNpTrophy2", [sceNpTrophy2RegisterUnlockCallback, sceNpTrophy2GetTrophyInfoArray, sceNpTrophy2GetGameInfo]);
+    reg!(r, "libSceNpTrophy2", [sceNpTrophy2RegisterUnlockCallback, sceNpTrophy2GetTrophyInfoArray, sceNpTrophy2GetGameInfo, sceNpTrophy2GetTrophyInfo, sceNpTrophy2AbortHandle, sceNpTrophy2UnregisterUnlockCallback]);
     reg!(r, "libSceNpWebApi2", [sceNpWebApi2CheckTimeout]);
     reg!(r, "libSceNpManager", [sceNpHasSignedUp]);
     reg!(r, "libSceNpTrophy", [
@@ -872,5 +931,34 @@ mod address_tests {
             assert_eq!(inet_pton(2, c"300.1.1.1".as_ptr() as _, [0u8; 16].as_mut_ptr()), 0);
             assert_eq!(inet_pton(9, c"x".as_ptr() as _, [0u8; 16].as_mut_ptr()), -1);
         }
+    }
+}
+
+#[cfg(test)]
+mod trophy_tests {
+    use super::*;
+
+    #[test]
+    fn a_trophy_is_laid_out_as_the_title_reads_it() {
+        let mut t = crate::achievements::Trophy { id: 13, name: "é".repeat(100), detail: "Read all the pages".into(), grade: 'S', hidden: true, reward: false, progressive: false, cond: Some((32, "ge".into(), 5)) };
+        let (d, w) = (trophy_details(&t), |d: &[u8], o: usize| i32::from_le_bytes(d[o..o + 4].try_into().unwrap()));
+        assert_eq!((w(&d, 0), w(&d, 4), w(&d, 8), d[12], d[13]), (13, 3, -1, 1, 0));
+        assert_eq!((w(&d, 0x10), w(&d, 0x18)), (0, 0), "gained at once: no target");
+        assert_eq!(unsafe { cstr(d[0x20..].as_ptr()) }, "é".repeat(63), "cut at a character, a zero after it");
+        assert_eq!(unsafe { cstr(d[0xA0..].as_ptr()) }, "Read all the pages");
+        t.progressive = true;
+        let d = trophy_details(&t);
+        assert_eq!((w(&d, 0x10), w(&d, 0x18)), (1, 5));
+        assert_eq!((w(&trophy_data(&t, true), 0), trophy_data(&t, true)[4], trophy_data(&t, false)[4]), (13, 1, 0));
+    }
+
+    #[test]
+    fn a_trophy_the_set_does_not_have_is_refused_and_nothing_is_written() {
+        let (mut d, mut s) = ([0xFFu8; 0x520], [0xFFu8; 32]);
+        unsafe {
+            assert_eq!(sceNpTrophy2GetTrophyInfo(1, 2, -1, d.as_mut_ptr(), s.as_mut_ptr()), 0x8055_160Au32 as i32);
+            assert_eq!(sceNpTrophy2GetTrophyInfo(1, 2, 13, std::ptr::null_mut(), std::ptr::null_mut()), 0x8055_1604u32 as i32);
+        }
+        assert!(d.iter().chain(&s).all(|&b| b == 0xFF));
     }
 }

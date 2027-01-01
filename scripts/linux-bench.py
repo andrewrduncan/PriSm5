@@ -89,7 +89,7 @@ def launch(args, plan, env_extra, label, hidden=None):
     env.update(env_extra)
     before = set(RUNS.iterdir()) if RUNS.exists() else set()
     log = open(BENCH / f".stdout-{label}", "w")
-    p = subprocess.Popen([str(binary(args)), "--control", str(ctl), "--app", GAME], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    p = subprocess.Popen([str(binary(args)), "--session-purpose", "benchmark", "--control", str(ctl), "--app", GAME], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     if hidden:
         threading.Thread(target=fullscreen_on_headless, args=(p.pid,), daemon=True).start()
     run_dir = None

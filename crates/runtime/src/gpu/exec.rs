@@ -26,6 +26,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
+mod map_runs;
+mod texture_facts;
+mod sync_census;
 pub(crate) mod fastpipe;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, EQUAL_SHIFT, start_vs_list, toggle_skip_vs};
 
@@ -2044,6 +2047,56 @@ impl WholeRuns {
     }
 }
 
+/// `tune hole_pieces`: [placements that went on past a hole, pieces placed behind one, pieces that
+/// could not be, ranges left alone for having more than `HOLE_PIECES_MAX` of them, bindings ended at a
+/// hole with card memory in it].
+static HOLE_PIECES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The most pieces behind a hole one buffer is placed with.
+const HOLE_PIECES_MAX: usize = 64;
+/// Mappings of the guest's table looked at for them.
+const HOLE_MAPPINGS_MAX: usize = 1024;
+
+fn hole_pieces_line() -> String {
+    let v = HOLE_PIECES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if v == [0; 5] {
+        return String::new();
+    }
+    format!("    buffers placed past a hole in the title's memory (tune hole_pieces): {}, with {} pieces behind one, {} pieces refused; {} ranges of too many pieces left at the hole; {} ended at a hole that still has card memory\n", v[0], v[1], v[2], v[3], v[4])
+}
+
+/// The pieces (address, bytes) the guest has mapped in [from, end), for a range whose first mapped
+/// run ends at `from`; None: nothing there, or more than `HOLE_PIECES_MAX`. Each thread keeps its
+/// answers while the guest's mappings stand.
+fn pieces_behind(from: u64, end: u64) -> Option<std::sync::Arc<[(u64, u64)]>> {
+    type Kept = ((u64, u64), HashMap<(u64, u64), Option<std::sync::Arc<[(u64, u64)]>>>);
+    thread_local! {
+        static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::new(((u64::MAX, 0), HashMap::new()));
+    }
+    // (Read before the mappings are looked at: a change meanwhile leaves an answer already past.)
+    let generation = maps_generation();
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.0 != generation || k.1.len() >= 1024 {
+            *k = (generation, HashMap::new());
+        }
+        k.1.entry((from, end))
+            .or_insert_with(|| {
+                // (Neighbouring mappings join into one piece: more of them are walked than pieces kept.)
+                let Some(runs) = super::holes::mapped_runs_below(from, end.saturating_sub(from), HOLE_MAPPINGS_MAX).filter(|r| r.len() <= HOLE_PIECES_MAX) else {
+                    HOLE_PIECES[3].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                };
+                static LINES: AtomicU64 = AtomicU64::new(0);
+                if !runs.is_empty() && LINES.fetch_add(1, Ordering::Relaxed) < 16 {
+                    crate::info!("gpu: past the hole at {from:#x}, up to {end:#x}, the title has {runs:x?}");
+                }
+                (!runs.is_empty()).then(|| runs.iter().map(|&(a, b)| (a, b - a)).collect())
+            })
+            .clone()
+    })
+}
+
 /// `tune whole_runs`: [answered from a thread's own runs, walks of the table that found the range
 /// whole, that did not, compared, different].
 static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -2052,9 +2105,9 @@ static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(super) fn whole_runs_line() -> String {
     let v = WHOLE_RUNS.each_ref().map(|c| c.load(Ordering::Relaxed));
     if v == [0; 5] {
-        return String::new();
+        return hole_pieces_line() + &map_runs::line() + &texture_facts::line() + &sync_census::line();
     }
-    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4])
+    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &hole_pieces_line() + &map_runs::line() + &texture_facts::line() + &sync_census::line()
 }
 
 /// What the guest's mappings are told apart by: any change of them advances it.
@@ -3223,10 +3276,25 @@ fn pointers_reach_over_seams() {
 /// Returns [start, end) and the number of mappings.
 #[track_caller]
 fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
-    use crate::mem::VmaKind;
+    let mode = super::tune::map_run_memo();
+    let view_before = if mode != 0 { crate::mem::VIEW_GEN.load(Ordering::Acquire) } else { 0 };
+    let asked = (lo, hi);
     // (The mixed range's view windows and private memory apart.)
     let (lo, hi) = crate::mem::same_backing(addr, lo, hi);
     let st = crate::mem::mapping_read();
+    let generations = if mode != 0 { maps_generation() } else { (0, 0) };
+    let answer = mapping_run_walk(&st, addr, lo, hi);
+    let stable = mode != 0 && generations.1 == view_before && generations == maps_generation();
+    drop(st);
+    if mode != 0 {
+        map_runs::observe(addr, asked, (lo, hi), generations, stable, answer, mode);
+    }
+    answer
+}
+
+/// The unchanged traversal. The optional census never supplies its returned answer.
+fn mapping_run_walk(st: &crate::mem::MappingRead, addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
+    use crate::mem::VmaKind;
     let v = st.find(addr)?;
     if v.kind == VmaKind::Reserved {
         return None;
@@ -6298,9 +6366,20 @@ static CPU_SIDE: Mutex<Option<CpuSide>> = Mutex::new(None);
 
 /// By address and size: the memory's tracked region until a CPU write to it was seen, then None.
 /// Beside it the memory where one was seen, as ranges [from, to) in order that neither overlap nor
-/// touch: every store asks for it.
+/// touch: every store asks for it. Last the programs that stored to such memory.
 #[derive(Default)]
-struct CpuSide(HashMap<(u64, u64), Option<u32>>, Vec<(u64, u64)>);
+pub(super) struct CpuSide(HashMap<(u64, u64), Option<u32>>, Vec<(u64, u64)>, HashSet<u64>);
+
+/// What `CpuSide::stored` says of a store.
+pub(super) enum Goes {
+    /// Not written back.
+    Not,
+    /// Copied into guest memory by the card.
+    Back,
+    /// Known by its program alone: carried over at the batch's completion, without what the CPU
+    /// writes from now on (`linearback`).
+    Merged(super::linearback::Watch),
+}
 
 impl CpuSide {
     /// Whether a CPU write was seen to an image's memory that shares bytes with [a, a+n).
@@ -6327,7 +6406,26 @@ impl CpuSide {
     /// there. A title that changes its render size lays a depth pyramid of another size over the
     /// same memory, which it writes no more: each level went back once, and the CPU read that one
     /// for the rest of the session.
-    fn stored(&mut self, a: u64, n: u64, by_memory: bool) -> (bool, bool) {
+    ///
+    /// `kin` (`tune linear_kin`): what was seen holds for the program `by` that stores there too, at
+    /// every address. A title with several depth pyramids in turn, or another one after a change of
+    /// its render size, prepares one of them alone: the others went back once, and the CPU culled by
+    /// that one old frame from then on (the far mountains of an open world gone or full of holes).
+    /// Such a store is merged (`Goes::Merged`): the CPU may use that memory for something else.
+    /// (`by`: every program of the batch that stored to the image.)
+    pub(super) fn stored(&mut self, a: u64, n: u64, by_memory: bool, by: &[u64], kin: bool) -> (Goes, bool) {
+        // (Before the marks are taken: a write in between is one the merge must leave.)
+        let known = kin && by.iter().any(|p| self.2.contains(p)) && matches!(self.0.get(&(a, n)), Some(Some(_)));
+        let watch = if known { super::linearback::Watch::new(a, n) } else { None };
+        let (keep, found) = self.stored_there(a, n, by_memory);
+        if kin && (found || keep && (self.0.get(&(a, n)) == Some(&None) || by_memory && self.seen(a, n))) {
+            self.2.extend(by);
+        }
+        (if keep { Goes::Back } else { watch.map_or(Goes::Not, Goes::Merged) }, found)
+    }
+
+    /// `stored` by the image's own memory alone.
+    fn stored_there(&mut self, a: u64, n: u64, by_memory: bool) -> (bool, bool) {
         use super::track;
         match self.0.get(&(a, n)) {
             Some(None) => return (true, false),
@@ -6358,11 +6456,11 @@ fn linear_images_the_cpu_writes_are_written_back() {
     // (No guest memory there: the marks come from another taker, `track::cpu_pages`.)
     let (a, b, n) = (0x7a10_0000, 0x7a20_0000, 8192);
     let mut c = CpuSide::default();
-    assert_eq!(c.stored(a, n, true), (true, false));
-    assert_eq!(c.stored(b, n, true), (true, false));
+    assert_eq!(c.stored_there(a, n, true), (true, false));
+    assert_eq!(c.stored_there(b, n, true), (true, false));
     super::track::cpu_pages(&[a + 4096], None);
-    assert_eq!(c.stored(a, n, true), (true, true));
-    assert_eq!(c.stored(a, n, true), (true, false));
+    assert_eq!(c.stored_there(a, n, true), (true, true));
+    assert_eq!(c.stored_there(a, n, true), (true, false));
     assert_eq!(c.0[&(a, n)], None);
 }
 
@@ -6373,30 +6471,47 @@ fn a_linear_image_of_another_size_keeps_what_its_memory_is_for() {
     // (No guest memory there, so no second store without a write: a take reports it all written.)
     let (a, n) = (0x7a30_0000, 0x8000);
     let mut c = CpuSide::default();
-    assert_eq!(c.stored(a, n, true), (true, false));
+    assert_eq!(c.stored_there(a, n, true), (true, false));
     super::track::cpu_pages(&[a + 4096], None);
-    assert_eq!(c.stored(a, n, true), (true, true));
+    assert_eq!(c.stored_there(a, n, true), (true, true));
     // (Smaller, inside it; larger, reaching past its end.)
     for (b, m) in [(a + 0x1000, 0x2000), (a + 0x7000, 0x9000)] {
         for _ in 0..3 {
-            assert_eq!(c.stored(b, m, true), (true, false));
+            assert_eq!(c.stored_there(b, m, true), (true, false));
             assert!(!c.0.contains_key(&(b, m)));
         }
-        assert_eq!(c.stored(b, m, false), (true, false));
+        assert_eq!(c.stored_there(b, m, false), (true, false));
         assert!(c.0[&(b, m)].is_some());
         // (Turned on again, the memory's answer goes before its own watch.)
-        assert_eq!(c.stored(b, m, true), (true, false));
+        assert_eq!(c.stored_there(b, m, true), (true, false));
         assert!(c.0[&(b, m)].is_some());
     }
     // (Its neighbours, touching it at either end.)
     for (b, m) in [(a - 0x3000, 0x3000), (a + 0x10000, 0x3000)] {
-        assert_eq!(c.stored(b, m, true), (true, false));
+        assert_eq!(c.stored_there(b, m, true), (true, false));
         assert!(c.0[&(b, m)].is_some());
     }
     let mut c = CpuSide::default();
     c.see(a, n);
-    assert_eq!(c.stored(a + n, 0x3000, true), (true, false));
+    assert_eq!(c.stored_there(a + n, 0x3000, true), (true, false));
     assert!(c.0[&(a + n, 0x3000)].is_some());
+}
+
+/// What was seen of an image's memory is learned for every program that stored to it in the batch,
+/// not from a first store alone, and not with the switch off. (That another image of such a program
+/// goes back: `linearback`'s test, on guest memory.)
+#[test]
+fn a_linear_image_the_cpu_writes_tells_its_programs() {
+    let (a, n) = (0x7a50_0000, 8192);
+    let by = [0x80_0003_9b70, 0x80_0004_1d60];
+    for kin in [true, false] {
+        let mut c = CpuSide::default();
+        assert!(matches!(c.stored(a, n, true, &by, kin), (Goes::Back, false)));
+        assert!(c.2.is_empty());
+        super::track::cpu_pages(&[a + 4096], None);
+        assert!(matches!(c.stored(a, n, true, &by, kin), (Goes::Back, true)));
+        assert_eq!(c.2.len(), if kin { 2 } else { 0 });
+    }
 }
 
 /// The ranges answer as a walk over every image seen does, and stay in order and apart.
@@ -10757,13 +10872,13 @@ fn table_view_dim(dim: rdna::translate::ImageDim, t: &super::desc::Tsharp) -> Op
 /// some twenty fields, hashed again at each growth from nothing (GTA VI, still boat, 2026-12-30:
 /// 1.1 ms a frame of the graphics thread). `tune seen_raw` 0: as before.
 #[derive(Default)]
-struct SeenViews {
+pub(super) struct SeenViews {
     raw: Option<super::fx::Map<[u64; 4], hal::ImageView>>,
     whole: super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal::ImageView>,
 }
 
 impl SeenViews {
-    fn new() -> SeenViews {
+    pub(super) fn new() -> SeenViews {
         SeenViews::of(super::tune::seen_raw())
     }
 
@@ -10890,10 +11005,42 @@ mod seen_views_tests {
 fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews, spare: &mut Vec<Vec<hal::ImageBinding>>) -> Option<Vec<hal::ImageBinding>> {
     let (dim, class) = spec_image(spec, i)?;
     let dim = if faces { rdna::translate::ImageDim::D2Array } else { dim };
-    let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
+    let none = super::images::dummy_hit((dim, class))?;
+    table_infos((dim, class), none, count, entries, frame, images, seen, spare)
+}
+
+/// `table_hits` of a declaration of dimension and number class `kind`, `none` its dummy: a large
+/// table as a whole where it is known (`tableviews`), else entry by entry.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn table_infos(kind: (rdna::translate::ImageDim, rdna::translate::NumClass), none: hal::ImageView, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews, spare: &mut Vec<Vec<hal::ImageBinding>>) -> Option<Vec<hal::ImageBinding>> {
+    let dim = kind.0;
+    let mode = super::tune::table_memo();
+    if mode != 0 && entries.len() >= super::tableviews::LEAST && super::images::tables_kept() {
+        let mut infos = spare.pop().unwrap_or_default();
+        let kind = (kind.0, kind.1, super::images::ms_real());
+        let want = |t: &super::desc::Tsharp| super::images::table_entry_bound(t, dim).then(|| table_view_dim(dim, t));
+        let bound = &entries[..entries.len().min(count as usize)];
+        let found = super::tableviews::bindings(kind, none, count as usize, bound, frame, want, |t, w| super::images::held_view(t, w, frame), images, &mut infos);
+        if !found {
+            keep_array(spare, infos);
+            return None;
+        }
+        if mode == 2 {
+            if let Some(own) = table_each(dim, none, count, entries, frame, &mut Vec::new(), &mut SeenViews::new(), &mut Vec::new()) {
+                super::tableviews::compared(own.iter().map(hal::binding_key).eq(infos.iter().map(hal::binding_key)));
+            }
+        }
+        return Some(infos);
+    }
+    table_each(dim, none, count, entries, frame, images, seen, spare)
+}
+
+/// `table_infos` entry by entry.
+#[allow(clippy::too_many_arguments)]
+fn table_each(dim: rdna::translate::ImageDim, none: hal::ImageView, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews, spare: &mut Vec<Vec<hal::ImageBinding>>) -> Option<Vec<hal::ImageBinding>> {
     let mut infos = spare.pop().unwrap_or_default();
     infos.clear();
-    infos.resize(count as usize, none);
+    infos.resize(count as usize, hal::image_binding(none));
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t.as_ref().filter(|t| super::images::table_entry_bound(t, dim)) {
             let want = table_view_dim(dim, t);
@@ -13420,8 +13567,18 @@ fn bind_gens() -> [u64; 3] {
 }
 
 fn texture_ranges_into(p: &Prepared, out: &mut Vec<((u64, u64), super::desc::Tsharp)>) {
+    let count = super::tune::texture_facts();
+    let from = out.len();
+    texture_ranges_build(&p.resources, out);
+    if count {
+        // Facts only: no early return, and sync_textures/held reads/image hazards stay live.
+        texture_facts::observe(&p.found, super::images::ms_real() as u64, &out[from..]);
+    }
+}
+
+fn texture_ranges_build(resources: &[Resolved], out: &mut Vec<((u64, u64), super::desc::Tsharp)>) {
     let coarse = |t: &super::desc::Tsharp| ((t.base, texture_bytes(t)), *t);
-    for r in p.resources.iter() {
+    for r in resources {
         match r {
             Resolved::Image(t) => out.push(coarse(t)),
             Resolved::ImageTable(e) => out.extend(e.iter().flatten().map(coarse)),
@@ -13917,6 +14074,8 @@ pub(super) const OP_PASS_ENDS: usize = 11;
 /// unused (CP writes whose guest-memory copy waited for the close, `tune
 /// fe2_cpw_defer`, removed on 2026-11-01)].
 pub static SCATTER_SITES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Labels whose guest-memory copy went behind a write-back (`Exec::write_labels_behind`).
+pub static LABELS_BEHIND: AtomicU64 = AtomicU64::new(0);
 /// Front end 2's write-backs (`Exec::fe2_scatter`).
 const OP_FE2_SCATTERS: usize = 12;
 /// GPU-performed CP writes of labels a command processor of ours waits on
@@ -14637,6 +14796,8 @@ mod span_lookup_tests {
         let meta = crate::mem::MMAP_BASE + 0x7000_0000;
         MEM.lock().map(meta, size, VmaKind::Direct, prot, phys, 0, "CMASK mark test").unwrap();
         unsafe { std::ptr::write_bytes(::platform::guestspace::host(meta as u64) as *mut u8, 0, len as usize) };
+        // (Such copies are off by default, `tune pre_max`; the rule holds wherever they are on.)
+        assert!(super::super::tune::set("pre_max", 8 << 20));
         let mut exec = super::Exec::new("cmask-mark").unwrap();
         exec.begin();
         assert!(exec.pre_copy(meta, len).is_some(), "nothing writes it yet: a batch-start copy serves");
@@ -17267,6 +17428,7 @@ fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey
     v.truncate(extra);
     super::images::with(|im| {
         for p in stages {
+            let (from, note) = (v.len(), super::images::ListNote::begin(stage_textures(p)));
             for (i, r) in p.resources.iter().enumerate() {
                 match r {
                     Resolved::Image(t) => {
@@ -17286,6 +17448,7 @@ fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey
                     _ => {}
                 }
             }
+            note.done(stage_textures(p), &v[from..]);
         }
         im.clears_pending(v) || im.overwrites_pending(v) || im.block_copies_possible(v) || (super::tune::depth_views() && im.depth_feed_possible(v))
     })
@@ -21397,6 +21560,9 @@ pub struct Exec {
     /// Label values the recording batch writes GPU-side (address, value,
     /// bytes): promised when it is submitted.
     pending_promises: Vec<(u64, u64, u8)>,
+    /// Labels in the mirror already whose guest-memory copy waits for the next write-back (`tune
+    /// fe2_cpw_waited` 4): address, bytes, guest memory's import and the offset in it.
+    labels_behind: Vec<(u64, u64, hal::Buffer, u64)>,
     /// Plain labels not written yet (`late_label`): address, value, bytes.
     late_labels: Vec<(u64, u64, u8)>,
     /// Values those labels had before they were written again (`replace_late`).
@@ -21828,9 +21994,10 @@ pub struct Exec {
     job_unknown: Vec<u64>,
     job_reports: std::collections::VecDeque<(Vec<(u64, u64)>, String)>,
     since_draws: bool,
-    /// The end-of-pipe label about to be written is one the title's CPU may read results behind
-    /// (`tune label_merges`; `Cp::release_mem`).
-    pub(super) label_for_cpu: bool,
+    /// The label about to be written is one the title's CPU may read results behind (`tune
+    /// label_merges`, `fe2_cpw_waited`): 2 RELEASE_MEM's that writes the L2 back, 1 WRITE_DATA's
+    /// behind an ACQUIRE_MEM that did, 0 neither.
+    pub(super) label_for_cpu: u8,
     /// The batch's barrier segments so far (`seg_stamps`).
     segs: Vec<SegMark>,
     /// The record the next segment mark ends (a write-back's: `SegMark::wb`)
@@ -21884,7 +22051,10 @@ pub struct Exec {
     owned: Vec<(u64, u64)>,
     /// Linear images the batch's dispatches store to: copied back to guest memory at its end
     /// (`linear_write_back`).
-    linear_written: Vec<super::images::LinearStore>,
+    /// (With the programs that stored.)
+    linear_written: Vec<(Vec<u64>, super::images::LinearStore)>,
+    /// The batch's linear images carried over at its completion (`linearback`).
+    linear_back: Option<super::linearback::Back>,
     /// Lazy mirror mode: the batch's ownership of its written ranges (made
     /// no-access before it is handed over: `resident::own_begin`).
     mm_own: Option<std::sync::Arc<super::resident::Owned>>,
@@ -23077,6 +23247,8 @@ struct Closed {
     slot: usize,
     /// Its write-backs without an import (`Exec::fallback`), stored at its completion.
     fallback: Option<super::fe2::Fallback>,
+    /// `Exec::linear_back` of the batch, stored after those.
+    linear_back: Option<super::linearback::Back>,
     /// `Exec::table_read` of the batch.
     table_read: bool,
     pre: Option<hal::CmdBuffer>,
@@ -23500,6 +23672,7 @@ impl Exec {
                 begun_cycles: 0,
                 begun_usage: [0; 4],
                 pending_promises: Vec::new(),
+                labels_behind: Vec::new(),
                 late_labels: Vec::new(),
                 passed_labels: Vec::new(),
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -23673,7 +23846,7 @@ impl Exec {
                 job_unknown: Vec::new(),
                 job_reports: Default::default(),
                 since_draws: false,
-                label_for_cpu: false,
+                label_for_cpu: 0,
                 segs: Vec::new(),
                 seg_wb: 0,
                 wb_counted: 0,
@@ -23694,6 +23867,7 @@ impl Exec {
                 census_kind: 0,
                 owned: Vec::new(),
                 linear_written: Vec::new(),
+                linear_back: None,
                 mm_own: None,
                 extra_used: 0,
                 mm_copy: Vec::new(),
@@ -24346,7 +24520,8 @@ impl Exec {
                 o[OP_FILLS] != 0,
                 o[OP_FAST_CLEARS] != 0,
                 o[OP_WRITE_BACK_BYTES] != 0,
-                !self.actions.is_empty() || self.fallback.is_some(),
+                // (A linear image written back may be the CPU's to store at the completion.)
+                !self.actions.is_empty() || self.fallback.is_some() || super::tune::linear_kin() && !self.linear_written.is_empty(),
                 !self.pending_promises.is_empty(),
                 !self.mm_cp.is_empty() || !self.owned.is_empty(),
                 self.held || self.past || seg_stamps(),
@@ -24446,7 +24621,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), table_read: self.table_read.take().is_some(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), linear_back: self.linear_back.take(), table_read: self.table_read.take().is_some(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -24510,13 +24685,16 @@ impl Exec {
         let mut actions = actions;
         // (Front end 2's written ranges without an import: the CPU stores their write-back first,
         // before the batch's CP effects, and the batch counts as one with CPU effects.)
+        // (Linear images carried over: no later batch waits for them, so they do not count as the
+        // batch's CPU effects; before those and after the fallback's stores.)
+        let back = self.linear_back.take().map(|b| actions.insert(0, Box::new(move || b.store()))).is_some();
         let fb_id = self.fallback.take().map(|f| {
             let id = f.id();
             actions.insert(0, Box::new(move || super::fe2::store_fallback(f)));
             id
         });
-        let from_cpu = writes_from_cpu(actions.len() - fb_id.is_some() as usize, raises, fb_id.is_some());
-        let has_actions = has_actions || fb_id.is_some();
+        let from_cpu = writes_from_cpu(actions.len() - fb_id.is_some() as usize - back as usize, raises, fb_id.is_some());
+        let has_actions = has_actions || fb_id.is_some() || back;
         if pre_on_c && !self.fe2_up.is_empty() {
             let (up, gens) = (self.fe2_up.clone(), self.fe2_gens.clone());
             actions.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
@@ -24704,6 +24882,7 @@ impl Exec {
         for w in self.cpu_labels.drain(..) {
             cpu_write_follows(&mut CPU_WRITES.lock(), 0, Some(w));
         }
+        self.labels_behind.clear();
         self.late_labels.clear();
         self.passed_labels.clear();
         self.gpu_writes_open = false;
@@ -25228,47 +25407,80 @@ impl Exec {
     fn linear_write_back(&mut self) {
         use super::resident as res;
         let mut stores = std::mem::take(&mut self.linear_written);
+        let mut merged = Vec::new();
+        // (The images of this batch's stores, and whether their bytes go to guest memory:
+        // `images::lend_linear`.)
+        let mut lend: Vec<(super::images::LinearStore, bool)> = Vec::new();
+        let giveback = super::tune::linear_giveback();
         // Only images whose memory the CPU wrote (a title preparing what it will read back, as
         // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
         // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
         // every batch). Small layers of arrays and cubes go back each time.
-        stores.retain(|ls| {
+        stores.retain(|(by, ls)| {
             if ls.always {
                 return true;
             }
             LINEAR_ASKED.fetch_add(1, Ordering::Relaxed);
-            let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes, super::tune::linear_memory());
+            let (goes, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes, super::tune::linear_memory(), by, super::tune::linear_kin());
             if found {
                 crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory; written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
             }
-            keep
+            match goes {
+                Goes::Back => true,
+                Goes::Not => {
+                    if giveback && super::images::maybe_lent(ls.base) {
+                        lend.push((*ls, false));
+                    }
+                    false
+                }
+                Goes::Merged(watch) => {
+                    if giveback {
+                        lend.push((*ls, true));
+                    }
+                    merged.push((*ls, watch));
+                    false
+                }
+            }
         });
-        if stores.is_empty() {
+        if stores.is_empty() && merged.is_empty() {
+            if !lend.is_empty() {
+                super::images::with(|im| lend.iter().for_each(|(ls, back)| im.lend_linear(ls, *back)));
+            }
             return;
         }
         let cmd = self.cmd();
         global_barrier(cmd);
         let mirror = if res::mirror_mode() { res::mirror() } else { None };
         static SPLIT: AtomicU64 = AtomicU64::new(0);
-        for ls in stores {
+        let copy = |ls: &super::images::LinearStore, off: u64| hal::BufferImageCopy {
+            buffer_offset: off,
+            buffer_row_length: ls.pitch,
+            buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: ls.level, base_array_layer: ls.layer, layer_count: 1 },
+            image_offset: hal::Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: hal::Extent3D { width: ls.width, height: ls.height, depth: 1 },
+        };
+        for (_, ls) in stores {
             let a = ls.base + ls.offset;
-            let region = |off: u64| hal::BufferImageCopy {
-                buffer_offset: off,
-                buffer_row_length: ls.pitch,
-                buffer_image_height: 0,
-                image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: ls.level, base_array_layer: ls.layer, layer_count: 1 },
-                image_offset: hal::Offset3D { x: 0, y: 0, z: 0 },
-                image_extent: hal::Extent3D { width: ls.width, height: ls.height, depth: 1 },
-            };
+            let region = |off: u64| copy(&ls, off);
             let pieces = guest_pieces(a, ls.bytes);
             let [(dst, dst_off, _, len)] = pieces[..] else {
                 if SPLIT.fetch_add(1, Ordering::Relaxed) < 8 {
                     crate::info!("gpu[{}]: linear image {:#x} ({}x{}, {} bytes) spans {} guest windows: not written back", self.name, ls.base, ls.width, ls.height, ls.bytes, pieces.len());
                 }
+                if giveback && super::images::maybe_lent(ls.base) {
+                    lend.push((ls, false));
+                }
                 continue;
             };
             if len < ls.bytes {
+                if giveback && super::images::maybe_lent(ls.base) {
+                    lend.push((ls, false));
+                }
                 continue;
+            }
+            if giveback && !ls.always {
+                lend.push((ls, true));
             }
             // `DS_TRACE_LINEAR=<hex base>` (diagnosis): each write-back of that image.
             static TRACE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -25287,9 +25499,36 @@ impl Exec {
             LINEAR_WRITE_BACKS[0].fetch_add(1, Ordering::Relaxed);
             LINEAR_WRITE_BACKS[1].fetch_add(ls.bytes, Ordering::Relaxed);
         }
+        // Known by their program alone: into memory of ours, and at the batch's completion to the
+        // guest's (`linearback`). The mirror has them now, for the card's later readers.
+        let images: HashMap<u64, super::images::LinearStore> = merged.iter().map(|(ls, _)| (ls.base + ls.offset, *ls)).collect();
+        let levels = merged.into_iter().map(|(ls, watch)| {
+            let at = ls.base + ls.offset;
+            // (`bytes` is whole rows but the last's end: `images::linear_store`.)
+            let texel = ls.bytes / (ls.pitch as u64 * (ls.height as u64 - 1) + ls.width as u64);
+            let mirrored = mirror.is_some() && res::holds_range(at, ls.bytes) && res::back(at, ls.bytes).is_ok();
+            super::linearback::Level { at, bytes: ls.bytes, row: ls.width as u64 * texel, pitch: ls.pitch as u64 * texel, mirrored, watch }
+        });
+        if let Some((back, buf)) = super::linearback::Back::new(levels.collect()) {
+            for (a, off, mirrored) in back.places() {
+                let Some(ls) = images.get(&a) else { continue };
+                hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, buf, &[copy(ls, off)]);
+                super::zk::clear(cmd, a, ls.bytes);
+                if let (true, Some((mbuf, _))) = (mirrored, mirror) {
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, mbuf, &[copy(ls, res::mirror_at(a))]);
+                    super::precache::invalidate_gpu(a, ls.bytes);
+                }
+            }
+            self.linear_back = Some(back);
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+        }
         global_barrier(cmd);
         self.barrier_wanted = false;
         self.dispatched = false;
+        if !lend.is_empty() {
+            super::images::with(|im| lend.iter().for_each(|(ls, back)| im.lend_linear(ls, *back)));
+        }
     }
 
     /// Ends the batch's copy prologue, if it was begun: the copies complete
@@ -25493,8 +25732,12 @@ impl Exec {
     /// them) and leave the batch with a write-back to record. A range
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
+    /// (With `tune hole_pieces` the pieces behind a hole as well, `fe2_place_behind`.)
     fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
-        let r = self.fe2_place_now(base, size, written);
+        let mut r = self.fe2_place_now(base, size, written);
+        if let Some(r) = r.as_mut().filter(|r| r.2 < size) {
+            r.2 = self.fe2_place_behind(base, size, written, r.2);
+        }
         // (A parallel chunk's reads from slots, whoever placed them (bindings, indirect arguments,
         // copies' sources, clears' samples, memos): checked at its turn, `chunk_slot_reads`.)
         if outside_span_placed(r.is_some(), super::fe2::in_span(base, size)) {
@@ -25515,6 +25758,48 @@ impl Exec {
             }
         }
         r
+    }
+
+    /// Places the mapped pieces of guest [base, base + size) behind the first hole, which ends
+    /// `got` bytes in, and gives the bytes from `base` to the end of the last one placed (`got`:
+    /// none). The mirror holds the span at guest offsets, holes included: a piece lies as far behind
+    /// the base there as in the guest, and the hole between has no memory (reads 0, stores are
+    /// dropped). Black Flag writes each frame's animated corners into one of several pieces of a
+    /// 290 MiB buffer with unmapped memory between them: bound up to the first hole, its figures
+    /// were there in the frames that used the first piece and gone in the others.
+    fn fe2_place_behind(&mut self, base: u64, size: u64, written: bool, got: u64) -> u64 {
+        let most = super::tune::hole_pieces();
+        // (Slots hold a range's chunks, not the span's offsets; a table's declared gigabytes are
+        // never brought in whole.)
+        if most == 0 || size > most << 20 || !super::fe2::in_span(base, size) {
+            return got;
+        }
+        // (A device that leaves the hole's contents undefined keeps the binding that ends at it.)
+        if !hal::caps().sparse_zeros {
+            return got;
+        }
+        let Some(pieces) = pieces_behind(base + got, base + size) else { return got };
+        // (One that can't be placed whole ends the binding in front of it, as before.)
+        let placed = pieces.iter().take_while(|&&(a, n)| self.fe2_place_now(a, n, written).is_some_and(|p| p.2 >= n)).count();
+        HOLE_PIECES[1].fetch_add(placed as u64, Ordering::Relaxed);
+        if placed < pieces.len() {
+            HOLE_PIECES[2].fetch_add(1, Ordering::Relaxed);
+        }
+        // Then the holes, after every placement (a piece's claims reach beyond it on both sides):
+        // one with card memory of its own, left from a mapping the title has given up, would show
+        // what was in it and keep what is stored there. The binding ends in front of it.
+        let mut reached = got;
+        for &(a, n) in &pieces[..placed] {
+            if !super::resident::without_memory(base + reached, a) {
+                HOLE_PIECES[4].fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            reached = a + n - base;
+        }
+        if reached > got {
+            HOLE_PIECES[0].fetch_add(1, Ordering::Relaxed);
+        }
+        reached
     }
 
     fn fe2_place_now(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
@@ -26512,6 +26797,7 @@ impl Exec {
             self.barrier_noted();
         }
         self.ops[OP_FE2_SCATTERS] += 1;
+        self.write_labels_behind(recorded);
         if seg {
             if rec != 0 {
                 self.wb_count_copy(rec);
@@ -26522,6 +26808,28 @@ impl Exec {
         self.fe2_marked = false;
         self.wb_unheld = 0;
         recorded
+    }
+
+    /// The guest-memory copies of the labels that waited for a write-back (`labels_behind`),
+    /// behind the one just recorded (`ordered`: with its barriers). Out of the mirror, so that
+    /// the newest value of each lands.
+    fn write_labels_behind(&mut self, ordered: bool) {
+        if self.labels_behind.is_empty() {
+            return;
+        }
+        let labels = std::mem::take(&mut self.labels_behind);
+        let Some((mirror, _)) = super::resident::mirror_buffer() else { return };
+        let cmd = self.cmd();
+        if !ordered {
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+        }
+        for &(a, bytes, to, at) in &labels {
+            hal::Cmd::raw(cmd).copy_buffer(mirror, to, &[hal::BufferCopy { src_offset: super::resident::mirror_at(a), dst_offset: at, size: bytes }]);
+        }
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+        LABELS_BEHIND.fetch_add(labels.len() as u64, Ordering::Relaxed);
     }
 
     /// `seg_stamps`: copies the write-back's page and dword counters into
@@ -28421,7 +28729,13 @@ impl Exec {
                 }
                 let fam = super::images::Images::depth_family(k.format);
                 if fam.is_empty() {
-                    let Some(old) = super::images::color_to_merge(&k) else { continue };
+                    let Some(old) = super::images::color_to_merge(&k) else {
+                        self.first_whole_array(t, &k);
+                        if self.stopped {
+                            return;
+                        }
+                        continue;
+                    };
                     self.end_rendering();
                     self.flush_for("array merge");
                     if self.stopped {
@@ -28442,6 +28756,26 @@ impl Exec {
                     self.report(format!("images: growing depth image {:#x}: {e}", k.base));
                 }
             }
+        }
+    }
+
+    /// The first use of an array as a whole, of which the GPU wrote some layers through a smaller
+    /// view: its image made with them (`Images::color_before_whole`, `tune whole_arrays`).
+    fn first_whole_array(&mut self, t: &super::desc::Tsharp, k: &super::images::ImageKey) {
+        if !super::tune::whole_arrays() {
+            return;
+        }
+        let Some(old) = super::images::color_before_whole(k) else { return };
+        if !super::images::with(|im| im.first_whole_possible(t, &old)) {
+            return;
+        }
+        self.end_rendering();
+        self.flush_for("array merge");
+        if self.stopped {
+            return;
+        }
+        if let Err(e) = super::images::with(|im| im.first_whole(t, old, super::FRAMES.load(Ordering::Relaxed))) {
+            self.report(format!("images: the whole array {:#x}: {e}", k.base));
         }
     }
 
@@ -28987,28 +29321,52 @@ impl Exec {
                 continue;
             }
             let Some(feed) = super::images::Images::key_of(t).filter(|k| !k.ty3d && matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM | hal::Format::R8_UINT)) else { continue };
-            // (An R8 uint view of a stencil plane takes the stencil: `Images::stencil_copy_back`.)
-            let back = |im: &mut super::images::Images| if feed.format == hal::Format::R8_UINT { im.stencil_copy_back(&feed) } else { im.depth_copy_back(&feed) };
-            let Some((copy, clear)) = super::images::with(back) else { continue };
-            if self.deferred || self.held {
-                // (In program order, as the copies the other way.)
-                self.stop("depth copy");
+            self.sync_depth_feed(t, &feed);
+            if self.stopped {
                 return;
             }
-            if self.name != "gpu-gfx" {
-                // (`depth_copy_buffer` is the graphics queue's.)
-                self.report(format!("images: depth plane {:#x} written by compute on {} without its depth surface's contents", feed.base, self.name));
-                continue;
-            }
-            if clear {
-                self.resolve_fast_clears(&[copy.key]);
-                if self.stopped {
-                    return;
-                }
-            }
-            super::images::with(|im| im.depth_copied_back(&copy, &feed));
-            self.copy_depth_planes(&[copy], true);
         }
+    }
+
+    /// `sync_depth_feeds` for storage image `t`, the image `feed`.
+    pub(crate) fn sync_depth_feed(&mut self, t: &super::desc::Tsharp, feed: &super::images::ImageKey) {
+        // (An R8 uint view of a stencil plane takes the stencil: `Images::stencil_copy_back`.)
+        let back = |im: &mut super::images::Images| if feed.format == hal::Format::R8_UINT { im.stencil_copy_back(feed) } else { im.depth_copy_back(feed) };
+        let (first, found) = super::images::with(|im| match im.depth_first_feed(feed) {
+            None => (None, back(im)),
+            source => (source, None),
+        });
+        if first.is_none() && found.is_none() {
+            return;
+        }
+        if self.deferred || self.held {
+            // (In program order, as the copies the other way.)
+            self.stop("depth copy");
+            return;
+        }
+        if self.name != "gpu-gfx" {
+            // (`depth_copy_buffer` is the graphics queue's.)
+            self.report(format!("images: depth plane {:#x} written by compute on {} without its depth surface's contents", feed.base, self.name));
+            return;
+        }
+        // The view's first store: its image is made here, for the surface's contents to go to.
+        let found = if let Some(source) = first {
+            match super::images::with(|im| im.make_first_feed(t, feed, &source)) {
+                Ok(c) => c,
+                Err(e) => return self.report(format!("images: depth plane {:#x} written by compute without its depth surface's contents: {e}", feed.base)),
+            }
+        } else {
+            found
+        };
+        let Some((copy, clear)) = found else { return };
+        if clear {
+            self.resolve_fast_clears(&[copy.key]);
+            if self.stopped {
+                return;
+            }
+        }
+        super::images::with(|im| im.depth_copied_back(&copy, feed));
+        self.copy_depth_planes(&[copy], true);
     }
 
     /// `copies` copies of 32 MiB in a buffer of our own, one after another: work for the card that
@@ -29238,6 +29596,57 @@ impl Exec {
         if SEEN.lock().get_or_insert_with(HashSet::new).insert(depth.key.base) {
             crate::info!("images: stencil of {:#x} {}x{} ({n} samples) fed from its GPU-written colour view, each sample its byte ({tb}-byte texels; {}; logged once, each write of the view)", depth.key.base, w, h, if export { "stencil export" } else { "eight draws, one a bit" });
         }
+    }
+
+    /// Before a draw that uses the stencil of depth surface `s`: where its image holds another
+    /// stencil plane, that one is put away into its colour view and the surface's brought in
+    /// (`tune two_stencils`). Ghost of Yotei counts shadow volumes into a second stencil buffer
+    /// beside the same depth; in the one image the counts changed the material bits of the first,
+    /// and a later pass took most of the picture for twice covered (walls in pieces, 2027-01-01).
+    /// False: stopped (the copies come in program order: the immediate executor records them).
+    pub(crate) fn swap_stencil(&mut self, s: &super::images::Surface) -> bool {
+        let Some(w) = super::images::stencil_swap(s) else { return true };
+        if self.deferred || self.held {
+            self.stop("stencil plane");
+            return false;
+        }
+        let refused = |e: &mut Self, why: &str| {
+            super::images::STENCIL_SWAPS[2].fetch_add(1, Ordering::Relaxed);
+            e.report(format!("images: depth {:#x} keeps stencil plane {:#x} for {:#x} on {}: {why}", w.depth.base, w.from.base, w.to.base, e.name));
+            true
+        };
+        if self.name != "gpu-gfx" || depth_copy_buffer().is_none() {
+            return refused(self, "not the graphics queue, or no buffer");
+        }
+        self.end_rendering();
+        // (A clear noted for the image is of the plane it holds.)
+        self.resolve_fast_clears(&[w.depth]);
+        if self.stopped {
+            return false;
+        }
+        let put = match super::images::with(|im| im.stencil_swap_views(&w)) {
+            Ok(p) => p,
+            Err(why) => return refused(self, &why),
+        };
+        self.resolve_overwrites(&[w.from, w.to]);
+        if self.stopped {
+            return false;
+        }
+        let [away, back] = match super::images::with(|im| im.take_stencil_swap(&w, s.planes[1])) {
+            Ok(c) => c,
+            Err(why) => return refused(self, &why),
+        };
+        if put {
+            self.copy_depth_planes(&[away], true);
+        }
+        self.copy_depth_planes(&[back], false);
+        super::images::with(|im| im.stencil_swapped(&w, put));
+        super::images::STENCIL_SWAPS[!put as usize].fetch_add(1, Ordering::Relaxed);
+        let n = super::images::STENCIL_SWAPS[0].load(Ordering::Relaxed);
+        if n <= 64 || n.is_power_of_two() {
+            crate::info!("images: depth {:#x} {}x{}: stencil plane {:#x} put away ({put}), {:#x} brought in ({n} so far)", w.depth.base, w.depth.width, w.depth.height, w.from.base, w.to.base);
+        }
+        !self.stopped
     }
 
     /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`.
@@ -29934,11 +30343,16 @@ impl Exec {
         // a write there since, are taken: `Images::check_depth_waiting`. A recorder in parallel
         // gives the command up to the one in order, which looks: once, the look then done.)
         if super::images::maybe_depth_waiting(textures.iter().map(|x| &x.1)) {
-            if self.held || self.deferred {
+            // (Held back behind a wait, the CPU may still write what a look now would miss.)
+            let parallel = self.held || self.deferred;
+            let looked = self.deferred && !self.held && super::tune::depth_looks() && super::images::with(|im| im.depth_looked());
+            if parallel && !looked {
                 self.stop("depth layers to take from memory");
                 return false;
             }
-            super::images::with(|im| im.check_depth_waiting());
+            if !parallel {
+                super::images::with(|im| im.check_depth_waiting());
+            }
         }
         if textures.is_empty() || super::tune::skip_steps() & 1 != 0 {
             return false;
@@ -29983,8 +30397,13 @@ impl Exec {
         if textures.iter().all(|(r, _)| self.tex_clean.contains(r)) {
             return false;
         }
-        if !self.held && super::images::maybe_borrowed(textures.iter().map(|x| &x.1)) {
-            super::images::with(|im| im.check_borrowed(textures.iter().map(|x| &x.1)));
+        if super::images::maybe_borrowed(textures.iter().map(|x| &x.1)) {
+            if !self.held {
+                super::images::with(|im| im.check_borrowed(textures.iter().map(|x| &x.1)));
+            } else if super::images::with(|im| im.lent_written(textures.iter().map(|x| &x.1))) {
+                self.stop("linear image the CPU wrote again");
+                return false;
+            }
         }
         let done = done_seq();
         self.inflight.prune(done);
@@ -30131,6 +30550,31 @@ impl Exec {
         super::fe2::c4_reads_known(reads)
     }
 
+
+    /// The diagnosis version preserves each lazy check, recording its first refusal.
+    #[inline]
+    fn sync_quick_counted(&self, reads: &[(u64, u64)]) -> sync_census::Quick {
+        use sync_census::Reason;
+        sync_census::probe::<true>(reads,
+            |r| match r {
+                Reason::Blind => self.blind(),
+                Reason::LaneOff => !super::tune::lane(),
+                Reason::CleanPagesOff => !super::tune::clean_pages(),
+                Reason::RunWrites => !self.run_writes.is_empty(),
+                Reason::HeldWrites => self.held_run_writes.is_some(),
+                Reason::Hooks => sync_hooks_on(),
+                Reason::Trace => super::tune::get_trace_sync(),
+                _ => unreachable!(),
+            },
+            || [0, 0, super::homes::STALE_ADDED.load(Ordering::Acquire)] == self.clean_tag,
+            |page| {
+                let slot = (page as usize) & (CLEAN_SLOTS - 1);
+                sync_census::page_reason(self.clean_pages[slot], page,
+                    || self.clean_ctrs[slot] == INFLIGHT.region_now(page << CLEAN_SHIFT))
+            },
+            || super::fe2::c4_reads_known(reads))
+    }
+
     /// `sync_for_stage` of a command of `programs`, left out where they never needed it (`still`).
     pub(super) fn sync_for_programs(&mut self, programs: [u64; 2], reads: &[(u64, u64)], why: usize) -> bool {
         if super::tune::still_reads()
@@ -30147,6 +30591,12 @@ impl Exec {
         self.sync_for_stage(reads, why)
     }
 
+    #[inline]
+    fn sync_census_finish(census: Option<sync_census::Quick>, reads: &[(u64, u64)], full: bool, waited: bool) -> bool {
+        if let Some(q) = census { sync_census::observe(q, reads, full, waited); }
+        waited // Always the real original answer, including waits/stops and diagnostic checks.
+    }
+
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         if self.deferred && !self.held {
             self.chunk_reads.extend_from_slice(reads);
@@ -30157,12 +30607,15 @@ impl Exec {
             }
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ResourceSync);
-        if self.sync_quick(reads) {
+        let count = super::tune::sync_census();
+        let census = if count { Some(self.sync_quick_counted(reads)) } else { None };
+        let quick = if let Some(q) = census { q.accepted() } else { self.sync_quick(reads) };
+        if quick {
             if laps() {
                 sync_quick_count();
             }
             if !page_memo_check_on() {
-                return false;
+                return Self::sync_census_finish(census, reads, false, false);
             }
             // (Diagnosis: the full sync as well; a wait it finds is a wrong answer.)
             let w = self.sync_for_full(reads, why);
@@ -30170,9 +30623,10 @@ impl Exec {
             if w && PAGE_MEMO_CHECKS[10].fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu[{}]: lean sync check: reads {:x?} answered clean, the full sync waited", self.name, &reads[..reads.len().min(4)]);
             }
-            return w;
+            return Self::sync_census_finish(census, reads, true, w);
         }
-        self.sync_for_full(reads, why)
+        let w = self.sync_for_full(reads, why);
+        Self::sync_census_finish(census, reads, true, w)
     }
 
     fn sync_for_full(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
@@ -30983,7 +31437,7 @@ impl Exec {
         // guest memory before the label does. It went there at the batch's close, behind the
         // label and all work recorded after it: a CPU that waits for the label and reads the
         // result found the old one, `label_race`, every round, 2026-12-31.)
-        if self.label_for_cpu && !self.resident.is_empty() {
+        if self.label_for_cpu != 0 && !self.resident.is_empty() {
             LABELS_OPEN[0].fetch_add(1, Ordering::Relaxed);
             LABELS_OPEN[1].fetch_add(self.resident.len() as u64, Ordering::Relaxed);
             if super::tune::label_merges() {
@@ -31033,13 +31487,23 @@ impl Exec {
         // that there), and the write goes into the mirror too (later work
         // reads it there).
         let mut after_scatter = false;
+        // (`behind`: this label's guest-memory copy waits for the next write-back.)
+        let mut behind = false;
         if self.fe2_marked {
             // (A label our command processors wait on: GPU-to-GPU
-            // synchronization, `tune fe2_cpw_waited`.)
+            // synchronization, `tune fe2_cpw_waited`. Not one whose packet writes the L2 back:
+            // that is asked for so that the CPU can read the results behind it, and a title's
+            // thread may wait on the same label.)
             if waited {
                 SCATTER_SITES[3].fetch_add(1, Ordering::Relaxed);
             }
-            if super::tune::fe2_cpw_close() || (waited && super::tune::fe2_cpw_waited()) {
+            // (4: our queues go by the promise and the mirror at once, the title's threads see it
+            // in guest memory together with the results, at the next write-back. Once one label
+            // waits there, those after it wait too: none may be seen before it.)
+            let level = super::tune::fe2_cpw_waited();
+            let owed = level == 4 && (self.label_for_cpu != 0 || !self.labels_behind.is_empty());
+            behind = owed && waited && fe2_mirror.is_some() && from.is_none() && (1..=2).contains(&data.len()) && !super::tune::fe2_cpw_close();
+            if super::tune::fe2_cpw_close() || behind || (waited && !owed && level > self.label_for_cpu as u64) {
                 SCATTER_SITES[4].fetch_add(1, Ordering::Relaxed);
                 if cpw_census_on() {
                     cpw_census_note(a, end_of_pipe, false, &self.name);
@@ -31076,6 +31540,14 @@ impl Exec {
                 _ => hal::Cmd::raw(cmd).update_buffer(to, at, raw),
             },
         };
+        let to_guest = |cmd: hal::CmdBuffer| {
+            if !behind {
+                store(cmd, buffer, a - start);
+            }
+        };
+        if behind && !self.labels_behind.iter().any(|l| (l.0, l.1) == (a, bytes)) {
+            self.labels_behind.push((a, bytes, buffer, a - start));
+        }
         self.effect_writes.insert(a, bytes);
         let to_mirror = |cmd: hal::CmdBuffer| {
             if let Some((m, off)) = fe2_mirror {
@@ -31097,7 +31569,7 @@ impl Exec {
             // barrier would hold back all later work until then. After draws the barrier also
             // writes their caches back.)
             if eop_marker() && !after_scatter && !self.since_draws && (1..=2).contains(&data.len()) && from.is_none() && !super::zk::clears(a, bytes) {
-                for (b, at) in [Some((buffer, a - start)), fe2_mirror].into_iter().flatten() {
+                for (b, at) in [Some((buffer, a - start)).filter(|_| !behind), fe2_mirror].into_iter().flatten() {
                     for (k, &v) in data.iter().enumerate().rev() {
                         #[cfg(gpu_vulkan)]
                         super::vk::defer::write_marker(cmd, b, at + 4 * k as u64, v);
@@ -31114,13 +31586,13 @@ impl Exec {
                 } else if after_scatter {
                     EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
                 }
-                store(cmd, buffer, a - start);
+                to_guest(cmd);
                 to_mirror(cmd);
                 // Diagnosis (`tune skip_copies` 1024, timing only): written
                 // twice, with a barrier between (what one more costs).
                 if super::tune::skip_copies() & 1024 != 0 {
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-                    store(cmd, buffer, a - start);
+                    to_guest(cmd);
                 }
             }
             self.eop_unordered = true;
@@ -31128,7 +31600,7 @@ impl Exec {
         } else if super::tune::skip_barriers() & 4 != 0 {
             self.ops[OP_CP_WRITES] += 1;
             self.ops[OP_CP_WRITES_WAITED] += waited as u64;
-            store(cmd, buffer, a - start);
+            to_guest(cmd);
             to_mirror(cmd);
         } else {
             // (`tune cpw_lazy`: the barrier before it only for the title's
@@ -31154,7 +31626,7 @@ impl Exec {
             // by it).
             self.ops[OP_CP_WRITES] += 1;
             self.ops[OP_CP_WRITES_WAITED] += waited as u64;
-            store(cmd, buffer, a - start);
+            to_guest(cmd);
             to_mirror(cmd);
             if lazy {
                 self.cpw_open.push((a, bytes));
@@ -33030,6 +33502,9 @@ impl Exec {
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             let mut acts: Vec<Action> = b.eager_action.into_iter().collect();
             // (Its write-backs without an import: stored first, `fe2::store_fallback`.)
+            if let Some(back) = b.linear_back {
+                acts.insert(0, Box::new(move || back.store()));
+            }
             let fb_id = b.fallback.map(|f| {
                 let id = f.id();
                 acts.insert(0, Box::new(move || super::fe2::store_fallback(f)));
@@ -33394,7 +33869,7 @@ impl Exec {
                         // allocator's record holding it (`engine::record_extent`,
                         // checked live), not 256 MiB (FINDINGS.md 2026-11-09
                         // night: the vista x1.023, the swamp level).
-                        if !sized_by && size > 0 && super::tune::unb_bound() {
+                        if !sized_by && size > 0 && crate::engine::known() && super::tune::unb_bound() {
                             use crate::engine as en;
                             match en::record_extent(base) {
                                 Some(e) if e - base < size => {
@@ -36550,8 +37025,10 @@ impl Exec {
             self.since_unknown |= unknown;
         }
         for ls in &bound.linear_stores {
-            if !self.linear_written.iter().any(|x| x.image == ls.image && x.level == ls.level && x.layer == ls.layer) {
-                self.linear_written.push(*ls);
+            match self.linear_written.iter_mut().find(|(_, x)| x.image == ls.image && x.level == ls.level && x.layer == ls.layer) {
+                Some((by, _)) if by.contains(&p.addr) => {}
+                Some((by, _)) => by.push(p.addr),
+                None => self.linear_written.push((vec![p.addr], *ls)),
             }
         }
         // Arguments draws read on the GPU since the last barrier, which this
@@ -37346,9 +37823,9 @@ fn linear_line() -> String {
     if asked == 0 {
         return String::new();
     }
-    let (images, ranges) = CPU_SIDE.lock().as_ref().map_or((0, 0), |c| (c.0.len(), c.1.len()));
+    let (images, ranges, programs) = CPU_SIDE.lock().as_ref().map_or((0, 0, 0), |c| (c.0.len(), c.1.len(), c.2.len()));
     let [copies, bytes] = [0, 1].map(|i| LINEAR_WRITE_BACKS[i].load(Ordering::Relaxed));
-    format!("    linear images stored to: {asked} asked for the CPU's writes ({images} levels known, {ranges} ranges of memory the CPU writes); {copies} written back ({} MiB)\n", bytes >> 20)
+    format!("    linear images stored to: {asked} asked for the CPU's writes ({images} levels known, {ranges} ranges of memory the CPU writes, {programs} programs storing for it); {copies} written back ({} MiB)\n{}", bytes >> 20, super::linearback::line())
 }
 
 /// Status part: `WRITE_MERGES` ("" with none).
@@ -37446,6 +37923,8 @@ pub fn status() -> String {
         + &draw::prep_repeat_line()
         + &shaders::record_picks_line()
         + &super::tablelearn::line()
+        + &super::tableviews::line()
+        + &super::images::depth_looks_line()
         + &draw::batch_line()
         + &super::xwait::status()
         + &super::xwait::critpath_status()
@@ -37596,6 +38075,7 @@ pub fn status() -> String {
         + &bind_census_line()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
+        + &super::resident::mark_zero_line()
         + &super::resident::slots_line()
         + &super::homes::status()
         + &super::resident::status()
@@ -37614,6 +38094,8 @@ pub fn status() -> String {
             0 => String::new(),
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
         }
+        + &format!("    views of depth planes given the surface's contents before their first store: {}\n", super::images::FIRST_FEEDS.load(Ordering::Relaxed))
+        + &format!("    arrays whose first use as a whole found the layers drawn before: {}\n", super::images::ARRAYS_FIRST_WHOLE.load(Ordering::Relaxed))
         + &format!("    written buffers without a memory address, bound empty: {}\n", NO_ADDRESS.load(Ordering::Relaxed))
         + &format!("    written buffers left at zeros after raced imports and a refused home: {}\n", RACED_ZEROS.load(Ordering::Relaxed))
         + &format!(
@@ -38023,6 +38505,40 @@ mod buffer_args_tests {
         assert!(last.unwrap() > 9, "the producer fence alone does not retire the import");
         assert!(last.unwrap() <= 10, "the consumer fence retires it");
     }
+}
+
+/// `pieces_behind`: the title's pieces behind a buffer's first hole, those that touch as one, cut at
+/// the buffer's end, without reservations and pieces without access; asked anew once a mapping
+/// changed; none when nothing is mapped there or too much in pieces.
+#[cfg(test)]
+#[test]
+fn the_pieces_behind_a_hole_are_the_guest_s_own() {
+    use crate::mem::{MEM, Vma, VmaKind, bump_gen};
+    let a = 0x7F29_0000_0000u64;
+    const P: u64 = 0x1_0000;
+    let put = |i: u64, kind: VmaKind, prot: u32| {
+        MEM.lock().vmas.insert(a + i * P, Vma { start: a + i * P, size: P, kind, prot, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 });
+        bump_gen(a + i * P, a + (i + 1) * P);
+    };
+    let take = |i: u64| {
+        MEM.lock().vmas.remove(&(a + i * P));
+        bump_gen(a + i * P, a + (i + 1) * P);
+    };
+    let got = |to: u64| pieces_behind(a + 2 * P, to).map(|p| p.iter().map(|&(s, n)| ((s - a) / P, n)).collect::<Vec<_>>());
+    (0..2).for_each(|i| put(i, VmaKind::Flexible, 3));
+    assert_eq!(got(a + 20 * P), None, "nothing behind");
+    put(3, VmaKind::Reserved, 3);
+    put(4, VmaKind::Flexible, 0);
+    assert_eq!(got(a + 20 * P), None, "a reservation and a piece without access");
+    (6..9).for_each(|i| put(i, VmaKind::Flexible, 3));
+    put(12, VmaKind::Flexible, 3);
+    assert_eq!(got(a + 20 * P), Some(vec![(6, 3 * P), (12, P)]));
+    assert_eq!(got(a + 12 * P + 0x100), Some(vec![(6, 3 * P), (12, 0x100)]), "cut at the buffer's end");
+    take(7);
+    assert_eq!(got(a + 20 * P), Some(vec![(6, P), (8, P), (12, P)]), "asked anew after a change");
+    (0..=HOLE_PIECES_MAX as u64).for_each(|i| put(20 + 2 * i, VmaKind::Flexible, 3));
+    assert_eq!(got(a + 400 * P), None, "too many pieces");
+    (0..400).for_each(take);
 }
 
 /// `mapped_short` with `tune whole_runs` answers as the walk of the table does: buffers with and

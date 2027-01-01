@@ -35,15 +35,71 @@ fn deadline_us(us: u64) -> Instant {
     Instant::now() + Duration::from_micros(us)
 }
 
-/// Absolute CLOCK_REALTIME timespec -> deadline.
+/// Absolute CLOCK_REALTIME timespec -> deadline. The title made it from its own time of day, so what
+/// is left of it counts from that one (`tune abs_wait_clock`, 0: from the host's). The two part for
+/// good once the title's time has stood still (`time::stop_clock`: programs built before playing, a
+/// frame waiting for shaders, the panel): against the host's clock every end less than that far away
+/// lay in the past, and the thread came back at once, over and over.
 unsafe fn deadline_abs(ts: *const i64) -> Option<Instant> {
     if ts.is_null() {
         return None;
     }
     let (sec, nsec) = unsafe { (*ts, *ts.add(1)) };
     let target = Duration::new(sec.max(0) as u64, nsec.clamp(0, 999_999_999) as u32);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    Some(Instant::now() + target.saturating_sub(now))
+    let title = super::time::guest_realtime();
+    if crate::hle::waitcensus::on() {
+        note_abs(target, title);
+    }
+    let left = if crate::gpu::tune::abs_wait_clock() {
+        super::time::real_span(target.saturating_sub(title))
+    } else {
+        target.saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default())
+    };
+    Some(Instant::now() + left)
+}
+
+/// The census of absolute ends: how far away each lay by the title's own clock, and how far that
+/// clock is behind the host's (`DS_WAIT_CENSUS=1`).
+fn note_abs(target: Duration, title: Duration) {
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let host = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let left = target.saturating_sub(title);
+    let kind = if target <= title { "absolute end, past by the title's clock" } else if target <= host { "absolute end, past by the host's clock only" } else { "absolute end, ahead by both" };
+    crate::hle::waitcensus::note(kind, left.as_micros() as u64, 0);
+    if SEEN.fetch_add(1, Ordering::Relaxed) < 40 {
+        let mono = super::time::clock_value(4).unwrap_or_default();
+        crate::info!("absolute wait: end {:.6}, title's time of day {:.6}, host's {:.6}, title's monotonic {:.6}", target.as_secs_f64(), title.as_secs_f64(), host.as_secs_f64(), mono.as_secs_f64());
+    }
+}
+
+/// Waits of zero in a row that found nothing, each begun within `SPIN_GAP` of the last one's end,
+/// before one is given time.
+const SPINS: u32 = 1000;
+const SPIN_GAP: Duration = Duration::from_micros(50);
+
+/// A thread's row of waits of zero that found nothing: what it asked (object, pattern, mode), how
+/// often, and when the last one ended.
+#[derive(Clone, Copy)]
+struct Spun {
+    what: (u64, u64, u32),
+    n: u32,
+    end: Instant,
+}
+thread_local!(static SPUN: std::cell::Cell<Option<Spun>> = const { std::cell::Cell::new(None) });
+
+/// A thread asks for `what` with a wait of zero: how many such waits in a row found nothing just
+/// before. Whoever did something in between, or got what it asked for, starts afresh.
+fn spun(what: (u64, u64, u32)) -> u32 {
+    SPUN.get().filter(|l| l.what == what && l.end.elapsed() < SPIN_GAP).map_or(0, |l| l.n)
+}
+
+/// How long a wait of zero lasts all the same after `n` in a row, in microseconds. None for a look
+/// now and then. A thread that does nothing but that, over and over, keeps a processor busy for
+/// nothing; after `SPINS` of them it waits up to `tune spin_wait` us (0: never), and still wakes at
+/// once when what it asks for comes. (Wwise's audio thread works its time out as a quarter second
+/// times 512 samples / 48000 in whole numbers: always 0.)
+fn spun_wait(n: u32) -> u64 {
+    if n < SPINS { 0 } else { crate::gpu::tune::spin_wait().min(5_000) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,7 +1080,11 @@ sysv! {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
         if mode & (EVF_WAITMODE_AND | EVF_WAITMODE_OR) == 0 { return sce(EINVAL); }
         let _c = crate::hle::waitcensus::scope(|| "event flag".into(), if timeout.is_null() { 0 } else { *timeout as u64 });
-        let deadline = if timeout.is_null() { None } else { Some(deadline_us(*timeout as u64)) };
+        let asked = if timeout.is_null() { None } else { Some(*timeout as u64) };
+        // (Only waits of zero that find nothing go on with the row.)
+        let row = if asked == Some(0) { spun((h, pat, mode)) } else { 0 };
+        SPUN.set(None);
+        let deadline = asked.map(|us| deadline_us(if us == 0 { spun_wait(row) } else { us }));
         let mut b = e.bits.lock();
         let _w = if !ef_satisfied(*b, pat, mode) { Some(crate::thread::waiting("event flag", h, Some(ef_detail))) } else { None };
         while !ef_satisfied(*b, pat, mode) {
@@ -1034,6 +1094,7 @@ sysv! {
                         super::note_timeout("event flag", h, &e.name, *timeout as u64);
                         if !result.is_null() { *result = *b; }
                         *timeout = 0;
+                        if asked == Some(0) { SPUN.set(Some(Spun { what: (h, pat, mode), n: row.saturating_add(1), end: Instant::now() })); }
                         return sce(ETIMEDOUT);
                     }
                 }
@@ -1262,6 +1323,65 @@ mod title_words_tests {
             let m = mutex_from(&mut slot).expect("still a mutex");
             assert_eq!(m.lock(None, false), 0);
             assert_eq!(m.unlock(), 0);
+        }
+    }
+
+    /// The title's time stood still for a while, so its time of day is behind the host's: a wait
+    /// until 60 ms from now by ITS clock lasts 60 ms, and doesn't come back at once.
+    #[test]
+    fn an_absolute_end_counts_from_the_titles_own_time_of_day() {
+        use crate::hle::kernel::time::{clock_value, run_clock, stop_clock, Stop};
+        crate::hle::kernel::time::init(); // (alone, no other test has started the clock)
+        stop_clock(Stop::User);
+        std::thread::sleep(Duration::from_millis(250));
+        run_clock(Stop::User);
+        let (mut c, mut m) = (0u64, 0u64);
+        unsafe {
+            assert_eq!(pthread_mutex_lock(&mut m), 0);
+            let end = clock_value(0).expect("time of day") + Duration::from_millis(60);
+            let (ts, t) = ([end.as_secs() as i64, end.subsec_nanos() as i64], Instant::now());
+            assert_eq!(pthread_cond_timedwait(&mut c, &mut m, ts.as_ptr()), ETIMEDOUT);
+            assert!(t.elapsed() >= Duration::from_millis(55), "came back after {:?}", t.elapsed());
+            // (An end that is past by the title's own clock still ends the wait at once.)
+            let (past, t) = ([end.as_secs() as i64 - 5, 0i64], Instant::now());
+            assert_eq!(pthread_cond_timedwait(&mut c, &mut m, past.as_ptr()), ETIMEDOUT);
+            assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+            assert_eq!(pthread_mutex_unlock(&mut m), 0);
+        }
+    }
+
+    /// A wait of zero comes back at once, a thousand times too; only who does nothing else waits.
+    #[test]
+    fn a_wait_of_zero_gets_time_only_in_a_long_row() {
+        let mut h = 0u64;
+        unsafe {
+            assert_eq!(sceKernelCreateEventFlag(&mut h, c"spun".as_ptr() as *const u8, 0, 0, 0), 0);
+            let ask = |pat: u64, mut us: u32| sceKernelWaitEventFlag(h, pat, EVF_WAITMODE_OR, std::ptr::null_mut(), &mut us);
+            // `n` empty looks, straight into the row as if they had just been.
+            let row = |n: u32| SPUN.set(Some(Spun { what: (h, 1, EVF_WAITMODE_OR), n, end: Instant::now() }));
+            let now = || SPUN.get().map(|l| l.n);
+            assert_eq!(ask(1, 0), sce(ETIMEDOUT));
+            assert_eq!(now(), Some(1), "the first empty look");
+            row(SPINS - 1);
+            assert_eq!((spun((h, 1, EVF_WAITMODE_OR)), spun_wait(SPINS - 1)), (SPINS - 1, 0), "one short of the row");
+            assert_eq!(spun_wait(SPINS), 200);
+            // (Another thread's turn may come between the two lines: once in many is enough.)
+            assert!((0..50).any(|_| { row(SPINS); let t = Instant::now(); assert_eq!(ask(1, 0), sce(ETIMEDOUT)); t.elapsed() >= Duration::from_micros(200) }), "the row is given time");
+            row(SPINS);
+            std::thread::sleep(Duration::from_millis(1));
+            assert_eq!(spun((h, 1, EVF_WAITMODE_OR)), 0, "it did something else in between");
+            row(SPINS);
+            assert_eq!(ask(2, 0), sce(ETIMEDOUT));
+            assert_eq!(now(), Some(1), "another question starts afresh");
+            row(SPINS);
+            assert_eq!(ask(1, 300), sce(ETIMEDOUT));
+            assert_eq!(now(), None, "a wait with a time ends the row");
+            sceKernelSetEventFlag(h, 1);
+            row(SPINS);
+            let t = Instant::now();
+            assert_eq!(ask(1, 0), 0);
+            assert_eq!(now(), None, "who got what it asked for starts afresh");
+            assert!(t.elapsed() < Duration::from_millis(50), "what is set is taken at once");
         }
     }
 }

@@ -158,6 +158,18 @@ unsafe fn clear_inflight(slot: usize) {
 /// The process ends and its compiles did not end it: none of them counts as interrupted at the
 /// next start, except thread `except`'s (0: none). Signal safe; the compiles may still run.
 pub fn end_compiles(except: i32) {
+    end_markers(except);
+    // (And the preparation's entries, whose work is more than the driver's compile.)
+    crate::gpu::before_play::end_entries(except);
+}
+
+/// `end_compiles` for an end asked for from outside, whose signal any thread may get.
+pub fn end_compiles_asked() {
+    end_markers(0);
+    crate::gpu::before_play::asked_to_end_entries();
+}
+
+fn end_markers(except: i32) {
     ENDED.store(true, Ordering::SeqCst);
     for m in &MARKERS {
         let tid = m.tid.load(Ordering::SeqCst);
@@ -180,9 +192,11 @@ fn judge_compiles(tid: i32, rip: u64) {
     let compiling = MARKERS.iter().any(|m| m.tid.load(Ordering::SeqCst) == tid)
         || INFLIGHT_TIDS.iter().any(|t| t.load(Ordering::SeqCst) == tid)
         || COMPILES.iter().any(|s| s.tid.load(Ordering::SeqCst) == tid);
+    let game = (crate::mem::module_base()..crate::mem::module_end()).contains(&rip);
+    crate::gpu::before_play::failed_entries(tid, !compiling && !game);
     if compiling {
         end_compiles(tid);
-    } else if (crate::mem::module_base()..crate::mem::module_end()).contains(&rip) {
+    } else if game {
         end_compiles(0);
     }
 }

@@ -21,7 +21,7 @@
 //! hold plus a small number (`Plan::table_bases`): such a table's entries are kept as what follows
 //! the base, and stand for every frame's.
 
-use rdna::translate::{missed_slot, Learn, IMAGE_TABLE_LEN, MISSED_DWORDS, MISSED_SLOTS};
+use rdna::translate::{missed_slot, Learn, Stage, IMAGE_TABLE_LEN, MISSED_DWORDS, MISSED_SLOTS};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -176,7 +176,7 @@ pub fn list(id: (u64, u32), base: u64, room: u64, near: Option<u32>, of: (u64, i
     let keep = super::tune::list_memo();
     if keep {
         let known = KEPT_LISTS.with_borrow(|m| {
-            m.get(&id).filter(|k| (k.base, k.room, k.near) == (base, room, near) && k.stamp.load(Ordering::Acquire) == k.seen).map(|k| (k.number, k.at.clone(), k.growth))
+            m.get(&id).filter(|k| (k.base, k.room, k.near) == (base, room, near) && k.stamp.load(Ordering::Acquire) == k.seen).map(|k| (k.number, super::shaders::pool::picks_of(&k.at), k.growth))
         });
         if let Some(k) = known {
             return k;
@@ -241,21 +241,48 @@ thread_local! {
     static KEPT_LISTS: std::cell::RefCell<super::fx::Map<(u64, u32), Kept>> = std::cell::RefCell::new(Default::default());
 }
 
-/// Whether full tables grow. Off unless `DS_LEARN_GROW=1`, which a title's pack sets where a
-/// material program needs more than 63 textures of a table (`title_packs`): each grown one binds
-/// up to 1023, and a title that did without lost a third of its frame rate to them.
-pub fn grows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| grows_by(std::env::var("DS_LEARN_GROW").ok().as_deref()))
+/// Which programs' full tables grow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grows {
+    None,
+    /// Those of draws alone: what they miss is on the screen as it is. The dispatches with full
+    /// tables mostly shade what rays hit, seen in reflections and bounced light only, and are the
+    /// greater part of what growing costs.
+    Draws,
+    All,
 }
 
-fn grows_by(set: Option<&str>) -> bool {
-    set.is_some_and(|v| v != "0")
+impl Grows {
+    /// `DS_LEARN_GROW`: unset or 0 none, `draws`, else all.
+    fn by(set: Option<&str>) -> Grows {
+        match set {
+            None | Some("0") => Grows::None,
+            Some("draws") => Grows::Draws,
+            Some(_) => Grows::All,
+        }
+    }
+
+    fn within(self, stage: Stage) -> bool {
+        match self {
+            Grows::None => false,
+            Grows::Draws => stage != Stage::Compute,
+            Grows::All => true,
+        }
+    }
 }
 
-/// Whether a learned spec serves a session where tables grow or not (`grows`): one with grown
-/// tables is no draw's where they do not, but for the first step where small ones are bound whole
-/// (`wholes`). It stays in the store, for a session where they do.
+/// Whether full tables grow in programs of `stage`. Off unless `DS_LEARN_GROW` says so, which a
+/// title's pack sets where a material program needs more than 63 textures of a table
+/// (`title_packs`): each grown one binds up to 1023, and a title that did without lost a third of
+/// its frame rate to them.
+pub fn grows(stage: Stage) -> bool {
+    static SET: std::sync::OnceLock<Grows> = std::sync::OnceLock::new();
+    SET.get_or_init(|| Grows::by(std::env::var("DS_LEARN_GROW").ok().as_deref())).within(stage)
+}
+
+/// Whether a learned spec serves a session where its stage's tables grow or not (`grows`): one
+/// with grown tables is no draw's where they do not, but for the first step where small ones are
+/// bound whole (`wholes`). It stays in the store, for a session where they do.
 pub fn serves(learn: Learn, grows: bool, wholes: bool) -> bool {
     grows || learn.growth() <= wholes as u8
 }
@@ -264,8 +291,8 @@ pub fn serves(learn: Learn, grows: bool, wholes: bool) -> bool {
 pub static PASSED: AtomicU64 = AtomicU64::new(0);
 
 /// `serves` for this session; one that does not is counted.
-pub fn serves_here(learn: Learn) -> bool {
-    let yes = serves(learn, grows(), super::tune::learn_tables() > 2);
+pub fn serves_here(learn: Learn, stage: Stage) -> bool {
+    let yes = serves(learn, grows(stage), super::tune::learn_tables() > 2);
     if !yes {
         PASSED.fetch_add(1, Ordering::Relaxed);
     }
@@ -281,11 +308,16 @@ const TOGETHER_WHOLE: u32 = TOGETHER / 2;
 
 /// The offsets of all `entries` entries of a table read at offsets only the GPU knows, the k-th at
 /// `at(k)` and `width` bytes long (16 or 32: a T# of 4 or 8 words), of `room` bytes: where they are
-/// few enough to be bound at once, and `tables` such tables of a stage find room together. None:
-/// they are learned (`list`).
-pub fn whole(entries: u64, tables: u32, room: u64, width: u32, at: impl Fn(u64) -> Option<u32>) -> Option<Vec<u32>> {
-    let fits = entries <= WHOLE && tables * Learn::Tables(1).len() <= TOGETHER_WHOLE;
-    fits.then(|| (0..entries).filter_map(at).filter(|&o| o as u64 + width as u64 <= room).collect())
+/// few enough to be bound at once, and `tables` such tables of a stage find room together (asked for
+/// only where the entries are few enough: counting them looks at every resource). None: they are
+/// learned (`list`).
+pub fn whole(entries: u64, tables: impl FnOnce() -> u32, room: u64, width: u32, at: impl Fn(u64) -> Option<u32>) -> Option<Vec<u32>> {
+    let fits = entries <= WHOLE && tables() * Learn::Tables(1).len() <= TOGETHER_WHOLE;
+    fits.then(|| {
+        let mut p = super::shaders::pool::picks(entries as usize);
+        p.extend((0..entries).filter_map(at).filter(|&o| o as u64 + width as u64 <= room));
+        p
+    })
 }
 
 /// Learned tables a program has.
@@ -294,9 +326,9 @@ pub fn tables_of(plan: &rdna::analysis::Plan) -> u32 {
     of(Learn::Tables(0)).max(of(Learn::Pools(0)))
 }
 
-/// How often the learned tables of a program may grow (0 where they do not: `grows`).
-pub fn most_growth(plan: &rdna::analysis::Plan) -> u8 {
-    if !grows() {
+/// How often the learned tables of a program of `stage` may grow (0 where they do not: `grows`).
+pub fn most_growth(plan: &rdna::analysis::Plan, stage: Stage) -> u8 {
+    if !grows(stage) {
         return 0;
     }
     let tables = tables_of(plan);
@@ -474,7 +506,9 @@ mod tests {
     /// Tables grow only where asked, and specs learned with grown ones serve only there.
     #[test]
     fn tables_grow_only_where_asked() {
-        assert_eq!([None, Some("0"), Some("1")].map(grows_by), [false, false, true]);
+        let each = |set| [Stage::Vertex, Stage::Fragment, Stage::Compute].map(|s| Grows::by(set).within(s));
+        assert_eq!([None, Some("0"), Some("1")].map(each), [[false; 3], [false; 3], [true; 3]]);
+        assert_eq!(each(Some("draws")), [true, true, false]);
         for l in [Learn::No, Learn::Tables(0), Learn::Pools(0)] {
             assert!([false, true].iter().all(|&w| serves(l, false, w) && serves(l, true, w)));
         }
@@ -489,11 +523,12 @@ mod tests {
     #[test]
     fn a_small_table_is_bound_whole() {
         let at = |k: u64| (k > 0).then(|| (k as u32 - 1) * 440);
-        let all = whole(93, 1, 92 * 440, 32, at).unwrap();
+        let all = whole(93, || 1, 92 * 440, 32, at).unwrap();
         assert_eq!((all.len(), all[0], all[91]), (92, 0, 91 * 440));
         assert!(all.len() > KEPT);
-        assert_eq!(whole(93, 1, 90 * 440, 32, at).unwrap().len(), 90);
-        assert!(whole(WHOLE + 1, 1, 1 << 20, 32, at).is_none());
+        assert_eq!(whole(93, || 1, 90 * 440, 32, at).unwrap().len(), 90);
+        // (A longer one is refused without the count, which looks at every resource.)
+        assert!(whole(WHOLE + 1, || panic!("counted for nothing"), 1 << 20, 32, at).is_none());
     }
 
     /// The last entry counts where all of it lies in the table, 16 or 32 bytes long, and no byte
@@ -505,9 +540,9 @@ mod tests {
                 for stride in [width, 440] {
                     let at = |k: u64| Some(k as u32 * stride);
                     let room = (n - 1) * stride as u64 + width as u64;
-                    let all = whole(n, 1, room, width, at).unwrap();
+                    let all = whole(n, || 1, room, width, at).unwrap();
                     assert_eq!((all.len() as u64, all.last().copied()), (n, at(n - 1)), "{n} of {width} bytes, {stride} apart");
-                    assert_eq!(whole(n, 1, room - 1, width, at).unwrap().len() as u64, n - 1);
+                    assert_eq!(whole(n, || 1, room - 1, width, at).unwrap().len() as u64, n - 1);
                 }
             }
         }
@@ -518,10 +553,65 @@ mod tests {
     #[test]
     fn whole_tables_of_both_stages_fit_a_pool() {
         let at = |k: u64| Some(k as u32 * 32);
-        let most = (1..100).rev().find(|&t| whole(93, t, 1 << 20, 32, at).is_some()).unwrap();
+        let most = (1..100).rev().find(|&t| whole(93, || t, 1 << 20, 32, at).is_some()).unwrap();
         let (one, pool) = (most * Learn::Tables(1).len(), super::super::exec::sampled_images_a_pool());
-        assert!(most >= 8 && whole(93, most + 1, 1 << 20, 32, at).is_none());
+        assert!(most >= 8 && whole(93, || most + 1, 1 << 20, 32, at).is_none());
         assert!(2 * one + 2048 <= pool, "{one} a stage, {pool} a pool");
+    }
+
+    /// The isolated race of the count of a program's learned tables: asked for by every table (as
+    /// until 2027-01-01) against once a stage, and not at all where a table is too long. Same
+    /// answers. `cargo test --release learned_tables_counted_once_race -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn learned_tables_counted_once_race() {
+        use rdna::analysis::{Prov, ResKind, Resource, TableLayout};
+        let res = |kind, dwords| Resource {
+            kind,
+            dwords,
+            written: false,
+            read: true,
+            formatted: false,
+            atomic: false,
+            table: None,
+            extent: None,
+            layout: TableLayout { start: 0, stride: 32, add: 0, count: None, r128: false },
+            dim: 0,
+            runtime: false,
+            open: false,
+            picked: false,
+        };
+        // (A stage of 6 learned tables among 24 resources.)
+        let plan = rdna::analysis::Plan {
+            resources: (0..24).map(|i| if i % 4 == 0 { res(ResKind::ImageTable, vec![Prov::Const(0); 4]) } else { res(ResKind::Buffer, Vec::new()) }).collect(),
+            ..Default::default()
+        };
+        assert_eq!(tables_of(&plan), 6);
+        let at = |k: u64| Some(k as u32 * 32);
+        for entries in [8, WHOLE + 1] {
+            let (mut old, mut new) = (Vec::new(), Vec::new());
+            for turn in 0..14 {
+                let once = turn % 2 == 1;
+                let (t0, mut sum) = (Instant::now(), 0);
+                for _ in 0..20_000 {
+                    let mut count = None;
+                    for _ in 0..6 {
+                        let all = match once {
+                            false => {
+                                let n = tables_of(std::hint::black_box(&plan));
+                                whole(entries, || n, 1 << 20, 32, at)
+                            }
+                            true => whole(entries, || *count.get_or_insert_with(|| tables_of(std::hint::black_box(&plan))), 1 << 20, 32, at),
+                        };
+                        sum += all.map_or(1, |a| a.len());
+                    }
+                }
+                if once { &mut new } else { &mut old }.push((t0.elapsed().as_nanos() as f64 / 20_000.0, sum));
+            }
+            assert!(old.iter().zip(&new).all(|(a, b)| a.1 == b.1));
+            let show = |v: &[(f64, usize)]| v.iter().map(|x| format!("{:.0}", x.0)).collect::<Vec<_>>().join(" ");
+            println!("RACE {entries} entries, ns a stage: by every table {} | once {}", show(&old), show(&new));
+        }
     }
 
     /// A full table grows as often as it may, at once, and turns over only at its longest; entries

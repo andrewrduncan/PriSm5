@@ -6426,7 +6426,35 @@ Broadcom Corporation:
 https://datatracker.ietf.org/ipr/1526/
 
 ------------------------------------------------------------------------------
-9. Noto Sans, Noto Sans CJK, Noto Sans Arabic and Noto Sans Thai (third_party/noto-fonts): the fonts compiled in for the PS5 system fonts (libSceFont), under the SIL Open Font License 1.1
+9. vgmstream: the numbers of the HEVAG predictor table (crates/runtime/src/hle/libs/ngs2_vag_table.rs; none of its code)
+------------------------------------------------------------------------------
+
+Copyright (c) 2008-2025 Adam Gashlin, Fastelbja, Ronny Elfert, bnnm,
+                        Christopher Snowhill, NicknineTheEagle, bxaimc,
+                        Thealexbarney, CyberBotX, EdnessP, et al
+
+Portions Copyright (c) 2004-2008, Marko Kreen
+Portions Copyright 2001-2007  jagarl / Kazunori Ueno <jagarl@creator.club.ne.jp>
+Portions Copyright (c) 1998, Justin Frankel/Nullsoft Inc.
+Portions Copyright (C) 2006 Nullsoft, Inc.
+Portions Copyright (c) 2005-2007 Paul Hsieh
+Portions Copyright (C) 2000-2004 Leshade Entis, Entis-soft.
+Portions Public Domain originating with Sun Microsystems
+
+Permission to use, copy, modify, and distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+------------------------------------------------------------------------------
+10. Noto Sans, Noto Sans CJK, Noto Sans Arabic and Noto Sans Thai (third_party/noto-fonts): the fonts compiled in for the PS5 system fonts (libSceFont), under the SIL Open Font License 1.1
 ------------------------------------------------------------------------------
 
 Noto Sans:
@@ -6816,7 +6844,7 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ------------------------------------------------------------------------------
-10. Mesa addrlib: the gfx10 surface layout tables and logic (crates/runtime/src/gpu/swizzle_tables.rs, tiling.rs)
+11. Mesa addrlib: the gfx10 surface layout tables and logic (crates/runtime/src/gpu/swizzle_tables.rs, tiling.rs)
 ------------------------------------------------------------------------------
 
 Copyright (C) 2007-2024 Advanced Micro Devices, Inc. All rights reserved.
@@ -6838,7 +6866,7 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-11. The earlier native port much of crates/runtime, crates/sce-elf and crates/rdna derives from
+12. The earlier native port much of crates/runtime, crates/sce-elf and crates/rdna derives from
 ------------------------------------------------------------------------------
 
 Copyright (c) 2026 SulphurS16 and the Bloodborne native port contributors
@@ -6860,7 +6888,7 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-12. PS5 package reading (crates/ps5pkg): the GPL projects it was ported from
+13. PS5 package reading (crates/ps5pkg): the GPL projects it was ported from
 ------------------------------------------------------------------------------
 
 crates/ps5pkg reads PS5 game packages (.pkg). It is a Rust port of the reading side of the
@@ -6880,7 +6908,7 @@ These projects are licensed under the GNU General Public License, version 3 (Lib
 version 3 or any later version), the license of PriSm5 itself (LICENSE).
 
 ------------------------------------------------------------------------------
-13. The Rust standard library
+14. The Rust standard library
 ------------------------------------------------------------------------------
 
 The Rust standard library is dual-licensed under Apache-2.0 and MIT (MIT is

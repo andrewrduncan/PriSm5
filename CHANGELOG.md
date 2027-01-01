@@ -1,5 +1,85 @@
 # Changelog
 
+## 0.2.17
+
+### Assassin's Creed Black Flag Resynced
+
+- **The opening films and the notices on black no longer flash.** Every few pictures showed the brightness of an older one. The cause was in the code all systems share; we have checked the repair on Linux, not yet on a Mac.
+- Still wrong on Linux: people's bodies come and go from picture to picture in the first ship scene, and some loading text turns green.
+
+### Metal Gear Solid: Master Collection Vol. 1
+
+- The missing sounds play now: the main menu has its music from the first moment.
+
+### Ghost of Yōtei
+
+- The far mountains show in the Quality and Ray Tracing modes too.
+- 263 more shaders are built before you play, so fewer have to be built during the game.
+- Still wrong: dark blotches can show in smoke, and one scene lacks its flowers.
+
+### Grand Theft Auto VI
+
+- Giving back memory could hold up the whole game for a moment. That is gone in our test starts.
+
+### SILENT HILL: The Short Message
+
+- Waits that ask for no time at all cost much less, which leaves the processor freer and adds a little speed (about 28 frames a second in the first room, RX 9070 XT, Linux).
+
+### Known fault
+
+- Resident Evil Requiem: since 0.2.16 a lit banner in the first street can flicker between bright and dark. We have seen it on a Radeon 8060S and are looking for the cause.
+
+## 0.2.16
+
+### All games
+
+- **The first start of each game builds its shaders again, once.** The way they are translated has changed. After that, starts are as quick as before.
+
+### Metal Gear Solid: Master Collection Vol. 1
+
+- New: it runs at 60 frames a second through the menu, the opening film and the first area of Metal Gear Solid (RX 9070 XT, Linux). Four sounds are still missing, one of them right at the main menu.
+
+### Assassin's Creed Black Flag Resynced
+
+- On Linux a new game now reaches the first ship scene, at about 12 frames a second (RX 9070 XT). Loading that scene could crash the graphics driver before; our latest starts went through.
+- Still wrong there: people's bodies come and go from picture to picture. We have a repair in testing.
+- We have not tried it on Windows yet.
+
+### Ghost of Yōtei
+
+- The valley no longer turns dark when you switch between the graphics modes.
+- Still wrong: in the Quality and Ray Tracing modes the far mountains can be missing. Performance mode shows them.
+
+### SILENT HILL: The Short Message
+
+- Faster in the first room: about 27 frames a second on the RX 9070 XT. The game also no longer keeps several processor cores busy for nothing after a pause for shaders.
+
+### Grand Theft Auto VI
+
+- Two long stops in the opening film are gone, and driving the boat no longer hitches when memory is given back.
+- A little faster: about 15 frames a second in the opening film and 12 on the boat (RX 9070 XT, Linux). Still slow, and in some starts the film still stops for a few seconds.
+
+## 0.2.15
+
+### Ghost of Yōtei
+
+- The lake has its water again.
+
+### Assassin's Creed Black Flag Resynced
+
+- The first ship scene runs on a Mac (M4 Max), at about 14 frames a second in Performance mode.
+- Linux and Windows: loading the first scene of a new game can crash the graphics driver.
+
+### Grand Theft Auto VI
+
+- About 1.5 ms less work a frame on our Linux test machine (RX 9070 XT). It is still slow: about 14 frames a second in the opening film and 12 on the boat.
+
+### All games
+
+- Games can load the add-ons you have installed. Street Fighter 6 needs this for its add-on content; we have not been able to try it with a real add-on yet.
+- With HDR off, a game's start screens no longer fill only a quarter of the screen. We saw this in GTA VI.
+- The pause in which shaders are built before play is shorter.
+
 ## 0.2.14
 
 ### Ghost of Yōtei

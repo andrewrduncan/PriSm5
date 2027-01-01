@@ -413,6 +413,13 @@ pub fn mirror_clamp() -> bool {
 /// with a least level of detail (VK_EXT_image_view_min_lod): a small card's textures without their
 /// top level (`images::top_out`, issue #27).
 static SPARSE_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPARSE_ZEROS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a sparse buffer's pages without memory read as 0 (`residencyNonResidentStrict`; without
+/// it their contents are undefined, `Exec::fe2_place_behind`).
+pub fn sparse_zeros() -> bool {
+    SPARSE_ZEROS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn sparse_images() -> bool {
     SPARSE_IMAGES.load(std::sync::atomic::Ordering::Relaxed)
@@ -737,6 +744,14 @@ fn init_inner() -> Result<(), String> {
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
         #[cfg(target_os = "linux")]
         let image_export = image_export::device_extensions(&instance, pdev, props.vendor_id, &dev_has, &mut dexts);
+        // (`sysstock::apart`: amdgpu only, the one driver whose lock was measured.)
+        #[cfg(target_os = "linux")]
+        if crate::gpu::tune::stock_apart() && props.vendor_id == 0x1002 && dev_has(ash::khr::external_memory_fd::NAME) {
+            if !dexts.iter().any(|&e| CStr::from_ptr(e) == ash::khr::external_memory_fd::NAME) {
+                dexts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+            }
+            super::sysstock::APART.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // Stencil export for feeding a multisampled stencil from its colour view in one draw
         // (`Exec::feed_stencil`), only with `tune msaa_real`: without it eight draws, one a bit.
         // (Off, the device's extensions and so its pipelines' contract stay as they were.)
@@ -1208,6 +1223,10 @@ fn init_inner() -> Result<(), String> {
         if (super::resident::wanted() || super::fe2::wanted()) && !sparse_buffers {
             crate::warn!("front end 2 (the default), DS_RESIDENT or DS_RGM wanted but the device or the main queue family has no sparse buffers");
         }
+        SPARSE_ZEROS.store(
+            sparse_buffers && instance.get_physical_device_properties(pdev).sparse_properties.residency_non_resident_strict != 0,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // Sparse 2D images and views with a least level of detail (issue #27; `images::top_out`):
         // on the same queue as the sparse buffers' binds.
         let min_lod_ext = dev_has(ash::ext::image_view_min_lod::NAME);
@@ -3118,9 +3137,10 @@ pub fn system_full() -> Option<u64> {
 }
 /// When the fallback last refused for want of room or a failed allocation (`gate_clock_ms`; 0:
 /// never) and the smallest size refused since: for `GATE_MS` after it requests of at least that
-/// size are refused with no driver call (`system_refusing`), smaller ones still tried.
-static SYSTEM_REFUSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static SYSTEM_REFUSED_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// size are refused with no driver call (`system_refusing`), smaller ones still tried. [Images and
+/// buffers, the mirror's blocks]: a texture refused for its own, earlier line says nothing about them.
+static SYSTEM_REFUSED_AT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static SYSTEM_REFUSED_SIZE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(u64::MAX) }; 2];
 /// Whether images have a memory type for the fallback (`note_image_bits`): 0 not known yet, 1 yes,
 /// 2 none seen (a card whose heaps are all device-local: the refusal window's pre-check for images
 /// stays as before the fallback, `images::create_inner`).
@@ -3136,23 +3156,29 @@ pub fn system_fallback() -> bool {
     *ON.get_or_init(|| std::env::var("DS_SYSTEM_FALLBACK").ok().as_deref() != Some("0"))
 }
 
-/// Whether the fallback refuses a request of `size` bytes now: it is off, or it refused one of
-/// that size or less in the last `GATE_MS` (`SYSTEM_REFUSED_SIZE`).
+/// Whether the fallback refuses an image or buffer of `size` bytes now: it is off, or it refused
+/// one of that size or less in the last `GATE_MS` (`SYSTEM_REFUSED_SIZE`).
 pub fn system_refusing(size: u64) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    let at = SYSTEM_REFUSED_AT.load(Relaxed);
-    !system_fallback() || (at != 0 && size >= SYSTEM_REFUSED_SIZE.load(Relaxed) && gate_clock_ms() < at + GATE_MS)
+    system_refusing_of(size, false)
 }
 
-fn system_refused(size: u64) {
+/// The same, of the mirror's blocks where `mirror`.
+fn system_refusing_of(size: u64, mirror: bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    let at = SYSTEM_REFUSED_AT[mirror as usize].load(Relaxed);
+    !system_fallback() || (at != 0 && size >= SYSTEM_REFUSED_SIZE[mirror as usize].load(Relaxed) && gate_clock_ms() < at + GATE_MS)
+}
+
+fn system_refused(size: u64, mirror: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (refused_at, refused_size) = (&SYSTEM_REFUSED_AT[mirror as usize], &SYSTEM_REFUSED_SIZE[mirror as usize]);
     SYSTEM_STATS[2].fetch_add(1, Relaxed);
-    let (now, at) = (gate_clock_ms(), SYSTEM_REFUSED_AT.load(Relaxed));
+    let (now, at) = (gate_clock_ms(), refused_at.load(Relaxed));
     if at == 0 || now >= at + GATE_MS {
-        SYSTEM_REFUSED_SIZE.store(size, Relaxed);
-        SYSTEM_REFUSED_AT.store(now, Relaxed);
+        refused_size.store(size, Relaxed);
+        refused_at.store(now, Relaxed);
     } else {
-        SYSTEM_REFUSED_SIZE.fetch_min(size, Relaxed);
+        refused_size.fetch_min(size, Relaxed);
     }
 }
 
@@ -3537,9 +3563,16 @@ impl Ctx {
     /// mirror, which has none on NVIDIA, kept images from it so for 250 ms at each failure). The
     /// caller counts what it placed (`SYSTEM_STATS`).
     pub fn system_alloc(&self, bits: u32, size: u64, addressed: bool) -> Option<(vk::DeviceMemory, u32)> {
+        let class = if super::images::making_texture() { limit::Class::Texture } else { limit::Class::Frame };
+        self.system_alloc_for(class, bits, size, addressed)
+    }
+
+    /// `system_alloc` for `class`: the mirror's blocks go on where images stop (`limit::system_takes`).
+    pub fn system_alloc_for(&self, class: limit::Class, bits: u32, size: u64, addressed: bool) -> Option<(vk::DeviceMemory, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
+        let mirror = class == limit::Class::Mirror;
         let ty = self.system_type(bits)?;
-        if system_refusing(size) {
+        if system_refusing_of(size, mirror) {
             return None;
         }
         if SYSTEM_COUNT.load(Relaxed) >= system_count_limit() {
@@ -3547,7 +3580,6 @@ impl Ctx {
             return None;
         }
         let held = SYSTEM_STATS[0].load(Relaxed);
-        let class = if super::images::making_texture() { limit::Class::Texture } else { limit::Class::Frame };
         let mut room = held + size <= SYSTEM_CAP;
         if limit::now() != 0 && !limit::system_takes(class, held, size, free_at_start(), SYSTEM_CAP, super::exec::commit_left().map(|c| c.0)) {
             room = false;
@@ -3566,12 +3598,14 @@ impl Ctx {
             }
         }
         if !room {
-            system_refused(size);
+            system_refused(size, mirror);
             return None;
         }
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
         let ai = if addressed && self.device_addresses { ai.push_next(&mut fl) } else { ai };
+        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let ai = if super::sysstock::marks() { ai.push_next(&mut export) } else { ai };
         let t0 = std::time::Instant::now();
         let r = unsafe { timed_alloc(&self.device, &ai, limit::Class::Frame) };
         note_alloc("system memory for want of video memory", size, t0);
@@ -3583,7 +3617,7 @@ impl Ctx {
             Err(e) => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| crate::warn!("gpu: system memory for want of video memory failed ({size} bytes, memory type {ty}): {e}"));
-                system_refused(size);
+                system_refused(size, mirror);
                 None
             }
         }

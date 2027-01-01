@@ -29,7 +29,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 
 The screenshots are captures of PriSm5's own game window.
 
-**Which build.** Unmarked games were tested with what is in the current release, 0.2.14, or older builds.
+**Which build.** Unmarked games were tested with what is in the current release, 0.2.15, or older builds.
 
 - **†** was tested on development builds that are ahead of `main`. Until their fixes reach `main`, these games may not get as far for you.
 
@@ -45,16 +45,17 @@ The screenshots are captures of PriSm5's own game window.
 | [NBA 2K27](#nba-2k27) | PPSA35889 | 01.007.000 | **Playable** | 2026-12-30 | RX 9070 XT, Radeon 8060S | About 27 to 42 in a match (RX 9070 XT) |
 | [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | PPSA01474 | 01.005.003 | **In game** | 2026-12-26 | RX 9070 XT | About 33, city street (RX 9070 XT) |
 | [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | 01.001.005 | **In game** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 16, Trask Outpost (RX 9070 XT) |
-| [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game** | 2026-12-30 | RX 9070 XT | With ray tracing: about 10 to 11 in the opening films, about 9 on the boat (RX 9070 XT) |
+| [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game** | 2027-01-01 | RX 9070 XT | With ray tracing: about 15 in the opening film, about 12 on the boat (RX 9070 XT) |
 | [Gran Turismo 7](#gran-turismo-7) | PPSA01317 | 01.710.000 | **In game** | 2026-12-26 | RX 9070 XT | 25 to 34, driving in Music Rally (RX 9070 XT) |
-| [SILENT HILL: The Short Message](#silent-hill-the-short-message) † | PPSA10112 | 01.000.001 | **In game** | 2026-12-23 | RX 9070 XT, Radeon 8060S | About 39, first room, with a setting still being tested; about 14 without it (RX 9070 XT) |
+| [SILENT HILL: The Short Message](#silent-hill-the-short-message) † | PPSA10112 | 01.000.001 | **In game** | 2027-01-01 | RX 9070 XT, Radeon 8060S | About 28, first room (RX 9070 XT) |
 | [Marvel's Spider-Man 2](#marvels-spider-man-2) † | PPSA08338 | 01.005.001 | **In game** | 2026-12-23 | RX 9070 XT | About 18, street (RX 9070 XT) |
 | [Resident Evil Requiem](#resident-evil-requiem) | PPSA31246 | 01.310.000 | **In game** | 2026-12-27 | RX 9070 XT, M4 Max | About 14 to 17, city street (RX 9070 XT) |
 | [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) | PPSA01649 | 01.113.000 | **In game** | 2026-12-27 | Radeon 8060S, RX 9070 XT | About 6, first mission (RX 9070 XT) |
-| [Assassin's Creed Black Flag Resynced](#assassins-creed-black-flag-resynced) † | PPSA28183 | 01.006.038 | **In game** | 2026-12-31 | M4 Max | About 14, first ship scene, in Performance mode (M4 Max) |
+| [Assassin's Creed Black Flag Resynced](#assassins-creed-black-flag-resynced) | PPSA28183 | 01.006.038 | **In game** | 2027-01-01 | M4 Max, RX 9070 XT | About 14, first ship scene, in Performance mode (M4 Max) |
+| [Metal Gear Solid: Master Collection Vol. 1](#metal-gear-solid-master-collection-vol-1) | PPSA14363 | 03.000.000 | **In game** | 2027-01-01 | RX 9070 XT | 60, the first area (RX 9070 XT) |
 | [Jak and Daxter: The Lost Frontier](#jak-and-daxter-the-lost-frontier) | PPSA14325 | 01.000.002 | **In game** | 2026-12-29 | M4 Max | 30, the first area; the game's own rate (M4 Max) |
 | [Street Fighter 6](#street-fighter-6) | PPSA02633 | 01.000.034 | **Menus** | 2026-12-29 | M4 Max | About 54, from the start to mode select (M4 Max) |
-| [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-30 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
+| [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **In game** | 2027-01-01 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
 | [SAROS](#saros) † | PPSA07631 | 01.005.002 | **Menus** | 2026-12-23 | RX 9070 XT | 60, language screen (RX 9070 XT) |
 
 Any other PS5 game can be chosen, but it is untested.
@@ -132,7 +133,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **Settings:** none needed since 0.2.11. Earlier it crashed shortly after its title screen in 3 of 8 runs (2026-12-18) without `DS_GTA_SLOT_FIX=1`; about 30 starts without it on 2026-12-29 and 2026-12-30 had no crash (RX 9070 XT, Linux). The setting edits a few bytes of the game's code in memory, so it stays off on Linux and Windows; on the Mac it is on by itself.
 - **Frame rate:** on the RX 9070 XT with ray tracing on, about 12 fps standing at the cell window (10.8 with PriSm5's GPU profiling on), up to 15 while moving around in the cell and about 10 in the corridor (2026-12-19). With it off, 13 to 17 fps at the window. The picture is 3840x2160, drawn by the game at 2560x1440. The intro video and start screen run at 30.
 - **Known problems:** it is slow throughout. The opening cutscenes run at 1 to 5 fps while shaders are compiled, heads or clothes can be missing for a whole film ([#94](https://github.com/andrewrduncan/PriSm5/issues/94); a likely cause is repaired in 0.2.10), and parts of a scene can arrive late: the bar's room was missing for the first seconds of its cutscene. The first start with a new build or graphics driver compiles for minutes. When graphics memory runs short the world can turn black with only the on-screen display left; it was seen on the 16 GB RX 9070 XT, and pausing the game brought the picture back. A memory-budget fix is in `main` (`c8d218a1`, 2026-12-19). It passed the four-game regression suite on the Radeon 8060S; the GTA VI case still needs confirmation on that build. With ray tracing on, the common room is dark apart from its lit walls; whether that is right is not known. With it off, eyes glow white, windows glow orange and floors show blotches; with it on, these are gone in the scenes compared (2026-12-19). The outdoor scenes have not been checked with it on.
-- **Latest check:** on 2026-12-30 `main` ran for seven minutes with ray tracing and no settings of ours, through the opening films and into driving the boat, without a crash, at about 9 fps on the boat. The opening films ran at 10 to 11 the same day. Trees far away are too bright a green.
+- **Latest check:** on 2026-12-30 `main` ran for seven minutes with ray tracing and no settings of ours, through the opening films and into driving the boat, without a crash, at about 9 fps on the boat. The opening films ran at 10 to 11 the same day. On 2027-01-01 `main` ran at about 15 in the opening film and 12 on the boat. Trees far away are too bright a green.
 - **Builds:** development builds of 2026-12-18, 2026-12-19 and 2026-12-23.
 
 ### Madden NFL 27
@@ -160,7 +161,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 <img src="images/games/silent-hill-short-message-1.jpg" alt="SILENT HILL: The Short Message: the first room by torchlight" width="400">
 
 - **How far it gets:** the opening and the first room, where you can walk, look around and use the phone and its light.
-- **Frame rate:** about 39 fps in the first room on the RX 9070 XT with a new way of telling which objects are hidden, which is still being tested and off by default; about 14 without it (2026-12-23).
+- **Frame rate:** about 39 fps in the first room on the RX 9070 XT with a new way of telling which objects are hidden, which is still being tested and off by default (2026-12-23); about 27 without it (2027-01-01).
 - **Known problems:** it has not been played past the first room.
 - **Builds:** development builds of 2026-12-22 and 2026-12-23.
 
@@ -189,7 +190,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the opening's city street, in play, on Linux and on the Mac.
 - **Frame rate:** in that street about 14 fps in third person and 16 to 17 in first person on the RX 9070 XT, about 9 on the Radeon 8060S (Linux, 2026-12-27), and about 11 on the M4 Max (2026-12-26).
-- **Known problems:** the first close-up in the office starts with one white picture, the first picture after a camera cut can lack a few parts, and leaves on the street blur ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)). On Linux a person's clothing is torn into long spikes for a single picture now and then ([#81](https://github.com/andrewrduncan/PriSm5/issues/81)). The hair and the wet ground do not match a PS5 yet; on the Mac a few coloured specks remain.
+- **Known problems:** the first picture after a camera cut can lack a few parts, and leaves on the street blur ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)). On Linux a person's clothing is torn into long spikes for a single picture now and then ([#81](https://github.com/andrewrduncan/PriSm5/issues/81)). A lit banner in the street can flicker between bright and dark (Radeon 8060S, 2027-01-01). The hair and the wet ground do not match a PS5 yet; on the Mac a few coloured specks remain.
 - **Windows:** not tried yet.
 - **What has improved:** the shadows on the title screen no longer flicker, the opening office scene keeps its floor and its rooms at camera cuts and shows no dark rectangle there, faces show in close-ups, and parts of the street no longer go missing for single pictures.
 - **Builds:** `4426a3b8` on Linux, `c609a9f4` on the Mac.
@@ -200,7 +201,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the campaign menu, the opening film and the first mission, offline and without signing in.
 - **Frame rate:** about 6 fps in the shop of the first mission on the RX 9070 XT with the standard settings (2026-12-27).
-- **Known problems:** the shop's ceiling has black patches, its floor is too bright, and it is too slow to really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). On a first start it can stop once the mission has loaded; a second start runs. It has lost the graphics card in some test runs.
+- **Known problems:** the shop's ceiling, its floor and the people in it can be black, products go black and come back, and it is too slow to really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). A first start on the Radeon 8060S went through to the shop (2027-01-01), with long stops for shaders. It has lost the graphics card in some test runs.
 - **What has improved:** the giant pieces that covered the picture are gone, so is the dark block at the lower right, and the products in the shop have their colours.
 - **Builds:** `71b44509` (2026-12-27).
 
@@ -209,7 +210,15 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **How far it gets:** the menus, the opening at sea, the wreck, swimming, and the shore after it on foot, played with a controller. Saving, loading and photo mode work.
 - **Frame rate:** on the M4 Max about 14 fps in Performance mode in the first ship scene (2026-12-30), and about 8 to 9 in Fidelity mode on the shore (2026-12-31). The game lowers its own render size while it is slow: most of both was drawn at 1280x720.
 - **Known problems:** too slow to really be played yet. Eyes can be red in close-ups and there are glitches under water and at the water's edge. It has lost the graphics card in a few test runs.
-- **Linux and Windows:** not tried yet.
+- **Linux:** on the RX 9070 XT a new game reaches the first ship scene, at about 12 fps (2027-01-01). The opening films and notices no longer flash. People's bodies come and go from picture to picture in the ship scene, and some loading text turns green.
+- **Windows:** not tried yet.
+
+### Metal Gear Solid: Master Collection Vol. 1
+
+- **How far it gets:** the collection's menu, and in Metal Gear Solid the opening film, the radio call and the first area at the dock, where the character can be steered. Nothing after that has been tested, and none of the collection's other games.
+- **Frame rate:** 60 fps from the menu to the dock on the RX 9070 XT (2027-01-01).
+- **What has improved:** the sounds that were missing at first play now, the main menu's music among them (2027-01-01).
+- **Windows and macOS:** not tried yet.
 
 ### Jak and Daxter: The Lost Frontier
 
@@ -232,10 +241,10 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 <img src="images/games/ghost-of-yotei-2.jpg" alt="Ghost of Yōtei: a masked figure in the opening" width="400"> <img src="images/games/ghost-of-yotei-3.jpg" alt="Ghost of Yōtei: the ink film" width="400">
 
-- **How far it gets:** the setup screens, the title with its burning tree, the opening scene, the ink film and the scene where you write names on cloth with the touchpad. The touchpad works, but that scene can't be finished yet. Free play has not been reached.
+- **How far it gets:** the setup screens, the title with its burning tree, the opening scene, the ink film and the scene where you write names on cloth with the touchpad. After it, play in the open begins; only its first minutes have been tested.
 - **Frame rate:** about 14 fps in the opening scenes on the RX 9070 XT, and 4 to 8 in the heaviest ones (2026-12-26).
 - **What has improved:** faces look like skin instead of fur, the ground is drawn, and so are fire, torches and clothes, and people no longer vanish for a single picture when the fire and smoke layer changes its size. On an HDR screen the game uses HDR, and the grey veil over the picture is gone.
-- **Known problems:** hair trails behind the head in motion ([#73](https://github.com/andrewrduncan/PriSm5/issues/73)), dark blotches can show in smoke, one scene lacks its flowers and firelight, and it can stand still for up to 24 seconds in the opening.
+- **Known problems:** dark blotches can show in smoke, one scene lacks its flowers and firelight, and it can stand still for up to 24 seconds in the opening.
 - **Builds:** `19c884b2` (2026-12-27). It needs its base edition marked as owned in its options in the PriSm5 app ([Linux guide](linux.md)).
 
 ### SAROS

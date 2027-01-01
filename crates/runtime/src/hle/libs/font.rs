@@ -303,6 +303,15 @@ sysv! {
         OK
     }
 
+    /// The end of a memory descriptor: cleared (its memory is the title's own).
+    fn sceFontMemoryTerm(mem: u64) -> i32 {
+        if mem == 0 {
+            return E_INVALID_PARAMETER;
+        }
+        std::ptr::write_bytes(::platform::guestspace::host(mem) as *mut u8, 0, 0x40);
+        OK
+    }
+
     fn sceFontSelectLibraryFt(value: i32) -> u64 {
         selection()
     }
@@ -547,6 +556,21 @@ sysv! {
             Some((found, m)) => {
                 write_metrics(out, &m);
                 if found || invisible(code) { OK } else { E_NO_SUPPORT_GLYPH }
+            }
+            None => E_INVALID_FONT_HANDLE,
+        }
+    }
+
+    /// The character's glyph number in the font (u32); none: the number 0 and an error, as titles
+    /// ask with it whether a font has a character.
+    fn sceFontGetCharGlyphCode(font: u64, code: u32, out: u64) -> i32 {
+        if out == 0 {
+            return E_INVALID_PARAMETER;
+        }
+        match with(|s| s.font(font).map(|f| f.chain.lookup(code).map(|(_, id)| id.0 as u32))) {
+            Some(id) => {
+                wr32(out, id.unwrap_or(0));
+                if id.is_some() { OK } else { E_NO_SUPPORT_GLYPH }
             }
             None => E_INVALID_FONT_HANDLE,
         }
@@ -1329,7 +1353,7 @@ pub fn register(r: &mut Registry) {
     // The FreeType selections are libSceFontFt's.
     crate::reg!(r, "libSceFontFt", [sceFontSelectLibraryFt, sceFontSelectRendererFt]);
     crate::reg!(r, "libSceFont", [
-        sceFontMemoryInit,
+        sceFontMemoryInit, sceFontMemoryTerm, sceFontGetCharGlyphCode,
         sceFontGetCharGlyphMetrics, sceFontGetKerning, sceFontRebindRenderer, sceFontDestroyLibrary, sceFontRenderSurfaceSetScissor,
         sceFontCreateLibraryWithEdition,
         sceFontCreateRendererWithEdition,
@@ -1648,6 +1672,11 @@ mod tests {
             let m = mem.as_mut_ptr() as u64;
             assert_eq!(sceFontMemoryInit(m, 0x1000, 0x200, 0xaaaa, 0xbbbb, 0xcccc, 0xdddd), OK);
             assert_eq!((rd64(m + 0x10), rd64(m + 0x18), rd64(m + 0x20), rd64(m + 0x28)), (0xbbbb, 0xaaaa, 0xcccc, 0xdddd));
+            assert_eq!((sceFontMemoryTerm(0), sceFontMemoryTerm(m)), (E_INVALID_PARAMETER, OK));
+            assert!(mem.iter().all(|&b| b == 0));
+            let mut id = 7u32;
+            assert_eq!(sceFontGetCharGlyphCode(0xdead_beef, 'a' as u32, &mut id as *mut u32 as u64), E_INVALID_FONT_HANDLE);
+            assert_eq!(id, 7);
         }
     }
 }

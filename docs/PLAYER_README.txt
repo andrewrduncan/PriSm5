@@ -83,16 +83,14 @@ and B cancels.
 
 PC settings
 -----------
-The port adds nothing to the game's own menus. Its settings (window mode, resolution, render
-scale, Anti-Aliasing / Upscaler, Upscaling, frame rate limit and the rest) are set in
-PriSm5 (Settings > Display settings) before the game starts, and are kept in pcsettings.txt in the
-settings folder. A Settings panel in the game's window is in progress. F11 or Alt+Enter
-switches between window and fullscreen.
+The port adds nothing to the game's own menus. Its settings are in PriSm5's Settings, on six
+tabs (L1 and R1 move between them): Console (what games are told about the console and TV:
+TV resolution and HDR), Display (window mode, monitor, frame rate limit, sharpening, texture
+memory), Controller, Folders, System and Advanced. Every setting is global: one value for all
+games. The in-game panel (PS / Guide button) changes them while you play. F11 or Alt+Enter
+switches between window and fullscreen. A PS5 game chooses its own render size: PriSm5 has no
+render resolution or upscaler setting.
 
-Upscaling sets how far below your screen's resolution DLSS, FSR or XeSS render: Quality,
-Balanced, Performance or Ultra Performance. The upscaler then fills in to your screen's
-resolution. Performance runs faster, Quality looks sharper. Native AA renders at your screen's
-resolution and only smooths edges. With the game's TAA, Render Scale sets the resolution instead.
 Performance Overlay shows in the bottom-right corner: the frame rate and its 1% and 0.1% lows
 over the last 20 seconds, the CPU use of the game's busiest thread (100% is a whole core, the
 limit when one thread holds the frame rate back), the GPU's use and clock, and video memory and
@@ -102,17 +100,6 @@ NVIDIA card.
 Motion Blur Fix is No Blur by default: the game's motion blur is off, so plants and detail
 stay sharp while the camera moves. Game's Blur uses the game's own Motion Blur setting, which
 smears every camera move. Reduced Blur keeps a tenth of it.
-
-DLSS needs one more file. NVIDIA's nvngx_dlss.dll is under NVIDIA's own license and does not
-come with the port. In PriSm5, Settings > Display settings > Download NVIDIA's DLSS file
-fetches it from NVIDIA's DLSS SDK on GitHub once you accept NVIDIA's license, and checks it. You can also copy your own
-into the "upscalers" folder beside prism5.exe. Games with DLSS have the file in their
-installation folder. Then DLSS appears in the Anti-Aliasing list. XeSS and
-FSR are in the "upscalers" folder already. Each library is checked for its maker's digital
-signature before it is loaded. NVIDIA and DLSS are trademarks of NVIDIA Corporation. Intel and
-XeSS are trademarks of Intel Corporation. AMD and FSR are trademarks of Advanced Micro Devices,
-Inc.
-
 
 Frame rate and refresh rate
 ---------------------------
@@ -145,11 +132,12 @@ The PriSm5 app
   them, such as a decrypted PS5 save or another program's own folder. The saves they replace
   are kept as backups. Saves copied into the save folder by hand are imported at the game's
   next start too.
-- Settings (Options / Menu, or F1): the games folder, the saves folder, Start games
-  fullscreen, Display settings (window mode, resolution and refresh rate, upscaler, render
-  resolution, frame rate limit, the settings suggested for your PC, Reset settings, and the
-  DLSS download), This computer, Shader cache folder (move prepared shaders and logs to another
-  drive), Updates, Open logs and Uninstall PriSm5.
+- Settings (Options / Menu, or F1): six tabs, L1 and R1 move between them. Console (TV
+  resolution, HDR), Display (window mode, monitor, screen refresh rate, frame rate limit,
+  sharpening, texture memory), Controller, Folders (games, add-ons, saves, shader cache),
+  System (shader settings, This computer, Updates, Steam, Open logs, Uninstall PriSm5, Quit)
+  and Advanced (settings that can stop games from working). Each tab's Reset resets only it.
+  Circle on the home screen asks to quit PriSm5.
 - Updates: PriSm5 looks for a newer build of its channel (Developer, every change and the one
   to use for now; or Stable, the releases) when it starts and every six hours, and shows it on
   the home screen (Down opens it: Install and restart, What's new, Later). Nothing is installed
