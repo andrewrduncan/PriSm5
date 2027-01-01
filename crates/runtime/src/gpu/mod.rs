@@ -2033,9 +2033,9 @@ pub mod tune {
     const ABS_WAIT_CLOCK: usize = 361;
     const SPIN_WAIT: usize = 362;
     const STOCK_APART: usize = 364;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     const SEARCH_REST: usize = 365;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     const SEARCH_PLACE: usize = 366;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
@@ -2586,7 +2586,7 @@ pub mod tune {
         assert_eq!(ALL[SPIN_WAIT].name, "spin_wait");
         assert_eq!(ALL[LINEAR_KIN].name, "linear_kin");
         assert_eq!(ALL[STOCK_APART].name, "stock_apart");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_eq!((ALL[SEARCH_REST].name, ALL[SEARCH_PLACE].name), ("search_rest", "search_place"));
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
@@ -3680,14 +3680,14 @@ pub mod tune {
 
     /// Microseconds a thread of the title that searches for work without ever sleeping rests
     /// each time it is caught at it, in any title (`searchers`; 0: off).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[inline]
     pub fn search_rest() -> u64 {
         get(SEARCH_REST)
     }
 
     /// Bytes of the place the searching threads stand in (`searchers::SIZE`; 0: its own size).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[inline]
     pub fn search_place() -> u64 {
         get(SEARCH_PLACE)

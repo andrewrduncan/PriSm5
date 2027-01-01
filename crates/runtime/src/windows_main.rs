@@ -979,6 +979,7 @@ This happens when other software takes that range. Restart the PC and try again.
     // (From the checked game: `/app0` is mounted further down, nothing of it can be read yet.)
     gpu::precompile::shared::loading::configure(&cfg.id, &cfg.version);
     prepplay::start();
+    searchers::start();
     exception::install();
     heapsites::start();
     hosted::init();

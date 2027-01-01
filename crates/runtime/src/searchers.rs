@@ -9,7 +9,7 @@
 //! 1. Every 2 s: which of the title's threads ran, or stood ready to, over 80 % of the time? Fewer
 //!    than `LEAST`: nothing else happens (no signal is ever sent). (Not 'and never waited': Demon's Souls'
 //!    searchers do wait now and then, at most 3 of 13 passed that.)
-//! 2. Those are looked at for 0.7 s (a signal notes where each one stands). At least `LEAST` must
+//! 2. Those are looked at for 0.7 s (where does each one stand?). At least `LEAST` must
 //!    stand within the same `PLACE` bytes of the title's code in over half of their own looks.
 //!    Else they are left alone for 30 s.
 //! 3. That alone does not tell searchers from a pool at work in one hot loop: the title's frames
@@ -17,24 +17,33 @@
 //!    only if they bring clearly more frames (`verdict`). Else nobody is touched for `REFUSED`,
 //!    then twice that, and so on. Kept rests are tried again once the frames have fallen well below
 //!    what they were (`Level`), and go only if they now cost frames (`costs`).
-//! 4. A thread that passed and is caught in that place rests for `search_rest` us inside the
-//!    signal's handler; `AGAIN` after it went on it is looked at again. Caught anywhere else it
+//! 4. A thread that passed and is caught in that place rests for `search_rest` us
+//!    there; `AGAIN` after it went on it is looked at again. Caught anywhere else it
 //!    goes straight on, and the next look comes after twice the pause, up to `SELDOM`: a thread
 //!    that has found work is hardly disturbed. Work that arrives meanwhile waits for the rest's end.
 //!
-//! The handler touches its slot and sleeps: no lock, no allocation. It rests only in the title's
-//! own code, so never while the runtime works for that thread.
+//! How a thread is looked at and rests is each system's own (`looks`): a signal on Linux, on
+//! Windows the watching thread stops it, reads where it stands and holds it. It rests only in the
+//! title's own code, so never while the runtime works for that thread.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/looks.rs"]
+mod looks;
+#[cfg(windows)]
+#[path = "platform/windows/looks.rs"]
+mod looks;
+use looks::{look, wanted_to_run};
 
 /// Searching threads it takes for anything to happen.
 const LEAST: usize = 4;
 /// The size of the place they search in (`tune search_place`; 0: this). A pool's own code for taking
 /// work and for waiting for it lies together, in more than one function.
 const PLACE: u64 = 4096;
-static SIZE: AtomicU64 = AtomicU64::new(PLACE);
+pub static SIZE: AtomicU64 = AtomicU64::new(PLACE);
 /// Looks a thread needs before it is judged.
 const LOOKS: usize = 10;
 const TICK: Duration = Duration::from_secs(2);
@@ -134,97 +143,35 @@ struct Trial {
     parts: [(u64, f64); 6],
 }
 
-struct Slot {
+pub struct Slot {
     /// The thread's id (0: free).
-    tid: AtomicI32,
+    pub tid: AtomicI32,
     /// A signal is on its way, or its handler runs.
-    busy: AtomicBool,
+    pub busy: AtomicBool,
     /// The thread the last signal went to (a slot given up with a look under way no longer
     /// names it).
-    sent: AtomicI32,
+    pub sent: AtomicI32,
     /// Where the last look found the thread.
-    at: AtomicU64,
+    pub at: AtomicU64,
     /// It passed: it rests when caught in the place.
-    rests: AtomicBool,
-    rested: AtomicU64,
+    pub rests: AtomicBool,
+    pub rested: AtomicU64,
 }
 
-const SLOTS: usize = 64;
-static SLOT: [Slot; SLOTS] = [const {
+pub const SLOTS: usize = 64;
+pub static SLOT: [Slot; SLOTS] = [const {
     Slot { tid: AtomicI32::new(0), busy: AtomicBool::new(false), sent: AtomicI32::new(0), at: AtomicU64::new(0), rests: AtomicBool::new(false), rested: AtomicU64::new(0) }
 }; SLOTS];
 /// The place's first byte (0: none).
-static AT: AtomicU64 = AtomicU64::new(0);
-static REST_NS: AtomicU64 = AtomicU64::new(0);
+pub static AT: AtomicU64 = AtomicU64::new(0);
+pub static REST_NS: AtomicU64 = AtomicU64::new(0);
 /// The rests are on (not in a trial's part without them).
-static RESTING: AtomicBool = AtomicBool::new(false);
-
-fn signal() -> i32 {
-    crate::platform::sys::rt_signal(9)
-}
-
-/// The looked-at thread: notes where it stands, and rests there if it is to.
-extern "C" fn on_look(_signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
-    let errno = unsafe { libc::__errno_location() };
-    let saved = unsafe { *errno };
-    let k = unsafe { (*info).si_value().sival_ptr } as usize;
-    let Some(s) = SLOT.get(k) else { return };
-    // (Given up with this look under way: nothing to note. No other thread gets the slot before
-    // `busy` ends below, so it is ended here in every case.)
-    if s.tid.load(Ordering::Acquire) == unsafe { libc::gettid() } {
-        let uc = unsafe { &*(context as *const libc::ucontext_t) };
-        let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
-        s.at.store(rip, Ordering::Relaxed);
-        let place = AT.load(Ordering::Acquire);
-        if place != 0 && RESTING.load(Ordering::Acquire) && rip.wrapping_sub(place) < SIZE.load(Ordering::Relaxed) && s.rests.load(Ordering::Acquire) {
-            s.rested.fetch_add(1, Ordering::Relaxed);
-            let mut t = libc::timespec { tv_sec: 0, tv_nsec: REST_NS.load(Ordering::Relaxed).min(5_000_000) as i64 };
-            while t.tv_nsec > 0 && unsafe { libc::nanosleep(&t, &mut t) } != 0 && unsafe { *errno } == libc::EINTR {}
-        }
-    }
-    s.busy.store(false, Ordering::Release);
-    unsafe { *errno = saved };
-}
-
-/// Once, before the first look.
-fn arm() -> bool {
-    unsafe {
-        let mut a: libc::sigaction = std::mem::zeroed();
-        a.sa_sigaction = on_look as *const () as usize;
-        // (On the thread's signal stack, so the title's own stack stays untouched.)
-        a.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART | libc::SA_ONSTACK;
-        libc::sigemptyset(&mut a.sa_mask);
-        // (A guest exception that comes during a rest waits for its end: its handler needs the
-        // title's own registers, `hle::kernel::guest_exception`.)
-        libc::sigaddset(&mut a.sa_mask, crate::platform::sys::rt_signal(8));
-        libc::sigaction(signal(), &a, std::ptr::null_mut()) == 0
-    }
-}
-
-/// Looks at slot `k`'s thread; false when it is gone.
-fn look(k: usize) -> bool {
-    let s = &SLOT[k];
-    let tid = s.tid.load(Ordering::Relaxed);
-    s.sent.store(tid, Ordering::Relaxed);
-    s.busy.store(true, Ordering::Release);
-    unsafe {
-        let mut i: libc::siginfo_t = std::mem::zeroed();
-        i.si_signo = signal();
-        i.si_code = libc::SI_QUEUE;
-        // (The kernel's layout: three ints and their padding, pid and uid, then the value.)
-        *(&raw mut i).cast::<u64>().add(3) = k as u64;
-        let sent = libc::syscall(libc::SYS_rt_tgsigqueueinfo, libc::getpid(), tid, signal(), &i) == 0;
-        if !sent {
-            s.busy.store(false, Ordering::Release);
-        }
-        sent
-    }
-}
+pub static RESTING: AtomicBool = AtomicBool::new(false);
 
 /// Slots whose look will never be answered, as its thread ended first, are free again.
 fn forget_ended() {
     for s in &SLOT {
-        if s.busy.load(Ordering::Acquire) && !std::path::Path::new(&format!("/proc/self/task/{}", s.sent.load(Ordering::Relaxed))).exists() {
+        if s.busy.load(Ordering::Acquire) && !looks::alive(s.sent.load(Ordering::Relaxed)) {
             s.busy.store(false, Ordering::Release);
         }
     }
@@ -234,18 +181,6 @@ fn forget_ended() {
 /// searching, else twice the last one.
 fn pause_after(last: Duration, caught: bool) -> Duration {
     if caught { AGAIN } else { (last * 2).clamp(AGAIN, SELDOM) }
-}
-
-/// Nanoseconds a thread ran or stood ready to run so far. (The second too: where the searchers are
-/// more than the processors none of them gets 80 % of one.)
-fn wanted_to_run(tid: i32) -> Option<u64> {
-    wanted_of(&std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).ok()?)
-}
-
-/// Of a `schedstat` line: time run, time waited for a processor, turns.
-fn wanted_of(line: &str) -> Option<u64> {
-    let mut f = line.split_whitespace().map(|v| v.parse::<u64>().ok());
-    Some(f.next()?? + f.next()??)
 }
 
 /// The place of `looks` (slot, address): the `PLACE` bytes of the title's code (`code`: is it?)
@@ -320,6 +255,7 @@ impl Watch {
     }
 
     fn stop(&mut self) {
+        looks::let_go();
         AT.store(0, Ordering::Release);
         RESTING.store(false, Ordering::Release);
         self.trial = None;
@@ -334,11 +270,12 @@ impl Watch {
     /// The title's threads that wanted a processor over 80 % of the time since the last tick, `over`
     /// ago, and are not in a slot.
     fn suspects(&mut self, tids: &[i32], over: Duration, now: Instant) -> Vec<i32> {
+        let share = looks::share();
         let mut next = HashMap::new();
         let mut found = Vec::new();
         for &tid in tids {
             let Some(ran) = wanted_to_run(tid) else { continue };
-            let busy = self.last.get(&tid).is_some_and(|&o| ran.saturating_sub(o) as u128 * 10 > over.as_nanos() * 8);
+            let busy = self.last.get(&tid).is_some_and(|&o| ran.saturating_sub(o) as u128 * 10 > over.as_nanos() * share);
             let slotted = SLOT.iter().any(|s| s.tid.load(Ordering::Relaxed) == tid);
             if busy && !slotted && self.alone.get(&tid).is_none_or(|&t| now >= t) {
                 found.push(tid);
@@ -404,6 +341,7 @@ impl Watch {
 
     /// The looks are in: who rests, and where.
     fn judge(&mut self) {
+        looks::let_go();
         self.learning = None;
         let known = AT.load(Ordering::Relaxed);
         let found = place_of(&self.looks, known, self.code);
@@ -446,6 +384,7 @@ impl Watch {
         if took < PART {
             return;
         }
+        looks::let_go();
         let frames = (self.frames)();
         t.parts[t.part] = (frames.saturating_sub(t.from), took.as_secs_f64());
         t.part += 1;
@@ -488,7 +427,9 @@ impl Watch {
     /// One pass of the watching thread's loop; how long it may sleep after it.
     fn step(&mut self, ticked: &mut Instant) -> Duration {
         let over = ticked.elapsed();
+        looks::go_on(Instant::now());
         if over >= TICK {
+            looks::let_go();
             *ticked = Instant::now();
             self.tick(over);
         }
@@ -501,8 +442,15 @@ impl Watch {
         } else if AT.load(Ordering::Relaxed) == 0 || !RESTING.load(Ordering::Relaxed) {
             Duration::from_micros(200)
         } else {
-            Duration::from_micros(3)
+            looks::NAP.unwrap_or_else(|| self.next())
         }
+    }
+
+    /// How long until the next look, or the end of a rest.
+    fn next(&self) -> Duration {
+        let now = Instant::now();
+        let looks = (0..SLOTS).filter(|&k| SLOT[k].tid.load(Ordering::Relaxed) != 0).filter_map(|k| self.due[k]).map(|t| t.saturating_duration_since(now));
+        looks.chain(looks::next_end(now)).min().unwrap_or(SELDOM).min(SELDOM)
     }
 
     /// One round over the slots; whether any thread is being looked at.
@@ -558,16 +506,14 @@ fn title_code(a: u64) -> bool {
     crate::loader::module_at(a).is_some()
 }
 
-/// Starts the watching thread (`linux_main`). Off, it wakes every 2 s and looks at the switch.
+/// Starts the watching thread. Off, it wakes every 2 s and looks at the switch.
 pub fn start() {
     let run = || {
         let mut w = Watch::new();
         let (mut armed, mut ticked) = (false, Instant::now());
-        // (Its short sleeps end when they should, not 50 us later.)
-        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1usize, 0, 0, 0) };
         loop {
             let rest = crate::gpu::tune::search_rest();
-            if rest == 0 || (!armed && !arm()) {
+            if rest == 0 || (!armed && !looks::arm()) {
                 if armed {
                     w.stop();
                 }
@@ -579,7 +525,7 @@ pub fn start() {
             armed = true;
             REST_NS.store(rest * 1000, Ordering::Relaxed);
             SIZE.store(match crate::gpu::tune::search_place() { 0 => PLACE, n => n.clamp(64, 65_536) }, Ordering::Relaxed);
-            std::thread::sleep(w.step(&mut ticked));
+            looks::pause(w.step(&mut ticked));
         }
     };
     if let Err(e) = std::thread::Builder::new().name("search-watch".into()).spawn(run) {
@@ -590,6 +536,14 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a title's thread has on Linux: a stack of its own for signals.
+    #[cfg(unix)]
+    fn own_stack() -> impl Sized {
+        crate::platform::signals::SignalStack::new().unwrap()
+    }
+    #[cfg(windows)]
+    fn own_stack() -> impl Sized {}
 
     const CODE: u64 = 0x80_0000;
     fn code(a: u64) -> bool {
@@ -639,9 +593,12 @@ mod tests {
 
     #[test]
     fn waiting_for_a_processor_counts_as_wanting_one() {
-        assert_eq!(wanted_of("1000 300 7\n"), Some(1300));
-        assert_eq!(wanted_of("1000\n"), None);
-        assert!(wanted_to_run(unsafe { libc::gettid() }).is_some());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(looks::wanted_of("1000 300 7\n"), Some(1300));
+            assert_eq!(looks::wanted_of("1000\n"), None);
+        }
+        assert!(wanted_to_run(looks::own_tid()).is_some());
         assert!(wanted_to_run(i32::MAX).is_none());
     }
 
@@ -738,8 +695,7 @@ mod tests {
     #[test]
     #[ignore]
     fn toy_titles() {
-        assert!(arm());
-        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1usize, 0, 0, 0) };
+        assert!(looks::arm());
         REST_NS.store(500_000, Ordering::SeqCst);
         let cpus = std::thread::available_parallelism().unwrap().get();
         let mut ok = true;
@@ -756,8 +712,8 @@ mod tests {
             for (n, f) in [(searchers, toy_search as fn()), (pool, toy_pool as fn())] {
                 for _ in 0..n {
                     all.push(std::thread::spawn(move || {
-                        let _stack = crate::platform::signals::SignalStack::new().unwrap();
-                        TOY_TIDS.lock().unwrap().push(unsafe { libc::gettid() });
+                        let _stack = own_stack();
+                        TOY_TIDS.lock().unwrap().push(looks::own_tid());
                         f();
                     }));
                 }
@@ -778,7 +734,7 @@ mod tests {
             w.code = |_| true;
             let (t0, mut ticked, mut tried) = (Instant::now(), Instant::now(), false);
             while t0.elapsed() < Duration::from_secs(12) && !(tried && w.trial.is_none()) {
-                std::thread::sleep(w.step(&mut ticked).min(Duration::from_millis(5)));
+                looks::pause(w.step(&mut ticked).min(Duration::from_millis(5)));
                 tried |= w.trial.is_some();
             }
             let kept = tried && AT.load(Ordering::Relaxed) != 0 && RESTING.load(Ordering::Relaxed);
@@ -806,13 +762,13 @@ mod tests {
     #[test]
     #[ignore]
     fn race_looks_at_a_working_thread() {
-        assert!(arm());
+        assert!(looks::arm());
         static RUN: AtomicBool = AtomicBool::new(true);
         static TID: AtomicI32 = AtomicI32::new(0);
         static DONE: AtomicU64 = AtomicU64::new(0);
         let t = std::thread::spawn(|| {
-            let _stack = crate::platform::signals::SignalStack::new().unwrap();
-            TID.store(unsafe { libc::gettid() }, Ordering::SeqCst);
+            let _stack = own_stack();
+            TID.store(looks::own_tid(), Ordering::SeqCst);
             let mut x = 1u64;
             while RUN.load(Ordering::Relaxed) {
                 for _ in 0..1000 {
@@ -824,7 +780,6 @@ mod tests {
         while TID.load(Ordering::SeqCst) == 0 {
             std::thread::yield_now();
         }
-        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1usize, 0, 0, 0) };
         let (k, s) = (SLOTS - 2, &SLOT[SLOTS - 2]);
         s.tid.store(TID.load(Ordering::SeqCst), Ordering::SeqCst);
         let turn = |grows: Option<bool>| {
@@ -837,7 +792,8 @@ mod tests {
                 assert!(look(k));
                 looks += 1;
                 while s.busy.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
+                    looks::go_on(Instant::now());
+                std::hint::spin_loop();
                 }
                 pause = if grows { pause_after(pause, false) } else { AGAIN };
                 std::thread::sleep(pause);
@@ -860,12 +816,12 @@ mod tests {
     /// The signal finds its slot, notes the place and rests only a thread that may.
     #[test]
     fn a_look_rests_only_who_passed() {
-        assert!(arm());
+        assert!(looks::arm());
         static RUN: AtomicBool = AtomicBool::new(true);
         static TID: AtomicI32 = AtomicI32::new(0);
         let t = std::thread::spawn(|| {
-            let _stack = crate::platform::signals::SignalStack::new().unwrap();
-            TID.store(unsafe { libc::gettid() }, Ordering::SeqCst);
+            let _stack = own_stack();
+            TID.store(looks::own_tid(), Ordering::SeqCst);
             let mut x = 1u64;
             while RUN.load(Ordering::Relaxed) {
                 x = std::hint::black_box(x.wrapping_mul(31));
@@ -881,6 +837,7 @@ mod tests {
             let t0 = Instant::now();
             while s.busy.load(Ordering::Acquire) {
                 assert!(t0.elapsed() < Duration::from_secs(5), "no answer");
+                looks::go_on(Instant::now());
                 std::hint::spin_loop();
             }
             t0.elapsed()
@@ -909,6 +866,7 @@ mod tests {
             let t0 = Instant::now();
             while s.busy.load(Ordering::Acquire) {
                 assert!(t0.elapsed() < Duration::from_secs(5), "the slot is lost");
+                looks::go_on(Instant::now());
                 std::hint::spin_loop();
             }
         }
@@ -920,6 +878,7 @@ mod tests {
         let t0 = Instant::now();
         while look(k) {
             while s.busy.load(Ordering::Acquire) {
+                looks::go_on(Instant::now());
                 forget_ended();
                 assert!(t0.elapsed() < Duration::from_secs(5), "the slot of a thread that ended under a look is lost");
             }
@@ -928,7 +887,7 @@ mod tests {
         s.busy.store(true, Ordering::SeqCst);
         forget_ended();
         assert!(!s.busy.load(Ordering::SeqCst), "the slot of an ended thread is lost");
-        s.sent.store(unsafe { libc::gettid() }, Ordering::SeqCst);
+        s.sent.store(looks::own_tid(), Ordering::SeqCst);
         s.busy.store(true, Ordering::SeqCst);
         forget_ended();
         assert!(s.busy.load(Ordering::SeqCst), "a living thread still answers");
