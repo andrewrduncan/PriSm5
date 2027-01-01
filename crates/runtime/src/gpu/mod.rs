@@ -430,7 +430,9 @@ pub mod tune {
         Tunable { name: "search_rest", env: "DS_SEARCH_REST", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "search_place", env: "DS_SEARCH_PLACE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 1, value: AtomicU64::new(UNSET) },
+        // (Off: a title that makes its linear images anew all the time has each of them put under watch:
+        // GTA VI's frame took 72.6 ms instead of 60.0, 2027-01-01. The packs that need it set it.)
+        Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every

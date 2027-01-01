@@ -101,6 +101,15 @@ mod tests {
         assert!(need.iter().all(|id| grows(id, System::Linux)) && !grows("PPSA35889", System::Linux));
     }
 
+    /// Linear images given back to memory only in the title whose films need it, on every system.
+    #[test]
+    fn linear_images_go_back_in_the_title_that_needs_it() {
+        for f in named("env.defaults") {
+            let on = SYSTEMS.map(|s| defaults(f.pack, s).contains(&("DS_LINEAR_GIVEBACK", "1")));
+            assert_eq!(on, [f.pack == "PPSA28183"; 3], "{}", f.pack);
+        }
+    }
+
     /// The local network (sockets inside the process alone) only in the title whose session needs
     /// its game port offline, on every system.
     #[test]
