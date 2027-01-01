@@ -132,6 +132,13 @@ fn on() -> bool {
 /// The forms of this session, by the program's name.
 static KEPT: Mutex<Option<HashMap<u64, Vec<u32>>>> = Mutex::new(None);
 
+/// Whether `words` are such a form. The title never creates an object by its name: the jobs of
+/// objects, which keep alive what a recent session used, pass it by, so the start's own job does
+/// (until 2027-01-01 it made them for the store only, and each was late at its dispatch).
+pub(in crate::gpu) fn alone(words: &[u32]) -> bool {
+    read(words).is_some()
+}
+
 pub(in crate::gpu) fn kept(own: u64) -> Option<Vec<u32>> {
     KEPT.lock().as_ref()?.get(&own).cloned()
 }

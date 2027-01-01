@@ -2401,7 +2401,7 @@ fn run_code_without_list(h: u64) {
                 continue;
             }
             let key=super::shaders::key_for_spec(h,&spec);
-            let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string())));
+            let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, super::shaders::farkept::alone(&code)).ok_or_else(|| "pipeline creation failed".to_string())));
             match r {
                 Ok(true) => {
                     DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -2444,7 +2444,7 @@ fn run_code(h: u64) {
             continue;
         }
         let key=super::shaders::key_for_spec(h,&spec);
-        let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string())));
+        let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, super::shaders::farkept::alone(&code)).ok_or_else(|| "pipeline creation failed".to_string())));
         match r {
             Ok(true) => {
                 DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -2877,7 +2877,7 @@ fn rebuild_cs(h: u64) -> Option<bool> {
     for spec in specs {
         super::trcache::wait_backlog(32);
         let key=super::shaders::key_for_spec(h,&spec);
-        if let Ok(m) = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(||"pipeline creation failed".to_string()))) {
+        if let Ok(m) = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, super::shaders::farkept::alone(&code)).ok_or_else(||"pipeline creation failed".to_string()))) {
             made = Some(made.unwrap_or(false) | m);
         }
     }

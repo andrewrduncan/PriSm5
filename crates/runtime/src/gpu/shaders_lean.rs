@@ -3021,6 +3021,7 @@ mod joined_tests {
         let form = farkept::kept(p.code_hash).expect("kept under the name it runs by");
         assert!(names_code(&form, p.code_hash) && !names_code(&form, p.code_hash ^ 1));
         assert!(decode_named(&form, p.code_hash).unwrap().iter().all(|i| i.name() != Some("s_swappc_b64")));
+        assert!(farkept::alone(&form) && !farkept::alone(&main_program(true)), "kept alive by the start's own job");
         let spec = p.tr.spec.clone();
         let made = shaders::translate_code_for_spec(&form, p.code_hash, spec.clone()).unwrap();
         assert_eq!(made.key, p.tr.key, "the translation the dispatch uses");
