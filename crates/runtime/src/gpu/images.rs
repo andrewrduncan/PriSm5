@@ -30223,6 +30223,72 @@ mod refresh_completion_tests {
         assert!(super::super::tune::set("reset_twins", 1));
     }
 
+    fn review_twins_image(key: ImageKey, used: u64) -> Image {
+        Image {key, image:hal::Image::default(), views:Default::default(), gpu_written:true,
+            source:None,hashes:None,checked_frame:0,write_gen:0,unsequenced_write:false,
+            block_gen:0,gpu_parts:vec![],part_gens:Vec::new(),layer_gens:None,mip_gens:vec![],
+            span:0,volume_guest_span:0,layout:None,overwritten:false,writer:0,source_gen:None,
+            native_source_gen:None,mem:test_memory(),bytes:0,used:UseStamp::new(used)}
+    }
+    fn review_twins_key(format:hal::Format,base:u64)->ImageKey {
+        ImageKey {base,format,width:128,height:128,layers:1,levels:1,ty3d:false,cube:false,samples:1}
+    }
+    fn review_twins_pair(a:hal::Format,b:hal::Format,used:u64)->(Images,ImageKey,ImageKey,u64) {
+        let meta=0x6A_0080_0000;let now=super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let a=review_twins_key(a,0x6A_0000_0000);let b=review_twins_key(b,0x6A_0100_0000);
+        let mut im=Images::empty(Default::default(),Default::default(),Default::default(),Default::default());
+        im.map_insert(a,review_twins_image(a,now));im.map_insert(b,review_twins_image(b,used));
+        im.meta_now.insert(a,(meta,now));im.meta_now.insert(b,(meta,now));im.meta_of.insert(meta,(a,[0;2]));
+        (im,a,b,meta)
+    }
+    #[test]
+    fn review_reset_twins_exact_format_delta() {
+        use hal::Format as F;
+        let now=super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        for (a,b) in [(F::R8_SRGB,F::R8_UNORM),(F::R8G8_SRGB,F::R8G8_UNORM),
+            (F::R8G8B8A8_SRGB,F::R8G8B8A8_UNORM),(F::BC1_RGBA_SRGB_BLOCK,F::BC1_RGBA_UNORM_BLOCK),
+            (F::BC2_SRGB_BLOCK,F::BC2_UNORM_BLOCK),(F::BC3_SRGB_BLOCK,F::BC3_UNORM_BLOCK),
+            (F::BC7_SRGB_BLOCK,F::BC7_UNORM_BLOCK)] {
+            for (a,b) in [(a,b),(b,a)] {for on in [0,1] {
+                assert!(super::super::tune::set("reset_twins",on));
+                let(im,holder,other,meta)=review_twins_pair(a,b,now);
+                let reach=im.meta_reach(meta,meta+4,true);
+                assert!(reach.contains(&(meta,holder,0)));
+                assert_eq!(reach.contains(&(meta,other,0)),on==1,"{a:?}/{b:?} switch{on}");
+                let(im,_,other,meta)=review_twins_pair(a,a,now);
+                assert!(im.meta_reach(meta,meta+4,true).contains(&(meta,other,0)),"same-format rule unchanged");
+            }}
+        }
+        assert!(super::super::tune::set("reset_twins",1));
+        for other in [F::R8_UINT,F::R8_SINT,F::R8_SNORM,F::R16_UNORM,F::R16_SFLOAT,
+            F::D16_UNORM,F::R8G8_UNORM,F::B8G8R8A8_UNORM] {
+            let(im,_,other,meta)=review_twins_pair(F::R8_SRGB,other,now);
+            assert!(!im.meta_reach(meta,meta+4,true).contains(&(meta,other,0)));
+        }
+        // Current unorm_of deliberately does NOT equate BGRA here: a coverage limit, not a new reach.
+        let(im,_,other,meta)=review_twins_pair(F::B8G8R8A8_SRGB,F::B8G8R8A8_UNORM,now);
+        assert!(!im.meta_reach(meta,meta+4,true).contains(&(meta,other,0)));
+    }
+    #[test]
+    fn review_reset_twins_keeps_metadata_bounds_and_recent_use() {
+        use std::sync::atomic::Ordering::Relaxed;
+        struct Frame(u64);impl Drop for Frame {fn drop(&mut self){super::super::FRAMES.store(self.0,Relaxed);}}
+        let _restore=Frame(super::super::FRAMES.swap(100,Relaxed));
+        assert!(super::super::tune::set("reset_twins",1));
+        for age in [0,4,5] {
+            let(mut im,_,other,meta)=review_twins_pair(hal::Format::R8_SRGB,hal::Format::R8_UNORM,100-age);
+            for bytes in [1,3,4,8] {
+                assert_eq!(im.meta_reach(meta,meta+bytes,true).contains(&(meta,other,0)),age<=4&&bytes>=4,"age{age},fill{bytes}");
+            }
+            assert!(!im.meta_reach(meta+1,meta+8,true).contains(&(meta,other,0)),"must reach metadata start");
+            assert_eq!(im.meta_reach(meta,meta+1,false).contains(&(meta,other,0)),age<=4,"unknown write may reach one byte");
+            im.meta_now.insert(other,(meta+0x10000,100));
+            assert!(!im.meta_reach(meta,meta+4,true).contains(&(meta,other,0)),"rebound metadata removed from old block");
+            im.meta_now.insert(other,(meta,100));im.map.remove(&other);
+            assert!(!im.meta_reach(meta,meta+4,true).contains(&(meta,other,0)),"absent image refused");
+        }
+    }
+
     /// An applied depth clear goes to the surface's next size, but not once the old image was drawn
     /// into: nor when that image is dropped and made again under the same key, with a fresh stamp,
     /// nor when it was another image of the block that was drawn into and dropped.
