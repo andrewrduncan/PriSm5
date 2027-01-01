@@ -67,6 +67,36 @@ fn a_hole_loses_its_old_memory_and_stays_one_until_the_title_maps_it() {
     assert_eq!(t.again(), [OLD + 1, FAR, NEW], "mapped again: read and stored to");
 }
 
+/// A range declared over the whole buffer asks the guest's mappings; before it has the lock of the
+/// mirror's blocks a hole is noted in it: the first of all, then one the title makes only then. Both
+/// stay without memory (CODEX-MW4's reading of ee758ca8).
+#[test]
+#[ignore = "requires a Vulkan card whose sparse buffers read 0 without memory; run alone under the machine turn lock"]
+fn a_hole_noted_while_a_range_over_it_is_placed_stays_one() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NOTED: AtomicU32 = AtomicU32::new(0);
+    let t = Hole::new();
+    let (a, b) = (t.buf + PIECE, t.buf + 2 * PIECE);
+    t.unmap();
+    assert!(!gpu::resident::holes_noted(), "no hole before");
+    *gpu::resident::AFTER_ASKING.lock() = Some(Box::new(move || NOTED.store(gpu::resident::without_memory(a, b) as u32, Ordering::Release)));
+    gpu::resident::back(t.buf, 3 * PIECE).unwrap();
+    assert_eq!(NOTED.swap(0, Ordering::AcqRel), 1, "noted between the look and the lock");
+    assert!(gpu::resident::all_noted_empty(a, b), "the first hole was given memory");
+    assert_eq!(t.again(), [0, FAR, 0], "the first hole");
+    // The title has memory there again, and gives it up once it was asked.
+    t.map();
+    let (buf, out, first, second) = (t.buf, t.out, t.first, t.second);
+    *gpu::resident::AFTER_ASKING.lock() = Some(Box::new(move || {
+        Hole { buf, out, first, second }.unmap();
+        NOTED.store(gpu::resident::without_memory(a, b) as u32, Ordering::Release);
+    }));
+    gpu::resident::back(t.buf, 3 * PIECE).unwrap();
+    assert_eq!(NOTED.load(Ordering::Acquire), 1, "noted again");
+    assert!(gpu::resident::all_noted_empty(a, b), "a hole was given memory by an old look at the mappings");
+    assert_eq!(t.again(), [0, FAR, 0], "the hole made after the look");
+}
+
 /// What one program reads of a hole, of the piece behind it and of the hole again after a store to
 /// both, and the word it stored behind the hole as the title reads it. `before`: another program
 /// read the middle while the title still had memory there. `late`: the program runs, the helper does
