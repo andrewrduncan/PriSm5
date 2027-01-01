@@ -237,6 +237,25 @@ mod tests {
             assert_eq!(r.is_ok(),ran.get());
             std::process::exit(if ran.get() {10} else {11});
         }
+        if how=="quit then worker fault" {
+            let (ready, entered) = std::sync::mpsc::channel();
+            let (crash, crash_now) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _: Result<(), String> = build(0x77, || {
+                    ready.send(()).unwrap();
+                    crash_now.recv().unwrap();
+                    // The runtime panic hook ends compiles on this same worker, then exits101.
+                    crate::platform::signals::end_compiles(0);
+                    unsafe { libc::_exit(101) }
+                });
+            });
+            entered.recv().unwrap();
+            // SIGTERM/window quit can leave workers running until shutdown completes.
+            crate::platform::signals::end_compiles(0);
+            crash.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            panic!("worker did not end the child");
+        }
         if how=="by itself" {
             // (A panic in a translation ends the process through the same call.)
             let _:Result<(),String>=build(0x77,||{crate::platform::signals::end_compiles(0);unsafe{libc::_exit(101)}});
@@ -294,6 +313,18 @@ mod tests {
             if got!=Some(if made{10}else{11}) {wrong.push(format!("old store, then {sessions:?}: made {made} expected, the child ended with {got:?}"));}
         }
         assert!(wrong.is_empty(),"{}",wrong.join("\n"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn review_orderly_end_followed_by_worker_fault_stays_blocked() {
+        let t=Temp::new();
+        let session=|how:&str|std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::precompile::shared::guard::tests::session_child","--test-threads=1"])
+            .env("PRISM_UNLISTED_STORE",&t.0).env("PRISM_SESSION_ENDS",how).output().unwrap().status.code();
+        assert_eq!(session("quit then worker fault"),Some(101));
+        let journal=std::fs::read_to_string(t.0.join("built-ahead.txt")).unwrap();
+        eprintln!("review journal after quit then worker fault:\n{journal}");
+        assert_eq!(session("asks"),Some(11),"worker really failed after quit; it must remain quarantined");
     }
     #[test]
     fn child_dies_inside_guarded_entry() {
