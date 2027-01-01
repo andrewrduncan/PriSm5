@@ -6,7 +6,7 @@
 
 - The port adds nothing to the game's own menus ([content policy](content-policy.md)); the game's SETTINGS screen has the game's own settings only. The port's settings are kept in `pcsettings.txt` in the settings folder.
 - In the game's window: **Advanced Settings** sets the port's settings while the game runs. Open and close it with F2, with **Settings…** in the app menu (⌘,) on macOS, with the controller's PS / Guide button, or by holding View and Menu together for a second (Create and Options on a PlayStation controller). It is drawn over the game's picture, never into the game's menus; the game keeps running behind it and gets no controller or keyboard input while it is open. See [Controls](controls.md#advanced-settings) for moving in it.
-- It offers Frame Rate Limit, Window Mode, Sharpening and Texture Memory, and its HDR rows. On Windows it also offers the monitor and the screen's refresh rate. macOS and Linux have Windowed and Borderless Fullscreen.
+- Its tabs are the app's (below) but Folders: Quit Game, Console (HDR and Calibrate HDR), Display (Frame Rate Limit, Window Mode, Sharpening, Texture Memory; on Windows also the monitor and the screen's refresh rate), Controller (touch mode), System and Advanced. A tab with nothing on this system is left out. L1 and R1 move between them; Apply applies the changes waiting on every tab. macOS and Linux have Windowed and Borderless Fullscreen.
 - Every change takes effect at once, with no restart, and is kept in `pcsettings.txt`, the same file the app writes. Changed values are marked until you apply them; closing the panel drops changes not applied.
 - Every setting is global: one value for all games.
 
@@ -22,7 +22,7 @@ In [the PriSm5 app](prism5-os.md), Settings has six tabs. L1 and R1 (LB and RB; 
 
 **Display**: how games are shown on this screen.
 
-- **Window mode**: a window, borderless fullscreen or (Windows) exclusive fullscreen. It is the only fullscreen setting: the app's old "Start games fullscreen" was moved to it once (on: your fullscreen kind, else borderless; off: a window).
+- **Window mode**: a window, borderless fullscreen (the default) or (Windows) exclusive fullscreen. Safe mode always starts in a window. It is the only fullscreen setting: the app's old "Start games fullscreen" was moved to it once (on: your fullscreen kind, else borderless; off: a window).
 - **Monitor**: the monitor games open on, when there is more than one.
 - **Screen refresh rate** (Windows, exclusive fullscreen): your screen's own refresh rate; games are not told about it. Games always run at the desktop's resolution.
 - **Frame rate limit**: 60 fps is the game's own. 30 gives a steadier picture and less heat if a game can't hold 60; it doesn't make a slow game faster. Uncapped: some games may run too fast. Automatic keeps 60 where this computer holds it and 30 where it does not.

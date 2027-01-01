@@ -97,7 +97,9 @@ pub fn items() -> Vec<Item> {
             id: s("WindowMode"),
             label: s("Window Mode"),
             tooltip: s("A window or fullscreen. F11, Alt+Enter, Ctrl+F or Cmd+F on a Mac switch too."),
-            kind: ItemKind::Choice(vec![s("Windowed"), s("Borderless Fullscreen"), s("Fullscreen")], 0),
+            // (Borderless fullscreen by default since 2027-01-01: PriSm5 OS's old "Start games
+            // fullscreen", on by default, is gone.)
+            kind: ItemKind::Choice(vec![s("Windowed"), s("Borderless Fullscreen"), s("Fullscreen")], 1),
         },
         Item {
             id: s("RenderScale"),
@@ -670,8 +672,9 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
     // the display path most likely to differ between drivers). The PC settings' HDR Off of
     // before is carried over from this file's text.
     crate::hdr::init(path.with_file_name("advanced.txt"), safe, &std::fs::read_to_string(&path).unwrap_or_default());
+    // (Safe mode starts in a window, whatever the default.)
     if safe {
-        store::init_session(defs, &[]);
+        store::init_session(defs, &[("Setting_PC_WindowMode", 0)]);
     } else {
         store::init(path, defs);
     }

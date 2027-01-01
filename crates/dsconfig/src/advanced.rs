@@ -117,7 +117,7 @@ pub static BUILD_SHADERS_FIRST: Setting = Setting {
 /// reads the choice by this id).
 pub static PAUSE_PANEL: Setting = Setting {
     id: "pause_panel",
-    name: "Pause while this panel is open",
+    name: "Pause the game while the in-game menu is open",
     about: "Stops the game and its sound while PriSm5's settings are open over it. Turn it off for online play, where a paused game can be disconnected.",
     choices: &[Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
     automatic: "on",

@@ -113,7 +113,7 @@ pub struct Settings {
 impl Default for Settings {
     /// The runtime's defaults.
     fn default() -> Settings {
-        Settings { window_mode: WINDOWED, frame_cap: FrameCap::Fps60, sharpness: 0, texture_memory: 0, display: Choice::default() }
+        Settings { window_mode: BORDERLESS, frame_cap: FrameCap::Fps60, sharpness: 0, texture_memory: 0, display: Choice::default() }
     }
 }
 
