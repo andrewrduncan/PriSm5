@@ -844,6 +844,13 @@ mod tests {
         let away: [Mutex<Vec<u64>>; PAGES as usize] = [const { Mutex::new(Vec::new()) }; PAGES as usize];
         let stop = std::sync::atomic::AtomicBool::new(false);
         let holds = AtomicU64::new(0);
+        // What a release's words met: [put back to a held page, not put back as nobody held the page
+        // any more, of the first: words that were no longer the garbage (an access that got
+        // through), and with PRISM5_HELD_STALE=1, which puts the second kind back too: words newer
+        // than those, lost by it].
+        let met = [const { AtomicU64::new(0) }; 4];
+        let stale = std::env::var_os("PRISM5_HELD_STALE").is_some();
+        let lost = AtomicU64::new(0);
         eprintln!("{HELD_TEST}: phase concurrent holds and users");
         std::thread::scope(|s| {
             let server = s.spawn(|| {
@@ -856,8 +863,22 @@ mod tests {
                         if held(a + p * PAGE) && (ending || reqs.iter().any(|r| r.page == a + p * PAGE)) {
                             std::thread::sleep(std::time::Duration::from_micros(50));
                             let _lock = arm_lock();
+                            // (Asked again under the lock: a hold sets its bits, finds that a write
+                            // was answered meanwhile and gives up. A look without the lock can see
+                            // those bits, and the words taken away for the hold before then went
+                            // over newer ones: "a write was lost", 6 of 35 runs under load.)
+                            let still = held(a + p * PAGE);
+                            met[usize::from(!still)].fetch_add(1, Ordering::Relaxed);
+                            if !still && !stale {
+                                continue;
+                            }
                             for (i, &x) in away[p as usize].lock().iter().enumerate() {
-                                word(p, i).store(x, Ordering::SeqCst);
+                                let was = word(p, i).swap(x, Ordering::SeqCst);
+                                if still && was != !0 {
+                                    met[2].fetch_add(1, Ordering::Relaxed);
+                                } else if !still && was != x {
+                                    met[3].fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                             release(a + p * PAGE, PAGE).unwrap();
                         }
@@ -886,7 +907,7 @@ mod tests {
             });
             let users: Vec<_> = (1..5u64)
                 .map(|i| {
-                    let (at, stop) = (&at, &stop);
+                    let (at, stop, lost) = (&at, &stop, &lost);
                     s.spawn(move || {
                         let _stack = crate::platform::signals::SignalStack::new().unwrap();
                         let mut n = 0u64;
@@ -895,7 +916,12 @@ mod tests {
                             n += 1;
                             for p in 0..PAGES {
                                 let w = at(p, i);
-                                assert_eq!(w.load(Ordering::SeqCst), n - 1, "page {p}: a write was lost");
+                                // (Counted, not asserted here: a thread that ends by a panic leaves the
+                                // others waiting for `stop`.)
+                                let got = w.load(Ordering::SeqCst);
+                                if got != n - 1 && lost.fetch_add(1, Ordering::Relaxed) < 4 {
+                                    eprintln!("page {p}: a write was lost: {got} for {}", n - 1);
+                                }
                                 w.store(n, Ordering::SeqCst);
                             }
                         }
@@ -907,6 +933,9 @@ mod tests {
             stop.store(true, Ordering::SeqCst);
             holder.join().unwrap();
             server.join().unwrap();
+            let met = met.each_ref().map(|c| c.load(Ordering::Relaxed));
+            println!("held pages: releases that put words back {}, looked at too early {}, words that got through a held page {}, words lost by putting back to an open one {}; holds given up {}; writes lost {}", met[0], met[1], met[2], met[3], HOLDS_REFUSED[1].load(Ordering::Relaxed), lost.load(Ordering::Relaxed));
+            assert_eq!((met[2], lost.load(Ordering::Relaxed)), (0, 0), "[through a held page, lost]");
             let waits = HELD_WAITS[0].load(Ordering::Relaxed);
             assert!(waits > 100 && holds.load(Ordering::Relaxed) > 100 && rounds.iter().all(|&n| n > 10), "{waits} waits, rounds {rounds:?}");
             for p in 0..PAGES {
