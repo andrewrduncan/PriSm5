@@ -14112,6 +14112,9 @@ pub static ADOPTED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 struct Borrowed {
     region: u32,
     checked: u64,
+    /// A store's image whose bytes went back to guest memory (`Images::lend_linear`): the flip of
+    /// its last store.
+    lent: Option<u64>,
 }
 
 /// How many `Images::borrowed` holds (read without the cache's lock).
@@ -14134,9 +14137,44 @@ fn borrow_bucket(base: u64) -> &'static std::sync::atomic::AtomicU32 {
     &BORROW_BUCKETS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize]
 }
 
+/// Flips a linear image keeps the card's contents after its last store whatever the CPU does to its
+/// memory: the batch that stored to it, and its copy into guest memory, are complete by then. An
+/// image stored to every frame is never looked at (`maybe_borrowed`).
+const LENT_FLIPS: u64 = 4;
+
+/// Linear images lent (`Images::lend_linear`) by their address's bucket: how many, and the flip of
+/// the last store to one of them.
+static LENT_BUCKETS: [[std::sync::atomic::AtomicU64; 2]; 4096] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4096];
+/// Linear images lent, lent again after another store, given back after a CPU write or a mapping
+/// change, and taken out of the watch by a store that did not go back to memory.
+static LENT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn lent_line() -> String {
+    let n = |i: usize| LENT[i].load(std::sync::atomic::Ordering::Relaxed);
+    if n(0) + n(1) == 0 {
+        return String::new();
+    }
+    format!("    linear images the card stored to and the CPU may have again (`tune linear_giveback`): {} watched, {} stored to again, {} given back to memory, {} no longer written back\n", n(0), n(1), n(2), n(3))
+}
+
+fn lent_bucket(base: u64) -> &'static [std::sync::atomic::AtomicU64; 2] {
+    &LENT_BUCKETS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize]
+}
+
+/// Whether a linear image at `base` may be lent.
+pub fn maybe_lent(base: u64) -> bool {
+    lent_bucket(base)[0].load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// Whether one of the textures `ts` may be borrowed (false: none is; true: look under the lock).
 pub fn maybe_borrowed<'a>(mut ts: impl Iterator<Item = &'a Tsharp>) -> bool {
-    any_borrowed() && ts.any(|t| borrow_bucket(t.base).load(std::sync::atomic::Ordering::Acquire) != 0)
+    use std::sync::atomic::Ordering::Acquire;
+    any_borrowed()
+        && ts.any(|t| {
+            let lent = lent_bucket(t.base);
+            borrow_bucket(t.base).load(Acquire) != 0
+                || lent[0].load(Acquire) != 0 && super::FRAMES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(lent[1].load(Acquire)) >= LENT_FLIPS
+        })
 }
 
 /// `DS_BORROW_WRITTEN=0`: a texture GPU work writes through buffers is uploaded by the CPU once
@@ -19151,12 +19189,59 @@ impl Images {
         // (The reload reads memory as the CPU left it: writes before it are no news.)
         super::track::take_dirty(region);
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        if self.borrowed.insert(key, Borrowed { region, checked: frame }).is_none() {
+        if self.borrowed.insert(key, Borrowed { region, checked: frame, lent: None }).is_none() {
             borrow_bucket(key.base).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
         BORROWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// A dispatch stored to the linear image of `ls`, and the batch copies its bytes into guest memory
+    /// (`back`; false: it does not). From here on both hold the same, until the CPU writes there or
+    /// the title maps the memory anew: then the memory is the newer one, and the next reader takes it
+    /// from there (`check_borrowed`). Without this the image stayed the card's for good: a title's
+    /// film player gave the picture it copied one film into to its decoder for the next, and every
+    /// third or fourth frame showed the old film's brightness under the new one's colours
+    /// (Assassin's Creed Black Flag, 2027-01-01). One whole image only: no levels, no layers.
+    pub(super) fn lend_linear(&mut self, ls: &LinearStore, back: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let frame = super::FRAMES.load(Relaxed);
+        let key = self.by_base.get(&ls.base).into_iter().flatten().find(|k| self.map.get(k).is_some_and(|i| i.image == ls.image)).copied();
+        let Some(key) = key else { return };
+        let held = self.borrowed.get(&key).map(|b| (b.region, b.lent.is_some()));
+        // (Borrowed for another reason: that watch answers.)
+        if matches!(held, Some((_, false))) {
+            return;
+        }
+        let whole = key.levels == 1 && key.layers == 1 && !key.ty3d && !key.cube && ls.offset == 0 && (key.width, key.height) == (ls.width, ls.height);
+        if !back || !whole || !self.map.get(&key).is_some_and(|i| i.gpu_written) {
+            if let Some((region, _)) = held {
+                self.end_borrow(&key);
+                super::track::unwatch(region);
+                LENT[3].fetch_add(1, Relaxed);
+            }
+            return;
+        }
+        let region = match held {
+            Some((region, _)) => region,
+            None => match super::track::watch(ls.base, ls.bytes) {
+                Some(region) => region,
+                None => return,
+            },
+        };
+        // (Writes before this store are older than it.)
+        super::track::take_dirty(region);
+        super::track::rearm(region);
+        let bucket = lent_bucket(key.base);
+        bucket[1].store(frame, std::sync::atomic::Ordering::Release);
+        if self.borrowed.insert(key, Borrowed { region, checked: frame, lent: Some(frame) }).is_none() {
+            bucket[0].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            LENT[0].fetch_add(1, Relaxed);
+        } else {
+            LENT[1].fetch_add(1, Relaxed);
+        }
+        BORROWED_NOW.store(self.borrowed.len(), Relaxed);
     }
 
     /// Before the textures `ts` are read: a borrowed one the CPU wrote since (looked for once a
@@ -19166,7 +19251,10 @@ impl Images {
         for t in ts {
             let Some(key) = Self::key_of(t) else { continue };
             let Some(b) = self.borrowed.get_mut(&key) else { continue };
-            let region = b.region;
+            if b.lent.is_some_and(|at| frame.saturating_sub(at) < LENT_FLIPS) {
+                continue;
+            }
+            let (region, lent) = (b.region, b.lent.is_some());
             let Some(img) = self.map.get(&key).filter(|i| i.gpu_written) else {
                 // (The image is gone, or made anew.)
                 super::track::unwatch(region);
@@ -19195,14 +19283,41 @@ impl Images {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             self.end_borrow(&key);
-            BORROWS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if lent {
+                if LENT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                    crate::info!("images: linear image {:#x} {}x{} {:?}: the CPU has its memory again, {} flips after the card's last store: read from there", key.base, key.width, key.height, key.format, frame.saturating_sub(lent_bucket(key.base)[1].load(std::sync::atomic::Ordering::Relaxed)));
+                }
+            } else {
+                BORROWS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
+    }
+
+    /// Whether one of the textures `ts` is a lent linear image whose memory the CPU has again: a
+    /// parallel recorder leaves the command to the command processor, whose `check_borrowed` takes it.
+    pub(super) fn lent_written<'a>(&mut self, ts: impl Iterator<Item = &'a Tsharp>) -> bool {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        for t in ts {
+            let Some(key) = Self::key_of(t) else { continue };
+            let Some(b) = self.borrowed.get_mut(&key).filter(|b| b.lent.is_some_and(|at| frame.saturating_sub(at) >= LENT_FLIPS)) else { continue };
+            if std::mem::replace(&mut b.checked, frame) != frame {
+                let span = self.map.get(&key).map_or(0, |i| i.span);
+                let _ = super::precache::take_written_for(key.base, span, &mut Vec::new(), None, 3);
+            }
+            if super::track::is_dirty(b.region) {
+                return true;
+            }
+        }
+        false
     }
 
     /// `key` is no longer borrowed: given back, gone, or drawn or stored into (then the GPU's).
     fn end_borrow(&mut self, key: &ImageKey) -> Option<u32> {
         let b = self.borrowed.remove(key)?;
-        borrow_bucket(key.base).fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        match b.lent {
+            Some(_) => lent_bucket(key.base)[0].fetch_sub(1, std::sync::atomic::Ordering::AcqRel) as u32,
+            None => borrow_bucket(key.base).fetch_sub(1, std::sync::atomic::Ordering::AcqRel),
+        };
         BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
         Some(b.region)
     }
@@ -27130,7 +27245,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &windows_made_line() + &order_stamps_line() + &super::exec::whole_runs_line() + &large_later_line() + &self.maps_line() + &self.memory_line() + &self.textures_back_line() + &room_part() + &place_test_part(self) + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes); fills kept past their clear (`applied_fills`) {:?} (taken by a read, by a target, refused: written since, left to the command processor)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)), APPLIED_FILLS.each_ref().map(|c| c.load(Relaxed)))
+        } + &lent_line() + &windows_made_line() + &order_stamps_line() + &super::exec::whole_runs_line() + &large_later_line() + &self.maps_line() + &self.memory_line() + &self.textures_back_line() + &room_part() + &place_test_part(self) + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes); fills kept past their clear (`applied_fills`) {:?} (taken by a read, by a target, refused: written since, left to the command processor)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)), APPLIED_FILLS.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
@@ -29662,6 +29777,120 @@ mod promote_tests {
         mark();
         assert_eq!(used(0x11), N, "{way}, page_sums {page_sums}: its first bytes again");
         super::super::tune::set("page_sums", 0);
+    }
+
+    /// The card's linear image whose memory the CPU takes again: shown from there once the CPU wrote
+    /// it or the title mapped it anew, not in the first flips after the store, not without either,
+    /// and not when the store did not go back to memory. With `tune linear_giveback` 0 nothing is
+    /// lent, which is the image as it was before 2027-01-01: the old contents for good.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_linear_image_is_read_from_memory_when_the_cpu_has_it_again() {
+        const W: u32 = 64;
+        const N: usize = (W * W) as usize;
+        const LEN: u64 = N as u64 * 4;
+        // (Writes found by the marks under test, not by page protection.)
+        unsafe { std::env::set_var("DS_TRACK", "0") };
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0d00_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 56, 9, W, W, 1, 0, 0xfac);
+        let key = Images::key_of(&t).unwrap();
+        let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let map = || crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "lent image test").unwrap();
+        map();
+        let put = |v: u8| unsafe { std::ptr::write_bytes(::platform::guestspace::host(base) as *mut u8, v, LEN as usize) };
+        let mark = || super::super::track::cpu_range(base, LEN, None);
+        let (dst, _m, at) = hal::host_buffer(LEN, hal::BufUsage::TRANSFER_DST).unwrap();
+        let flips = |n: u64| { super::super::FRAMES.fetch_add(n, std::sync::atomic::Ordering::Relaxed); };
+        // Read by the next flip's work, as the executor asks: the byte all its texels hold.
+        let shows = || {
+            flips(1);
+            defer_refreshes(false);
+            if maybe_borrowed(std::iter::once(&t)) {
+                with(|im| im.check_borrowed(std::iter::once(&t)));
+            }
+            let image = with(|im| im.view_as(&t, false, 1, None).unwrap().1);
+            finish_refreshes().unwrap();
+            handed_wait();
+            flush_uploads();
+            with(|im| {
+                im.one_shot(|cmd| {
+                    let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                    let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                    let all = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 } };
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, dst, &[all]);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+                });
+            });
+            let got = unsafe { std::slice::from_raw_parts(at as *const u8, LEN as usize) };
+            assert!(got.iter().all(|&x| x == got[0]), "mixed contents");
+            got[0]
+        };
+        // The card stores `v` into the image; its bytes reach guest memory when `back`.
+        let store = |v: u8, back: bool| {
+            let image = with(|im| im.view_as(&t, true, 1, None).unwrap().1);
+            finish_refreshes().unwrap();
+            handed_wait();
+            flush_uploads();
+            with(|im| {
+                im.one_shot(|cmd| {
+                    let c = v as f32 / 255.0;
+                    let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([c; 4]), &[range]);
+                });
+                let ls = linear_store(&t, image);
+                assert_eq!(ls.len(), 1);
+                assert!(im.map[&key].gpu_written);
+                if super::super::tune::linear_giveback() {
+                    im.lend_linear(&ls[0], back);
+                }
+            });
+            if back {
+                put(v);
+            }
+        };
+        put(0x11);
+        assert_eq!(shows(), 0x11);
+        // As before: the card's for good.
+        assert!(super::super::tune::set("linear_giveback", 0));
+        store(0x22, true);
+        put(0x33);
+        mark();
+        flips(LENT_FLIPS);
+        assert_eq!(shows(), 0x22, "switched off: the old contents");
+        assert!(super::super::tune::set("linear_giveback", 1));
+        store(0x44, true);
+        flips(LENT_FLIPS);
+        assert_eq!(shows(), 0x44, "nothing written since");
+        store(0x45, true);
+        put(0x55);
+        mark();
+        assert_eq!(shows(), 0x45, "the flip after the store");
+        flips(LENT_FLIPS);
+        assert_eq!(shows(), 0x55, "written by the CPU");
+        put(0x56);
+        mark();
+        assert_eq!(shows(), 0x56, "and again, as any texture");
+        store(0x66, true);
+        flips(LENT_FLIPS);
+        assert_eq!(shows(), 0x66, "the card's again");
+        crate::mem::MEM.lock().unmap_range(base, base + len);
+        map();
+        put(0x77);
+        assert_eq!(shows(), 0x77, "mapped anew");
+        store(0x88, true);
+        store(0x99, false);
+        put(0xaa);
+        mark();
+        flips(LENT_FLIPS);
+        assert_eq!(shows(), 0x99, "the last store did not go to memory");
     }
 
     /// A check that passes a part over unread (a page of it is not mapped) finds nothing to copy and

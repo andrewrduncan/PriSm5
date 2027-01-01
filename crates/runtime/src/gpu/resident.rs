@@ -2894,6 +2894,9 @@ struct Backing {
     mark_cur: Option<(usize, u64)>,
     /// One bit per page: claimed for a bind (waiting, in flight or done).
     claimed: Vec<u64>,
+    /// One bit per page: in a hole a buffer is bound past (`without_memory`), claimed only when it
+    /// is asked for itself.
+    empty: Vec<u64>,
     /// Binds of claimed pages no bind has taken yet.
     pending: Vec<vk::SparseMemoryBind>,
     /// A thread is binding.
@@ -3936,7 +3939,7 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
         c.limits.sparse_address_space_size >> 30
     );
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, mark_clean: None, mark_zero: Vec::new(), claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, mark_clean: None, mark_zero: Vec::new(), claimed: vec![0; words], empty: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
     super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, held, None);
     let m = Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), kinds: (0..words).map(|_| std::sync::atomic::AtomicU8::new(0)).collect() };
     note(&format!("mirror: at address {va:#x}; giving the zero page and the page table memory"));
@@ -3990,7 +3993,7 @@ fn make_mirror(_note: &dyn Fn(&str)) -> Result<Mirror, String> {
     let va = hal::buffer_address(buf);
     crate::info!("resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, a placement-sparse buffer, pages of {} KiB; device address {va:#x})", size >> 30, page >> 10);
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, mark_clean: None, mark_zero: Vec::new(), claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, mark_clean: None, mark_zero: Vec::new(), claimed: vec![0; words], empty: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
     Ok(Mirror { buf, page, mem_type: 0, type_bits: 0, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), kinds: (0..words).map(|_| std::sync::atomic::AtomicU8::new(0)).collect() })
 }
 
@@ -4015,6 +4018,52 @@ pub fn back(base: u64, len: u64) -> Result<(), String> {
         }
     }
     back_in(m, base, len, &STATS[S_BACKED])
+}
+
+/// Why a job of the helper's that binds ahead was left undone (`Backing::empty`).
+const KEPT_EMPTY: &str = "a hole that stays without memory";
+
+/// Changes of which pages of the mirror have memory, a claim before its bind included
+/// (`Backing::claimed`).
+static CLAIMS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether no page of the mirror under guest [a, b) has card memory, nor is about to get any: reads
+/// there give 0 and stores are dropped (`hal::Caps::sparse_zeros`). A range the title unmapped keeps
+/// its memory in the mirror with what was in it, until a sweep takes cold pages, and a placement
+/// beside it claims whole granules (`back_granule`); so this is asked of a hole, never taken from
+/// the guest's mappings. By the claims: a page being swept (`draining`) has lost its backed bit and
+/// still has its memory.
+/// A yes lasts: the pages are noted in the same hold of the lock (`Backing::empty`), and only a
+/// placement of memory the title has there again gives them any. The helper's jobs and the rest of a
+/// neighbour's granule leave them out, however late they come.
+pub fn without_memory(a: u64, b: u64) -> bool {
+    thread_local! {
+        /// Answers for the `CLAIMS` they were asked at.
+        static KEPT: std::cell::RefCell<(u64, std::collections::HashMap<(u64, u64), bool>)> = std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
+    }
+    let Some(m) = MIRROR.get() else { return false };
+    if b <= a || !placed_range(a, b - a) {
+        return b == a;
+    }
+    // (Read before the claims are looked at: a claim meanwhile leaves an answer already past.)
+    let claims = CLAIMS.load(Ordering::Acquire);
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.0 != claims || k.1.len() >= 1024 {
+            *k = (claims, std::collections::HashMap::new());
+        }
+        *k.1.entry((a, b)).or_insert_with(|| {
+            let mut g = m.blocks.lock();
+            let pages = mirror_at(a) / m.page..=mirror_at(b - 1) / m.page;
+            let none = pages.clone().all(|p| g.claimed[(p / 64) as usize] & (1u64 << (p % 64)) == 0);
+            if none {
+                for p in pages {
+                    g.empty[(p / 64) as usize] |= 1u64 << (p % 64);
+                }
+            }
+            none
+        })
+    })
 }
 
 /// Whether the mirror's pages of [base, base + len) are all backed, their words' last placement
@@ -4151,6 +4200,14 @@ fn back_ahead_thread() {
     }
 }
 
+/// A job of the helper's (`back_ahead_thread`) done on this thread, as one queued earlier is done late.
+#[cfg(test)]
+pub fn back_ahead_late(base: u64, len: u64) {
+    let was = IN_AHEAD.with(|f| f.replace(true));
+    let _ = back_in(MIRROR.get().unwrap(), base, len, &STATS[S_BACKED]);
+    IN_AHEAD.with(|f| f.set(was));
+}
+
 /// Backing ahead's status line ("" before any).
 pub fn back_ahead_line() -> String {
     let v: Vec<u64> = AHEAD.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -4206,11 +4263,22 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     let mut g = m.blocks.lock();
     restore_draining(&mut g, m, first / 64, last / 64);
     let (mut alloc_ns, mut binds_here, mut pages_here, mut bind_ns) = (0u64, 0u64, 0u64, 0u64);
+    let helper = IN_AHEAD.with(|f| f.get());
     let mut claim = |g: &mut Backing, a: u64, b: u64| -> Result<(), String> {
+        // (The helper's job reaches into a hole that is to stay empty: queued before it was one.)
+        if helper && (first..=last).any(|p| g.empty[(p / 64) as usize] & (1u64 << (p % 64)) != 0) {
+            return Err(KEPT_EMPTY.into());
+        }
         for p in a..=b {
             let (w, bit) = ((p / 64) as usize, 1u64 << (p % 64));
             if g.claimed[w] & bit != 0 {
                 continue;
+            }
+            if g.empty[w] & bit != 0 {
+                if p < first || p > last {
+                    continue;
+                }
+                g.empty[w] &= !bit;
             }
             // (The written-bit maps' bits of the page first, in the same bind: a page claimed
             // whose bits then found no memory was bound later without them.)
@@ -4219,6 +4287,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             g.pending.push(vk::SparseMemoryBind::default().resource_offset(p * m.page).size(m.page).memory(mem).memory_offset(at));
             g.page_mem.insert(p, (blk, at));
             g.claimed[w] |= bit;
+            CLAIMS.fetch_add(1, Ordering::Release);
         }
         Ok(())
     };
@@ -4245,6 +4314,9 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         }
     };
     let refused = |g: &Backing, e: String| {
+        if e == KEPT_EMPTY {
+            return e;
+        }
         let without = (first..=last).filter(|&p| g.claimed[(p / 64) as usize] & (1u64 << (p % 64)) == 0).count() as u64;
         PAGES_REFUSED[0].fetch_add(1, Ordering::Relaxed);
         PAGES_REFUSED[1].fetch_add(without, Ordering::Relaxed);
@@ -4352,7 +4424,16 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         // (Cut at the end of the area the piece starts in: in the small block the places run on
         // into the next area, the guest addresses do not.)
         let n = (BACK_AHEAD * gran).min(area_end(next * m.page, rdna::translate::block_packed()) / m.page - next);
-        back_ahead_queue(guest_at(next * m.page), n * m.page);
+        // (`tune hole_pieces`: only what the title has mapped from there on. A hole given memory here
+        // is one a buffer can't be bound past, `without_memory`.)
+        let at = guest_at(next * m.page);
+        let len = match super::tune::hole_pieces() {
+            0 => n * m.page,
+            _ => super::holes::mapped_ahead(at, n * m.page).unwrap_or(0),
+        };
+        if len > 0 {
+            back_ahead_queue(at, len);
+        }
     }
     let all_ns = t0.elapsed().as_nanos() as u64;
     if binds_here > 0 && back_census_on() {
@@ -4831,6 +4912,7 @@ fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, 
                     }
                     let p = w as u64 * 64 + i;
                     g.claimed[w] &= !(1 << i);
+                    CLAIMS.fetch_add(1, Ordering::Release);
                     if let Some((blk, off)) = g.page_mem.remove(&p) {
                         g.give_page(blk, off);
                     }

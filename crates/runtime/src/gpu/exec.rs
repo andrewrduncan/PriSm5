@@ -2047,6 +2047,56 @@ impl WholeRuns {
     }
 }
 
+/// `tune hole_pieces`: [placements that went on past a hole, pieces placed behind one, pieces that
+/// could not be, ranges left alone for having more than `HOLE_PIECES_MAX` of them, bindings ended at a
+/// hole with card memory in it].
+static HOLE_PIECES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The most pieces behind a hole one buffer is placed with.
+const HOLE_PIECES_MAX: usize = 64;
+/// Mappings of the guest's table looked at for them.
+const HOLE_MAPPINGS_MAX: usize = 1024;
+
+fn hole_pieces_line() -> String {
+    let v = HOLE_PIECES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if v == [0; 5] {
+        return String::new();
+    }
+    format!("    buffers placed past a hole in the title's memory (tune hole_pieces): {}, with {} pieces behind one, {} pieces refused; {} ranges of too many pieces left at the hole; {} ended at a hole that still has card memory\n", v[0], v[1], v[2], v[3], v[4])
+}
+
+/// The pieces (address, bytes) the guest has mapped in [from, end), for a range whose first mapped
+/// run ends at `from`; None: nothing there, or more than `HOLE_PIECES_MAX`. Each thread keeps its
+/// answers while the guest's mappings stand.
+fn pieces_behind(from: u64, end: u64) -> Option<std::sync::Arc<[(u64, u64)]>> {
+    type Kept = ((u64, u64), HashMap<(u64, u64), Option<std::sync::Arc<[(u64, u64)]>>>);
+    thread_local! {
+        static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::new(((u64::MAX, 0), HashMap::new()));
+    }
+    // (Read before the mappings are looked at: a change meanwhile leaves an answer already past.)
+    let generation = maps_generation();
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.0 != generation || k.1.len() >= 1024 {
+            *k = (generation, HashMap::new());
+        }
+        k.1.entry((from, end))
+            .or_insert_with(|| {
+                // (Neighbouring mappings join into one piece: more of them are walked than pieces kept.)
+                let Some(runs) = super::holes::mapped_runs_below(from, end.saturating_sub(from), HOLE_MAPPINGS_MAX).filter(|r| r.len() <= HOLE_PIECES_MAX) else {
+                    HOLE_PIECES[3].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                };
+                static LINES: AtomicU64 = AtomicU64::new(0);
+                if !runs.is_empty() && LINES.fetch_add(1, Ordering::Relaxed) < 16 {
+                    crate::info!("gpu: past the hole at {from:#x}, up to {end:#x}, the title has {runs:x?}");
+                }
+                (!runs.is_empty()).then(|| runs.iter().map(|&(a, b)| (a, b - a)).collect())
+            })
+            .clone()
+    })
+}
+
 /// `tune whole_runs`: [answered from a thread's own runs, walks of the table that found the range
 /// whole, that did not, compared, different].
 static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -2055,9 +2105,9 @@ static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(super) fn whole_runs_line() -> String {
     let v = WHOLE_RUNS.each_ref().map(|c| c.load(Ordering::Relaxed));
     if v == [0; 5] {
-        return map_runs::line() + &texture_facts::line() + &sync_census::line();
+        return hole_pieces_line() + &map_runs::line() + &texture_facts::line() + &sync_census::line();
     }
-    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &map_runs::line() + &texture_facts::line() + &sync_census::line()
+    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &hole_pieces_line() + &map_runs::line() + &texture_facts::line() + &sync_census::line()
 }
 
 /// What the guest's mappings are told apart by: any change of them advances it.
@@ -25358,6 +25408,10 @@ impl Exec {
         use super::resident as res;
         let mut stores = std::mem::take(&mut self.linear_written);
         let mut merged = Vec::new();
+        // (The images of this batch's stores, and whether their bytes go to guest memory:
+        // `images::lend_linear`.)
+        let mut lend: Vec<(super::images::LinearStore, bool)> = Vec::new();
+        let giveback = super::tune::linear_giveback();
         // Only images whose memory the CPU wrote (a title preparing what it will read back, as
         // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
         // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
@@ -25373,14 +25427,25 @@ impl Exec {
             }
             match goes {
                 Goes::Back => true,
-                Goes::Not => false,
+                Goes::Not => {
+                    if giveback && super::images::maybe_lent(ls.base) {
+                        lend.push((*ls, false));
+                    }
+                    false
+                }
                 Goes::Merged(watch) => {
+                    if giveback {
+                        lend.push((*ls, true));
+                    }
                     merged.push((*ls, watch));
                     false
                 }
             }
         });
         if stores.is_empty() && merged.is_empty() {
+            if !lend.is_empty() {
+                super::images::with(|im| lend.iter().for_each(|(ls, back)| im.lend_linear(ls, *back)));
+            }
             return;
         }
         let cmd = self.cmd();
@@ -25403,10 +25468,19 @@ impl Exec {
                 if SPLIT.fetch_add(1, Ordering::Relaxed) < 8 {
                     crate::info!("gpu[{}]: linear image {:#x} ({}x{}, {} bytes) spans {} guest windows: not written back", self.name, ls.base, ls.width, ls.height, ls.bytes, pieces.len());
                 }
+                if giveback && super::images::maybe_lent(ls.base) {
+                    lend.push((ls, false));
+                }
                 continue;
             };
             if len < ls.bytes {
+                if giveback && super::images::maybe_lent(ls.base) {
+                    lend.push((ls, false));
+                }
                 continue;
+            }
+            if giveback && !ls.always {
+                lend.push((ls, true));
             }
             // `DS_TRACE_LINEAR=<hex base>` (diagnosis): each write-back of that image.
             static TRACE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -25452,6 +25526,9 @@ impl Exec {
         global_barrier(cmd);
         self.barrier_wanted = false;
         self.dispatched = false;
+        if !lend.is_empty() {
+            super::images::with(|im| lend.iter().for_each(|(ls, back)| im.lend_linear(ls, *back)));
+        }
     }
 
     /// Ends the batch's copy prologue, if it was begun: the copies complete
@@ -25655,8 +25732,12 @@ impl Exec {
     /// them) and leave the batch with a write-back to record. A range
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
+    /// (With `tune hole_pieces` the pieces behind a hole as well, `fe2_place_behind`.)
     fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
-        let r = self.fe2_place_now(base, size, written);
+        let mut r = self.fe2_place_now(base, size, written);
+        if let Some(r) = r.as_mut().filter(|r| r.2 < size) {
+            r.2 = self.fe2_place_behind(base, size, written, r.2);
+        }
         // (A parallel chunk's reads from slots, whoever placed them (bindings, indirect arguments,
         // copies' sources, clears' samples, memos): checked at its turn, `chunk_slot_reads`.)
         if outside_span_placed(r.is_some(), super::fe2::in_span(base, size)) {
@@ -25677,6 +25758,48 @@ impl Exec {
             }
         }
         r
+    }
+
+    /// Places the mapped pieces of guest [base, base + size) behind the first hole, which ends
+    /// `got` bytes in, and gives the bytes from `base` to the end of the last one placed (`got`:
+    /// none). The mirror holds the span at guest offsets, holes included: a piece lies as far behind
+    /// the base there as in the guest, and the hole between has no memory (reads 0, stores are
+    /// dropped). Black Flag writes each frame's animated corners into one of several pieces of a
+    /// 290 MiB buffer with unmapped memory between them: bound up to the first hole, its figures
+    /// were there in the frames that used the first piece and gone in the others.
+    fn fe2_place_behind(&mut self, base: u64, size: u64, written: bool, got: u64) -> u64 {
+        let most = super::tune::hole_pieces();
+        // (Slots hold a range's chunks, not the span's offsets; a table's declared gigabytes are
+        // never brought in whole.)
+        if most == 0 || size > most << 20 || !super::fe2::in_span(base, size) {
+            return got;
+        }
+        // (A device that leaves the hole's contents undefined keeps the binding that ends at it.)
+        if !hal::caps().sparse_zeros {
+            return got;
+        }
+        let Some(pieces) = pieces_behind(base + got, base + size) else { return got };
+        // (One that can't be placed whole ends the binding in front of it, as before.)
+        let placed = pieces.iter().take_while(|&&(a, n)| self.fe2_place_now(a, n, written).is_some_and(|p| p.2 >= n)).count();
+        HOLE_PIECES[1].fetch_add(placed as u64, Ordering::Relaxed);
+        if placed < pieces.len() {
+            HOLE_PIECES[2].fetch_add(1, Ordering::Relaxed);
+        }
+        // Then the holes, after every placement (a piece's claims reach beyond it on both sides):
+        // one with card memory of its own, left from a mapping the title has given up, would show
+        // what was in it and keep what is stored there. The binding ends in front of it.
+        let mut reached = got;
+        for &(a, n) in &pieces[..placed] {
+            if !super::resident::without_memory(base + reached, a) {
+                HOLE_PIECES[4].fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            reached = a + n - base;
+        }
+        if reached > got {
+            HOLE_PIECES[0].fetch_add(1, Ordering::Relaxed);
+        }
+        reached
     }
 
     fn fe2_place_now(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
@@ -30274,8 +30397,13 @@ impl Exec {
         if textures.iter().all(|(r, _)| self.tex_clean.contains(r)) {
             return false;
         }
-        if !self.held && super::images::maybe_borrowed(textures.iter().map(|x| &x.1)) {
-            super::images::with(|im| im.check_borrowed(textures.iter().map(|x| &x.1)));
+        if super::images::maybe_borrowed(textures.iter().map(|x| &x.1)) {
+            if !self.held {
+                super::images::with(|im| im.check_borrowed(textures.iter().map(|x| &x.1)));
+            } else if super::images::with(|im| im.lent_written(textures.iter().map(|x| &x.1))) {
+                self.stop("linear image the CPU wrote again");
+                return false;
+            }
         }
         let done = done_seq();
         self.inflight.prune(done);
@@ -38377,6 +38505,40 @@ mod buffer_args_tests {
         assert!(last.unwrap() > 9, "the producer fence alone does not retire the import");
         assert!(last.unwrap() <= 10, "the consumer fence retires it");
     }
+}
+
+/// `pieces_behind`: the title's pieces behind a buffer's first hole, those that touch as one, cut at
+/// the buffer's end, without reservations and pieces without access; asked anew once a mapping
+/// changed; none when nothing is mapped there or too much in pieces.
+#[cfg(test)]
+#[test]
+fn the_pieces_behind_a_hole_are_the_guest_s_own() {
+    use crate::mem::{MEM, Vma, VmaKind, bump_gen};
+    let a = 0x7F29_0000_0000u64;
+    const P: u64 = 0x1_0000;
+    let put = |i: u64, kind: VmaKind, prot: u32| {
+        MEM.lock().vmas.insert(a + i * P, Vma { start: a + i * P, size: P, kind, prot, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 });
+        bump_gen(a + i * P, a + (i + 1) * P);
+    };
+    let take = |i: u64| {
+        MEM.lock().vmas.remove(&(a + i * P));
+        bump_gen(a + i * P, a + (i + 1) * P);
+    };
+    let got = |to: u64| pieces_behind(a + 2 * P, to).map(|p| p.iter().map(|&(s, n)| ((s - a) / P, n)).collect::<Vec<_>>());
+    (0..2).for_each(|i| put(i, VmaKind::Flexible, 3));
+    assert_eq!(got(a + 20 * P), None, "nothing behind");
+    put(3, VmaKind::Reserved, 3);
+    put(4, VmaKind::Flexible, 0);
+    assert_eq!(got(a + 20 * P), None, "a reservation and a piece without access");
+    (6..9).for_each(|i| put(i, VmaKind::Flexible, 3));
+    put(12, VmaKind::Flexible, 3);
+    assert_eq!(got(a + 20 * P), Some(vec![(6, 3 * P), (12, P)]));
+    assert_eq!(got(a + 12 * P + 0x100), Some(vec![(6, 3 * P), (12, 0x100)]), "cut at the buffer's end");
+    take(7);
+    assert_eq!(got(a + 20 * P), Some(vec![(6, P), (8, P), (12, P)]), "asked anew after a change");
+    (0..=HOLE_PIECES_MAX as u64).for_each(|i| put(20 + 2 * i, VmaKind::Flexible, 3));
+    assert_eq!(got(a + 400 * P), None, "too many pieces");
+    (0..400).for_each(take);
 }
 
 /// `mapped_short` with `tune whole_runs` answers as the walk of the table does: buffers with and

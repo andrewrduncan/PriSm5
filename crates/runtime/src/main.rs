@@ -61,6 +61,8 @@ mod perfhud;
 #[path = "platform/unix/perfhud.rs"]
 mod perfhud;
 mod jobidle;
+#[cfg(any(target_os = "linux", windows))]
+mod searchers;
 mod bench;
 mod camhook;
 mod gamestep;

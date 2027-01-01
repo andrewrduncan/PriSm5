@@ -1160,10 +1160,14 @@ fn keep_code(addr: u64, h: u64) {
     if STORED_CODES.lock().as_ref().is_some_and(|m| m.contains(&h)) {
         return;
     }
-    let Ok((words, hash)) = super::shaders::program_code(addr) else { return };
-    if hash != h {
-        return;
-    }
+    // (A program linked with the functions it calls has another name than its own words.)
+    let words = match super::shaders::farkept::kept(h) {
+        Some(words) => words,
+        None => match super::shaders::program_code(addr) {
+            Ok((words, hash)) if hash == h => words,
+            _ => return,
+        },
+    };
     let mut rec = Vec::with_capacity(12 + 4 * words.len());
     rec.extend_from_slice(&h.to_le_bytes());
     rec.extend_from_slice(&(words.len() as u32).to_le_bytes());
@@ -2397,7 +2401,7 @@ fn run_code_without_list(h: u64) {
                 continue;
             }
             let key=super::shaders::key_for_spec(h,&spec);
-            let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string())));
+            let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, super::shaders::farkept::alone(&code)).ok_or_else(|| "pipeline creation failed".to_string())));
             match r {
                 Ok(true) => {
                     DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -2440,7 +2444,7 @@ fn run_code(h: u64) {
             continue;
         }
         let key=super::shaders::key_for_spec(h,&spec);
-        let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string())));
+        let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, super::shaders::farkept::alone(&code)).ok_or_else(|| "pipeline creation failed".to_string())));
         match r {
             Ok(true) => {
                 DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -2572,14 +2576,30 @@ fn learn(code_hash: u64, spec: &Spec) {
             true
         }
     });
-    if !new {
-        return;
+    if new {
+        STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
+        store_line(&format_line(code_hash, &s));
     }
-    STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
-    store_line(&format_line(code_hash, &s));
+    // (Also where the spec was known: 20 of 1,195 compute programs of a GTA VI store of 2027-01-01
+    // had their specs without their code, which then no start could prepare. Those with far
+    // functions, learned before their code could be kept, `shaders::farkept`.)
     if let Some(a) = LEARN_ADDR.with(|c| c.get()) {
         keep_code(a, code_hash);
     }
+}
+
+/// As in a store that knows a program's specs but not its code.
+#[cfg(test)]
+pub(crate) fn forget_code(h: u64) -> bool {
+    if let Some(m) = STORED_CODES.lock().as_mut() {
+        m.remove(&h);
+    }
+    CODES.lock().as_mut().is_some_and(|m| m.remove(&h).is_some())
+}
+
+#[cfg(test)]
+pub(crate) fn has_code(h: u64) -> bool {
+    CODES.lock().as_ref().is_some_and(|m| m.contains_key(&h))
 }
 
 thread_local! {
@@ -2857,7 +2877,7 @@ fn rebuild_cs(h: u64) -> Option<bool> {
     for spec in specs {
         super::trcache::wait_backlog(32);
         let key=super::shaders::key_for_spec(h,&spec);
-        if let Ok(m) = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(||"pipeline creation failed".to_string()))) {
+        if let Ok(m) = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, super::shaders::farkept::alone(&code)).ok_or_else(||"pipeline creation failed".to_string()))) {
             made = Some(made.unwrap_or(false) | m);
         }
     }

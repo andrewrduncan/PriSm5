@@ -822,8 +822,14 @@ const fn proven_hash(raw: u64) -> u64 {
     raw ^ 0x5377_6974_6368_2E31
 }
 
+#[path = "farkept.rs"]
+pub(super) mod farkept;
+
 /// Whether the code hash `h` names a program of these words, its switch proven or not.
 pub(crate) fn names_code(words: &[u32], h: u64) -> bool {
+    if let Some(k) = farkept::read(words) {
+        return k.own == h;
+    }
     let raw = hash_words(words);
     raw == h || proven_hash(raw) == h
 }
@@ -831,6 +837,9 @@ pub(crate) fn names_code(words: &[u32], h: u64) -> bool {
 /// Kept words decoded as the program their code hash `h` names: the table is not kept with them,
 /// but the hash says whether it proved the switch.
 pub(crate) fn decode_named(words: &[u32], h: u64) -> Result<Vec<rdna::Inst>, rdna::DecodeError> {
+    if let Some(k) = farkept::read(words) {
+        return k.program();
+    }
     let mut insts = rdna::decode_program(words)?;
     if proven_hash(hash_words(words)) == h {
         rdna::pcflow::mark_proven(&mut insts);
@@ -9618,8 +9627,10 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     // (Not for a plan with run-time images or samplers: the store never holds one with them, and one
     // kept while they were off, a default sampler in their place, has the same key.)
     let heap = has_runtime_heaps(plan, spec);
+    let mut how = if heap { "anew, as at every start: no store holds run-time images" } else { "anew" };
     let out = match (!heap).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(o) => {
+            how = "from the store";
             if super::trcache::verify() {
                 match translate::translate(insts, plan, spec) {
                     Ok(fresh) => super::trcache::note_verify(&o, &fresh, || format!("{:?} shader {addr:#x} (spec {spec_hash:016x})", spec.stage)),
@@ -9637,10 +9648,10 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
             o
         }
     };
-    super::hitch::note_since(super::hitch::Kind::Translate, t0, || format!("{:?} {addr:#x}", spec.stage));
+    super::hitch::note_since(super::hitch::Kind::Translate, t0, || format!("{:?} {addr:#x} ({how})", spec.stage));
     let ms = t0.elapsed().as_millis();
     if ms >= 100 {
-        crate::info!("{:?} shader {addr:#x}: translated in {ms} ms ({} instructions, {} SPIR-V words)", spec.stage, insts.len(), out.spirv.len());
+        crate::info!("{:?} shader {addr:#x}: translated ({how}) in {ms} ms ({} instructions, {} SPIR-V words)", spec.stage, insts.len(), out.spirv.len());
     }
     // Diagnosis (`DS_TRANSLATE_STATS=1`): every translation's size and the
     // spec's lane model, for a census of the costliest programs; 2 also
@@ -10066,6 +10077,9 @@ fn stored_plan(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> 
     let _trace = super::buildtrace::begin("analysis", 't', code_hash, code.len());
     if !names_code(code, code_hash) {
         return Err("stored code does not match its hash".into());
+    }
+    if !farkept::fits(code, key_spec.wave64) {
+        return Err("the functions it calls were put in for the other wave size".into());
     }
     let insts = decode_named(code, code_hash).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths());
@@ -10544,6 +10558,9 @@ fn recipe_mode(code_hash: u64, mode: Option<u8>) -> Result<GpuLoads, String> {
 pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key_spec: Spec, mode: Option<u8>) -> Result<Arc<Translated>, String> {
     if !names_code(code, code_hash) {
         return Err("stored code does not match its hash".into());
+    }
+    if !farkept::fits(code, key_spec.wave64) {
+        return Err("the functions it calls were put in for the other wave size".into());
     }
     let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ salt_of(recipe_mode(code_hash, mode)?);
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
@@ -12562,12 +12579,12 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                         crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} instructions): linked from afar", spec.stage, callee.len());
                     }
                     far_parts.push((at as i64, callee));
-                    key = key.rotate_left(7) ^ hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    key = farkept::with_function(key, hash);
                     at
                 }
             };
             ties.push((*pc, at));
-            key = key.rotate_left(7) ^ ((*pc as u64) << 32 | at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            key = farkept::with_call(key, *pc, at);
             linked_pcs.push(*pc);
             continue;
         }
@@ -12610,12 +12627,17 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                     Ok(whole) => {
                         crate::info!("{:?} shader {addr:#x}: {} calls replaced by their functions ({} instructions, {} with them)", spec.stage, ties.len(), insts.len(), whole.len());
                         v = whole;
-                        own = key ^ 0x1A11_ED0C_A115_0001;
+                        own = key ^ farkept::IN_PLACE;
                     }
                     Err(why) => crate::info!("{:?} shader {addr:#x}: its calls stay calls: {why}", spec.stage),
                 }
             }
             let v = Arc::new(v);
+            // (A program whose functions all lie out of reach is named by its code and theirs alone,
+            // wherever they are: the preparation of the next start can make it ahead.)
+            if parts.is_empty() && own != key {
+                farkept::note(addr, code_hash, spec.wave64, &far, &ties, own, &v);
+            }
             note_call_words(own, &calls);
             LINKED.lock().get_or_insert_with(HashMap::new).insert(lkey, (v.clone(), own));
             linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));

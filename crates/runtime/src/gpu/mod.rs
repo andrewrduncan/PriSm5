@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 365] = [
+    static ALL: [Tunable; 369] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -425,6 +425,14 @@ pub mod tune {
         Tunable { name: "spin_wait", env: "DS_SPIN_WAIT", default: 200, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_kin", env: "DS_LINEAR_KIN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "stock_apart", env: "DS_STOCK_APART", default: 1, value: AtomicU64::new(UNSET) },
+        // Microseconds a thread rests that is caught searching for work (`searchers`; 0: off), and the
+        // bytes of the place such threads stand in (0: its own size).
+        Tunable { name: "search_rest", env: "DS_SEARCH_REST", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "search_place", env: "DS_SEARCH_PLACE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 0, value: AtomicU64::new(UNSET) },
+        // (Off: a title that makes its linear images anew all the time has each of them put under watch:
+        // GTA VI's frame took 72.6 ms instead of 60.0, 2027-01-01. The packs that need it set it.)
+        Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1894,6 +1902,17 @@ pub mod tune {
         get(ORDER_STAMPS)
     }
 
+    const HOLE_PIECES: usize = 367;
+
+    /// A buffer of at most this many MiB that goes on past a hole in the guest's mappings is
+    /// placed in front end 2's mirror with every mapped piece of it, and bound up to the end of the
+    /// last one (`exec::Exec::fe2_place`). 0: placed and bound up to the first hole; what lies
+    /// behind reads 0 and stores there are lost. Live.
+    #[inline]
+    pub fn hole_pieces() -> u64 {
+        get(HOLE_PIECES)
+    }
+
     const WHOLE_RUNS: usize = 327;
 
     /// Each thread remembers which ranges it found mapped without a hole (`exec::mapped_short`)
@@ -2029,6 +2048,10 @@ pub mod tune {
     const ABS_WAIT_CLOCK: usize = 361;
     const SPIN_WAIT: usize = 362;
     const STOCK_APART: usize = 364;
+    #[cfg(any(target_os = "linux", windows))]
+    const SEARCH_REST: usize = 365;
+    #[cfg(any(target_os = "linux", windows))]
+    const SEARCH_PLACE: usize = 366;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
     /// for it first. Live.
@@ -2132,6 +2155,15 @@ pub mod tune {
     #[inline]
     pub fn mark_blocks() -> u64 {
         get(MARK_BLOCKS)
+    }
+
+    const LINEAR_GIVEBACK: usize = 368;
+    /// A linear image whose bytes went back to guest memory after the card's store is read from there
+    /// again once the CPU wrote that memory or the title mapped it anew (`images::lend_linear`). 0:
+    /// it stays the card's for good. Live (images lent before stay so).
+    #[inline]
+    pub fn linear_giveback() -> bool {
+        get(LINEAR_GIVEBACK) != 0
     }
 
     const LINEAR_KIN: usize = 363;
@@ -2543,6 +2575,7 @@ pub mod tune {
         assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
         assert_eq!(ALL[ORDER_STAMPS].name, "order_stamps");
         assert_eq!(ALL[WHOLE_RUNS].name, "whole_runs");
+        assert_eq!(ALL[HOLE_PIECES].name, "hole_pieces");
         assert_eq!(ALL[RAY_WALK].name, "ray_walk");
         assert_eq!(ALL[RING_STOCK].name, "ring_stock");
         assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
@@ -2578,6 +2611,9 @@ pub mod tune {
         assert_eq!(ALL[SPIN_WAIT].name, "spin_wait");
         assert_eq!(ALL[LINEAR_KIN].name, "linear_kin");
         assert_eq!(ALL[STOCK_APART].name, "stock_apart");
+        #[cfg(any(target_os = "linux", windows))]
+        assert_eq!((ALL[SEARCH_REST].name, ALL[SEARCH_PLACE].name), ("search_rest", "search_place"));
+        assert_eq!(ALL[LINEAR_GIVEBACK].name, "linear_giveback");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -3666,6 +3702,21 @@ pub mod tune {
     #[inline]
     pub fn job_idle() -> u64 {
         get(JOB_IDLE)
+    }
+
+    /// Microseconds a thread of the title that searches for work without ever sleeping rests
+    /// each time it is caught at it, in any title (`searchers`; 0: off).
+    #[cfg(any(target_os = "linux", windows))]
+    #[inline]
+    pub fn search_rest() -> u64 {
+        get(SEARCH_REST)
+    }
+
+    /// Bytes of the place the searching threads stand in (`searchers::SIZE`; 0: its own size).
+    #[cfg(any(target_os = "linux", windows))]
+    #[inline]
+    pub fn search_place() -> u64 {
+        get(SEARCH_PLACE)
     }
 
     /// Microseconds a thread waits that only asks with waits of zero, over and over.

@@ -130,8 +130,8 @@ fn block(w: &mut [u32; WORDS], k: usize, at: u32, size: u32, repeats: u32, skip:
 }
 
 /// For a `VAGp` file (big-endian words: version at 4, rate at 16; 16-byte units of samples from 48
-/// on): its version, rate, and the highest predictor its units name. Above 4 it is not the kind
-/// with five predictors. None: another kind of file.
+/// on): its version, rate, and the highest predictor its units name (the older kind has five, the
+/// newer one 128). None: another kind of file.
 pub fn vag(d: &[u8]) -> Option<(u32, u32, u8)> {
     let word = |o: usize| Some(u32::from_be_bytes(d.get(o..o + 4)?.try_into().ok()?));
     if d.get(..4)? != b"VAGp" {

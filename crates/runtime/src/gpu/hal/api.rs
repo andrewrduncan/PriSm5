@@ -163,6 +163,8 @@ pub struct Caps {
     pub view_min_lod: bool,
     /// Sparse (partially resident) buffers: the residency mirror (`gpu::resident`).
     pub sparse: bool,
+    /// A sparse buffer's pages without memory read as 0, and stores to them are dropped.
+    pub sparse_zeros: bool,
     /// Timestamp queries reset from the host (`GpuBackend::host_reset_queries`).
     pub host_query_reset: bool,
     /// Draw parameters in shaders (base vertex and instance, draw index).
