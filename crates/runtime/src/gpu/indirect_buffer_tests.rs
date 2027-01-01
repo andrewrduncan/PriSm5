@@ -241,6 +241,9 @@ fn a_plain_record_outside_the_mirror_draws_the_producers_output() {
 fn a_bundle_of_draws_taken_by_the_gpu_draws_what_single_ones_do() {
     unsafe { for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1"), ("DS_GPU_CHECKPOINTS", "1"), ("DS_FEED_GPU", "0")] { std::env::set_var(k, v); } }
     mem::reserve_guest_range().unwrap();
+    // (The records' page is watched for writes once the mirror holds it: this thread's next write
+    // to it faults, and the program's own handler lets it through.)
+    crate::platform::signals::install(2).unwrap();
     assert!(crate::sections::on());
     assert!(tune::set("par", 0));
     assert!(tune::set("draw_args_gpu", 1));
