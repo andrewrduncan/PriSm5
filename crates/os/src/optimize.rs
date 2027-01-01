@@ -78,17 +78,19 @@ impl Conversion {
 
 }
 
-/// The folder an add-on's content is in, directly in one of the add-ons folders `dirs` (the
-/// folder the walk found), or `content` itself.
+/// The folder that holds only the add-on whose content is the folder `content`: the one the walk
+/// named it by when an unpacking program put the content inside it (`addons::content_root`), never
+/// one of the add-ons folders `dirs` and never a folder with other add-ons in it (two in one
+/// folder would want the same `.zar`).
 fn addon_top(content: &Path, dirs: &[PathBuf]) -> PathBuf {
-    for d in dirs {
-        if let Ok(rest) = content.strip_prefix(d)
-            && let Some(first) = rest.components().next()
-        {
-            return d.join(first);
+    let mut top = content.to_path_buf();
+    while let Some(up) = top.parent() {
+        if dirs.iter().any(|d| d == up) || dsconfig::addons::content_root(up) != content {
+            break;
         }
+        top = up.to_path_buf();
     }
-    content.to_path_buf()
+    top
 }
 
 impl App {
@@ -115,7 +117,6 @@ impl App {
         self.games.get(self.sel).is_some_and(|g| g.e.convertible() && g.e.problem.is_none())
     }
 
-    /// Whether the game's options offer Optimize.
     /// Opens the Optimize page with what can be done chosen (originals kept).
     pub(crate) fn open_optimize(&mut self) {
         self.opt = Choice::default();
@@ -359,11 +360,19 @@ fn dir_empty(d: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// The folder around an add-on's content; two add-ons in one folder each keep their own.
     #[test]
     fn an_addons_top_folder() {
-        let dirs = [PathBuf::from("/d/Add-ons"), PathBuf::from("/e/dlc")];
-        assert_eq!(addon_top(Path::new("/d/Add-ons/EP0102-X_00-Y/unpacked"), &dirs), PathBuf::from("/d/Add-ons/EP0102-X_00-Y"));
-        assert_eq!(addon_top(Path::new("/e/dlc/Costume"), &dirs), PathBuf::from("/e/dlc/Costume"));
-        assert_eq!(addon_top(Path::new("/elsewhere/x"), &dirs), PathBuf::from("/elsewhere/x"));
+        let base = std::env::temp_dir().join(format!("prism5-os-addon-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dirs = [base.join("Add-ons")];
+        for d in ["EP0102-X_00-Y/unpacked", "Costume", "Both/A", "Both/B"] {
+            std::fs::create_dir_all(dirs[0].join(d).join("sce_sys")).unwrap();
+        }
+        let top = |p: &str| addon_top(&dirs[0].join(p), &dirs);
+        assert_eq!(top("EP0102-X_00-Y/unpacked"), dirs[0].join("EP0102-X_00-Y"));
+        assert_eq!(top("Costume"), dirs[0].join("Costume"));
+        assert_eq!((top("Both/A"), top("Both/B")), (dirs[0].join("Both/A"), dirs[0].join("Both/B")));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
