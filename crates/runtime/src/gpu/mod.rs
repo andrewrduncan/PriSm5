@@ -415,6 +415,16 @@ pub mod tune {
         Tunable { name: "texture_facts", env: "DS_TEXTURE_FACTS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "sync_census", env: "DS_SYNC_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stock_holds", env: "DS_STOCK_HOLDS", default: 1, value: AtomicU64::new(UNSET) },
+        // 357..364 belong to other branches; their joins replace these placeholders.
+        Tunable { name: "reserved_357", env: "DS_RESERVED_357", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_358", env: "DS_RESERVED_358", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_359", env: "DS_RESERVED_359", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_360", env: "DS_RESERVED_360", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_361", env: "DS_RESERVED_361", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_362", env: "DS_RESERVED_362", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_363", env: "DS_RESERVED_363", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_364", env: "DS_RESERVED_364", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hazard_census", env: "DS_HAZARD_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1998,6 +2008,12 @@ pub mod tune {
     pub fn texture_facts() -> bool {
         get(TEXTURE_FACTS) != 0
     }
+    const HAZARD_CENSUS: usize = 365;
+    /// Observe repeated standalone image-hazard queries, their epochs and ORIGINAL keys/answer.
+    /// No result reuse; 0 (default): off. Live. Counts, never frame timings, from this window.
+    #[inline]
+    pub fn hazard_census() -> bool { get(HAZARD_CENSUS) != 0 }
+
     const STOCK_HOLDS: usize = 356;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
@@ -2507,6 +2523,8 @@ pub mod tune {
         assert_eq!(ALL[SYNC_CENSUS].name, "sync_census");
         assert_eq!(ALL[SYNC_CENSUS].default, 0);
         assert_eq!(ALL[STOCK_HOLDS].name, "stock_holds");
+        assert_eq!(ALL[HAZARD_CENSUS].name, "hazard_census");
+        assert_eq!(ALL[HAZARD_CENSUS].default, 0);
         assert_eq!(ALL[351].name, "table_memo");
         assert_eq!(ALL[352].name, "depth_looks");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
@@ -5819,6 +5837,7 @@ pub fn profile_report() -> String {
     s.push_str(&exec::bind_split_line());
     s.push('\n');
     s.push_str(&images::key_lists_line());
+    s.push_str(&exec::hazard_census_line());
     s.push_str(&exec::pre_window_line());
     if !exec::profiling_on() {
         // (With DS_PROFILE_GPU=1 the shader profile has them.)
