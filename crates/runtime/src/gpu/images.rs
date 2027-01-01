@@ -3181,25 +3181,25 @@ pub fn note_depth16(base: u64, yes: bool) {
     depth_side_changed(base);
 }
 
-/// Layers of an array, a bit each.
+/// Layers of an array, a bit each; then whether those past `MOST` are in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct LayerSet([u64; 4]);
+pub struct LayerSet([u64; 4], bool);
 
 impl LayerSet {
     /// The most layers one tells apart.
     pub const MOST: u32 = 256;
     /// Every layer, also past `MOST`.
-    pub const ALL: LayerSet = LayerSet([u64::MAX; 4]);
+    pub const ALL: LayerSet = LayerSet([u64::MAX; 4], true);
 
     pub fn of(layers: &[u32]) -> LayerSet {
-        let mut s = LayerSet([0; 4]);
+        let mut s = LayerSet([0; 4], false);
         layers.iter().for_each(|&l| s.add(l));
         s
     }
 
     /// Every layer but those of `mask` (a bit each, the first 128).
     fn but(mask: u128) -> LayerSet {
-        LayerSet([!(mask as u64), !((mask >> 64) as u64), u64::MAX, u64::MAX])
+        LayerSet([!(mask as u64), !((mask >> 64) as u64), u64::MAX, u64::MAX], true)
     }
 
     fn add(&mut self, layer: u32) {
@@ -3207,7 +3207,7 @@ impl LayerSet {
     }
 
     pub fn has(&self, layer: u32) -> bool {
-        self.0.get(layer as usize / 64).map_or(*self == LayerSet::ALL, |w| w >> (layer % 64) & 1 == 1)
+        self.0.get(layer as usize / 64).map_or(self.1, |w| w >> (layer % 64) & 1 == 1)
     }
 }
 
@@ -19858,13 +19858,10 @@ impl Images {
             && let Some(m) = self.depth_mem.get(&source.base)
         {
             let cleared = pending.map_or(0, |c| if c.3 == 0 { u128::MAX } else { c.3 });
-            let all = layer_mask(0, feed.layers, feed.layers);
-            let memory = m.pending & !m.ours & !cleared & all;
-            if memory == all {
+            // (It knows the first 128 layers; those past them are never taken from memory.)
+            only = LayerSet::but(m.pending & !m.ours & !cleared);
+            if !(0..feed.layers).any(|l| only.has(l)) {
                 return Ok(None);
-            }
-            if memory != 0 && feed.layers <= LayerSet::MOST {
-                only = LayerSet::but(memory);
             }
         }
         let copy = Self::plane_copy(d, f, only);
@@ -27455,6 +27452,14 @@ mod promote_tests {
         assert_eq!(copied(0b0001, 0b1110, Some(0)), Some(vec![0, 1, 2, 3]), "a clear of all of them");
         assert_eq!(copied(0, 0b1111, None), None, "nothing of ours in it");
         assert_eq!(copied(0b1111, 0, None), Some(vec![0, 1, 2, 3]));
+        // (What is memory's is known of the first 128 layers: one drawn past them is copied.)
+        for layers in [128, 129, 300] {
+            let (feed, depth) = (ImageKey { layers, ..feed }, ImageKey { layers, ..depth });
+            let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+            im.depth_mem.insert(feed.base, DepthMem { tiling: PlaneTiling { sw: 24, elem_log2: 2 }, size: (64, 64), ours: 0, pending: u128::MAX, zero_start: 0, waiting: false, region: None, checked: 0 });
+            let copied = first_feed_of(&mut im, feed, &[depth]).map(|(_, c, _)| (0..c.layers).filter(|&l| c.only.has(l)).collect::<Vec<_>>());
+            assert_eq!(copied, (layers > 128).then(|| (128..layers).collect()), "{layers} layers");
+        }
     }
 
     /// The first store through a view of a depth plane finds the surface's depth in the view's new
