@@ -289,8 +289,8 @@ fn a_page_the_cpu_writes_after_the_store_survives_the_write_back() {
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
-        assert!(text.contains("LINEAR_BACK_KEPT") || text.contains("SKIP"), "{text}");
-        eprintln!("{}", if text.contains("SKIP") { "SKIP: no async write watch here" } else { "LINEAR_BACK_KEPT" });
+        assert!(text.contains("LINEAR_BACK_KEPT") || text.contains("SKIPPED"), "{text}");
+        eprintln!("{}", if text.contains("SKIP") { "LINEAR_BACK_SKIPPED: no async write watch here (a container may forbid it): run the test program outside" } else { "LINEAR_BACK_KEPT" });
         return;
     }
     crate::mem::reserve_guest_range().unwrap();
@@ -298,7 +298,7 @@ fn a_page_the_cpu_writes_after_the_store_survives_the_write_back() {
     crate::platform::signals::ensure_installed().unwrap();
     let _stack = crate::platform::signals::SignalStack::new().unwrap();
     if !crate::platform::write_watch::enabled() {
-        println!("SKIP");
+        println!("LINEAR_BACK_SKIPPED");
         return;
     }
     let n = 2 * PAGE;
@@ -306,6 +306,8 @@ fn a_page_the_cpu_writes_after_the_store_survives_the_write_back() {
     crate::mem::MEM.lock().map(a, 4 * PAGE, crate::mem::VmaKind::Flexible, 3, 0, 0, "linear back").unwrap();
     let b = a + n;
     let word = |at: u64| unsafe { &*(::platform::guestspace::host(at) as *const AtomicU32) };
+    // (Memory never asked about counts as written: the baseline first, as a running title has.)
+    super::precache::take_written_for(a, 2 * n, &mut Vec::new(), None, 7).expect("no write watch");
     let program = [0x80_0004_1d60];
     let mut c = super::exec::CpuSide::default();
     use super::exec::Goes;
