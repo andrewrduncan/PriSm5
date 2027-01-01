@@ -14699,6 +14699,8 @@ mod span_lookup_tests {
         let meta = crate::mem::MMAP_BASE + 0x7000_0000;
         MEM.lock().map(meta, size, VmaKind::Direct, prot, phys, 0, "CMASK mark test").unwrap();
         unsafe { std::ptr::write_bytes(::platform::guestspace::host(meta as u64) as *mut u8, 0, len as usize) };
+        // (Such copies are off by default, `tune pre_max`; the rule holds wherever they are on.)
+        assert!(super::super::tune::set("pre_max", 8 << 20));
         let mut exec = super::Exec::new("cmask-mark").unwrap();
         exec.begin();
         assert!(exec.pre_copy(meta, len).is_some(), "nothing writes it yet: a batch-start copy serves");
