@@ -4060,10 +4060,63 @@ pub fn without_memory(a: u64, b: u64) -> bool {
                 for p in pages {
                     g.empty[(p / 64) as usize] |= 1u64 << (p % 64);
                 }
+            } else {
+                tell_held(m, &g, a, b);
             }
             none
         })
     })
+}
+
+/// The pages set in `bits` from page `first` to `last`, as runs (first page, pages).
+fn runs_of(bits: impl Fn(u64) -> bool, first: u64, last: u64) -> Vec<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for p in (first..=last).filter(|&p| bits(p)) {
+        match runs.last_mut() {
+            Some(r) if r.0 + r.1 == p => r.1 += 1,
+            _ => runs.push((p, 1)),
+        }
+    }
+    runs
+}
+
+/// Diagnosis: which pages of a hole still have card memory, and how many flips ago their words of 64
+/// pages were last placed (a hole's first asking and one every 600 flips, 200 lines at most). Runs at
+/// the hole's ends are what a placement beside it claimed with its granule; one in its middle, old,
+/// is memory the title gave up; one in its middle placed lately is placed by somebody still.
+fn tell_held(m: &Mirror, g: &Backing, a: u64, b: u64) {
+    static TOLD: Mutex<Option<(u32, std::collections::HashMap<(u64, u64), u32>)>> = Mutex::new(None);
+    let now = super::FRAMES.load(Ordering::Relaxed) as u32;
+    {
+        let mut t = TOLD.lock();
+        let (lines, at) = t.get_or_insert_with(Default::default);
+        if *lines >= 200 || at.get(&(a, b)).is_some_and(|&f| now.wrapping_sub(f) < 600) {
+            return;
+        }
+        *lines += 1;
+        at.insert((a, b), now);
+    }
+    let (first, last) = (mirror_at(a) / m.page, mirror_at(b - 1) / m.page);
+    let runs = runs_of(|p| g.claimed[(p / 64) as usize] & (1u64 << (p % 64)) != 0, first, last);
+    let held: u64 = runs.iter().map(|r| r.1).sum();
+    let shown: Vec<String> = runs
+        .iter()
+        .take(6)
+        .map(|&(p, n)| {
+            let ages = (p / 64..=(p + n - 1) / 64).map(|w| now.wrapping_sub(m.used[w as usize].load(Ordering::Relaxed)));
+            let (lo, hi) = ages.fold((u32::MAX, 0), |(lo, hi), x| (lo.min(x), hi.max(x)));
+            format!("{n} from page {} on, placed {lo} to {hi} flips ago", p - first)
+        })
+        .collect();
+    crate::info!("resident: the hole {a:#x}..{b:#x} ({} pages) still has card memory in {held}, {} runs at flip {now}: {}", last + 1 - first, runs.len(), shown.join("; "));
+}
+
+#[test]
+fn the_held_pages_of_a_hole_as_runs() {
+    let held = [2u64, 3, 4, 9, 64, 65];
+    assert_eq!(runs_of(|p| held.contains(&p), 2, 70), [(2, 3), (9, 1), (64, 2)]);
+    assert_eq!(runs_of(|p| held.contains(&p), 4, 64), [(4, 1), (9, 1), (64, 1)]);
+    assert!(runs_of(|_| false, 0, 9).is_empty());
 }
 
 /// Whether the mirror's pages of [base, base + len) are all backed, their words' last placement
