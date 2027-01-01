@@ -8061,6 +8061,29 @@ fn c4_release_thread() {
     }
 }
 
+/// Pages that were to be released and were held no more by then (`c4_release_pages`).
+static C4_GONE: AtomicU64 = AtomicU64::new(0);
+/// Tests only: pages are not asked for again, as until 2027-01-01.
+#[cfg(test)]
+static C4_ASKED_BEFORE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+fn asked_before() -> bool {
+    C4_ASKED_BEFORE.load(Ordering::Relaxed)
+}
+#[cfg(not(test))]
+const fn asked_before() -> bool {
+    false
+}
+
+/// The release thread's work on `page`, looked at before and held no more; `old`: as it was done.
+#[cfg(test)]
+pub fn c4_release_late(page: u64, old: bool) -> (Result<(), String>, u64) {
+    C4_ASKED_BEFORE.store(old, Ordering::SeqCst);
+    let r = c4_release_pages(&[page]);
+    C4_ASKED_BEFORE.store(false, Ordering::SeqCst);
+    (r, C4_GONE.load(Ordering::SeqCst))
+}
+
 /// Releases held `pages` (sorted, at most 16,384): see the section's head.
 /// A held page's mirror copy is whole and current (it was valid and armed
 /// when held, and no CPU write reached it since), so the release copies whole
@@ -8073,6 +8096,14 @@ fn c4_release_thread() {
 fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     let _readers = crate::mem::guest_readers_recursive();
     let _arming = super::resident::arm_guard();
+    // (Asked again now that no mapping can change: the release thread looked before, and a page
+    // unmapped and mapped anew since is held no more. Its old words would go over the new ones.)
+    let asked: Vec<u64> = pages.iter().copied().filter(|&p| c4_held(p) || asked_before()).collect();
+    C4_GONE.fetch_add((pages.len() - asked.len()) as u64, Ordering::Relaxed);
+    let pages = &asked[..];
+    if pages.is_empty() {
+        return Ok(());
+    }
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     for &p in pages {
         match ranges.last_mut() {
@@ -8817,6 +8848,8 @@ pub(super) fn c4_line() -> String {
         let parts: Vec<String> = wb.iter().take(8).map(|&(i, n)| format!("{} {:.0}", names.get(&(i as u8)).cloned().unwrap_or_else(|| format!("owner {i}")), n as f64 / rounds as f64)).collect();
         line + &format!("    pages written back lately (the last two hold periods, a round's mean over {rounds}) by engine allocator: {}\n", parts.join(", "))
     };
+    let gone = C4_GONE.load(Ordering::Relaxed);
+    let line = if gone == 0 { line } else { line + &format!("    front end 4's held pages: {gone} on the release's list and held no more by then (their mapping changed): left alone\n") };
     let mut rips: Vec<((u64, bool), u64)> = HOLD_RIPS.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
     rips.sort_by(|a, b| b.1.cmp(&a.1));
     if rips.is_empty() {

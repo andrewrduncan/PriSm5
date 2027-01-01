@@ -15048,6 +15048,18 @@ mod span_lookup_tests {
         MEM.lock().unmap_range(outs[2], outs[2] + len);
         let unmapped = t.elapsed();
         assert!(!crate::hosted::held(outs[2]), "a hold outlived its mapping");
+        // Mapped anew and written, while the release thread still has the page on its list: the new
+        // words stay. (As it was done before, the old page went over them: shown first.)
+        let mapped = MEM.lock().map(outs[2], len, VmaKind::Direct, prot, phys + 3 * len, 0, "held page test again").is_ok();
+        assert!(mapped, "not mapped again");
+        let gone = [true, false].map(|old| {
+            word(outs[2], 5).store(0x77, Ordering::SeqCst);
+            let (r, gone) = super::super::fe2::c4_release_late(outs[2], old);
+            assert_eq!(r, Ok(()), "old {old}");
+            (word(outs[2], 5).load(Ordering::SeqCst), gone)
+        });
+        assert_eq!(gone, [(7, 0), (0x77, 1)], "[as it was: the old word; asked again: the new one]");
+        MEM.lock().unmap_range(outs[2], outs[2] + len);
         assert!(read.as_millis() < 100 && wrote.as_millis() < 100 && unmapped.as_millis() < 500, "read {read:?}, write {wrote:?}, unmap {unmapped:?}");
         println!("held page test: all parts done; read {read:?}, write {wrote:?}, unmap {unmapped:?}; {}", super::super::fe2::c4_line());
         for a in [code, outs[0], outs[1]] {
