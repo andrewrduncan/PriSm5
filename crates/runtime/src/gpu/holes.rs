@@ -147,12 +147,34 @@ pub fn runs(base: u64, end: u64, mappings: impl IntoIterator<Item = (u64, u64, b
 
 /// `runs` from the guest's mapping table.
 pub fn mapped_runs(base: u64, size: u64) -> Vec<(u64, u64)> {
+    mapped_runs_below(base, size, usize::MAX).unwrap_or_default()
+}
+
+/// `mapped_runs` when they come from at most `most` mappings of the table; None, without walking the
+/// rest, when the range has more.
+pub fn mapped_runs_below(base: u64, size: u64, most: usize) -> Option<Vec<(u64, u64)>> {
     use crate::mem::VmaKind;
     let end = base.saturating_add(size);
     let st = crate::mem::mapping_read();
     let usable = |v: &crate::mem::Vma| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0);
     let first = st.find(base).map(usable).filter(|f| f.0 < base);
-    runs(base, end, first.into_iter().chain(st.starting_in(base, end).map(usable)))
+    let mut met = 0;
+    let out = runs(base, end, first.into_iter().chain(st.starting_in(base, end).map(usable)).take(most.saturating_add(1)).inspect(|_| met += 1));
+    (met <= most).then_some(out)
+}
+
+/// How far the guest has memory from `at` on without a hole, `size` at most; None when it has none
+/// there or its mapping table is held (asked where a lock of the mirror's may be waited for).
+pub fn mapped_ahead(at: u64, size: u64) -> Option<u64> {
+    let st = crate::mem::try_mapping_read()?;
+    let end = at.saturating_add(size);
+    let mut to = at;
+    while to < end
+        && let Some(v) = st.find(to).filter(|v| v.kind != crate::mem::VmaKind::Reserved && v.prot != 0)
+    {
+        to = v.end();
+    }
+    (to > at).then(|| to.min(end) - at)
 }
 
 /// Of the resources of a plan (true: a buffer it doesn't write), those the page-table read fits

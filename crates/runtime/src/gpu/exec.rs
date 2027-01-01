@@ -2048,18 +2048,21 @@ impl WholeRuns {
 }
 
 /// `tune hole_pieces`: [placements that went on past a hole, pieces placed behind one, pieces that
-/// could not be, ranges left alone for having more than `HOLE_PIECES_MAX` of them].
-static HOLE_PIECES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// could not be, ranges left alone for having more than `HOLE_PIECES_MAX` of them, bindings ended at a
+/// hole with card memory in it].
+static HOLE_PIECES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The most pieces behind a hole one buffer is placed with.
 const HOLE_PIECES_MAX: usize = 64;
+/// Mappings of the guest's table looked at for them.
+const HOLE_MAPPINGS_MAX: usize = 1024;
 
 fn hole_pieces_line() -> String {
     let v = HOLE_PIECES.each_ref().map(|c| c.load(Ordering::Relaxed));
-    if v == [0; 4] {
+    if v == [0; 5] {
         return String::new();
     }
-    format!("    buffers placed past a hole in the title's memory (tune hole_pieces): {}, with {} pieces behind one, {} pieces refused; {} ranges of too many pieces left at the hole\n", v[0], v[1], v[2], v[3])
+    format!("    buffers placed past a hole in the title's memory (tune hole_pieces): {}, with {} pieces behind one, {} pieces refused; {} ranges of too many pieces left at the hole; {} ended at a hole that still has card memory\n", v[0], v[1], v[2], v[3], v[4])
 }
 
 /// The pieces (address, bytes) the guest has mapped in [from, end), for a range whose first mapped
@@ -2079,11 +2082,11 @@ fn pieces_behind(from: u64, end: u64) -> Option<std::sync::Arc<[(u64, u64)]>> {
         }
         k.1.entry((from, end))
             .or_insert_with(|| {
-                let runs = super::holes::mapped_runs(from, end.saturating_sub(from));
-                if runs.len() > HOLE_PIECES_MAX {
+                // (Neighbouring mappings join into one piece: more of them are walked than pieces kept.)
+                let Some(runs) = super::holes::mapped_runs_below(from, end.saturating_sub(from), HOLE_MAPPINGS_MAX).filter(|r| r.len() <= HOLE_PIECES_MAX) else {
                     HOLE_PIECES[3].fetch_add(1, Ordering::Relaxed);
                     return None;
-                }
+                };
                 static LINES: AtomicU64 = AtomicU64::new(0);
                 if !runs.is_empty() && LINES.fetch_add(1, Ordering::Relaxed) < 16 {
                     crate::info!("gpu: past the hole at {from:#x}, up to {end:#x}, the title has {runs:x?}");
@@ -25659,17 +25662,26 @@ impl Exec {
             return got;
         }
         let Some(pieces) = pieces_behind(base + got, base + size) else { return got };
+        // (One that can't be placed whole ends the binding in front of it, as before.)
+        let placed = pieces.iter().take_while(|&&(a, n)| self.fe2_place_now(a, n, written).is_some_and(|p| p.2 >= n)).count();
+        HOLE_PIECES[1].fetch_add(placed as u64, Ordering::Relaxed);
+        if placed < pieces.len() {
+            HOLE_PIECES[2].fetch_add(1, Ordering::Relaxed);
+        }
+        // Then the holes, after every placement (a piece's claims reach beyond it on both sides):
+        // one with card memory of its own, left from a mapping the title has given up, would show
+        // what was in it and keep what is stored there. The binding ends in front of it.
         let mut reached = got;
-        for &(a, n) in pieces.iter() {
-            // (One that can't be placed whole ends the binding in front of it, as before.)
-            if self.fe2_place_now(a, n, written).is_none_or(|p| p.2 < n) {
-                HOLE_PIECES[2].fetch_add(1, Ordering::Relaxed);
+        for &(a, n) in &pieces[..placed] {
+            if !super::resident::without_memory(base + reached, a) {
+                HOLE_PIECES[4].fetch_add(1, Ordering::Relaxed);
                 break;
             }
-            HOLE_PIECES[1].fetch_add(1, Ordering::Relaxed);
             reached = a + n - base;
         }
-        HOLE_PIECES[0].fetch_add(1, Ordering::Relaxed);
+        if reached > got {
+            HOLE_PIECES[0].fetch_add(1, Ordering::Relaxed);
+        }
         reached
     }
 
