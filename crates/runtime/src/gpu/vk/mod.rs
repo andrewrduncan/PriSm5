@@ -3117,6 +3117,16 @@ fn system_spare(budget: u64, reserve: Option<u64>) -> u64 {
     reserve.map_or(spare, |r| spare.saturating_sub(r).max(LEAST))
 }
 
+/// Whether the mirror may take of the reserve now: only while video memory (`dev`: used, budget)
+/// keeps its own floor under what the driver grants (`heap_floor`). Past it the kernel may move
+/// video memory out into the same heap, 1.3 GiB within 15 s on a 12 GB card, 2026-12-18.
+fn reserve_open(dev: Option<(u64, u64)>, granted: u64) -> bool {
+    dev.is_some_and(|(used, _)| used.saturating_add(heap_floor(granted)) <= granted)
+}
+
+/// Requests that would have fitted into the reserve while `reserve_open` said no (status).
+pub static MIRROR_RESERVE_SHUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Blocks the mirror got from that reserve, where an image would have been refused (status).
 pub static MIRROR_FROM_RESERVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -3135,6 +3145,24 @@ mod system_spare_tests {
         // (Never under 1.5 GiB, however much is asked for.)
         assert!(fits(12056, Some(512 * mib)) && !fits(12057, Some(512 * mib)) && !fits(12057, Some(4096 * mib)));
         assert_eq!(system_spare(24576 * mib, Some(512 * mib)), 2560 * mib);
+    }
+
+    #[test]
+    fn the_reserve_is_shut_while_video_memory_is_past_its_floor() {
+        use super::reserve_open;
+        let mib = 1u64 << 20;
+        // (GTA VI on a 16 GB card: granted 15,682 MiB, a sixteenth of it kept, 980.)
+        let open = |used: u64| reserve_open(Some((used * mib, 14656 * mib)), 15682 * mib);
+        assert!(open(14609) && open(14701) && !open(14702) && !open(15682));
+        assert!(!reserve_open(None, 15682 * mib), "not known: shut");
+    }
+
+    #[test]
+    fn a_block_made_ahead_that_is_refused_does_not_stop_one_a_page_waits_for() {
+        use super::{system_refused, system_refusing_of};
+        let huge = 1u64 << 60; // (No other test asks for such a size.)
+        system_refused(huge, 1);
+        assert!(system_refusing_of(huge, 1) && !system_refusing_of(huge, 2));
     }
 }
 
@@ -3169,9 +3197,10 @@ pub fn system_full() -> Option<u64> {
 /// When the fallback last refused for want of room or a failed allocation (`gate_clock_ms`; 0:
 /// never) and the smallest size refused since: for `GATE_MS` after it requests of at least that
 /// size are refused with no driver call (`system_refusing`), smaller ones still tried. [Images and
-/// buffers, the mirror's blocks]: a texture refused for its own, earlier line says nothing about them.
-static SYSTEM_REFUSED_AT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-static SYSTEM_REFUSED_SIZE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(u64::MAX) }; 2];
+/// buffers, the mirror's blocks, those of them a page waits for while it may take of the reserve
+/// (`system_alloc_needed`)]: a texture refused for its own, earlier line says nothing about them.
+static SYSTEM_REFUSED_AT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static SYSTEM_REFUSED_SIZE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(u64::MAX) }; 3];
 /// Whether images have a memory type for the fallback (`note_image_bits`): 0 not known yet, 1 yes,
 /// 2 none seen (a card whose heaps are all device-local: the refusal window's pre-check for images
 /// stays as before the fallback, `images::create_inner`).
@@ -3190,7 +3219,7 @@ pub fn system_fallback() -> bool {
 /// Whether the fallback refuses an image or buffer of `size` bytes now: it is off, or it refused
 /// one of that size or less in the last `GATE_MS` (`SYSTEM_REFUSED_SIZE`).
 pub fn system_refusing(size: u64) -> bool {
-    system_refusing_of(size, false)
+    system_refusing_of(size, 0)
 }
 
 /// Why the PC's memory was last refused to a page of the mirror, which a shader then reads as
@@ -3212,16 +3241,16 @@ pub fn system_no() -> String {
     format!("{}; now {} ms", SYSTEM_NO.lock(), gate_clock_ms())
 }
 
-/// The same, of the mirror's blocks where `mirror`.
-fn system_refusing_of(size: u64, mirror: bool) -> bool {
+/// The same, of those asked for at `gate` (`SYSTEM_REFUSED_AT`).
+fn system_refusing_of(size: u64, gate: usize) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let at = SYSTEM_REFUSED_AT[mirror as usize].load(Relaxed);
-    !system_fallback() || (at != 0 && size >= SYSTEM_REFUSED_SIZE[mirror as usize].load(Relaxed) && gate_clock_ms() < at + GATE_MS)
+    let at = SYSTEM_REFUSED_AT[gate].load(Relaxed);
+    !system_fallback() || (at != 0 && size >= SYSTEM_REFUSED_SIZE[gate].load(Relaxed) && gate_clock_ms() < at + GATE_MS)
 }
 
-fn system_refused(size: u64, mirror: bool) {
+fn system_refused(size: u64, gate: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    let (refused_at, refused_size) = (&SYSTEM_REFUSED_AT[mirror as usize], &SYSTEM_REFUSED_SIZE[mirror as usize]);
+    let (refused_at, refused_size) = (&SYSTEM_REFUSED_AT[gate], &SYSTEM_REFUSED_SIZE[gate]);
     SYSTEM_STATS[2].fetch_add(1, Relaxed);
     let (now, at) = (gate_clock_ms(), refused_at.load(Relaxed));
     if at == 0 || now >= at + GATE_MS {
@@ -3619,10 +3648,22 @@ impl Ctx {
 
     /// `system_alloc` for `class`: the mirror's blocks go on where images stop (`limit::system_takes`).
     pub fn system_alloc_for(&self, class: limit::Class, bits: u32, size: u64, addressed: bool) -> Option<(vk::DeviceMemory, u32)> {
+        self.system_alloc_from(class, None, bits, size, addressed)
+    }
+
+    /// A block of the mirror that a page waits for now: it may take of the reserve too
+    /// (`tune mirror_reserve`). One made ahead of need (`sysstock`) may not.
+    pub fn system_alloc_needed(&self, bits: u32, size: u64) -> Option<(vk::DeviceMemory, u32)> {
+        let reserve = Some(super::tune::mirror_reserve()).filter(|&r| r != 0);
+        self.system_alloc_from(limit::Class::Mirror, reserve, bits, size, true)
+    }
+
+    fn system_alloc_from(&self, class: limit::Class, reserve: Option<u64>, bits: u32, size: u64, addressed: bool) -> Option<(vk::DeviceMemory, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
         let mirror = class == limit::Class::Mirror;
+        let gate = if reserve.is_some() { 2 } else { mirror as usize };
         let ty = self.system_type(bits)?;
-        if system_refusing_of(size, mirror) {
+        if system_refusing_of(size, gate) {
             return None;
         }
         if SYSTEM_COUNT.load(Relaxed) >= system_count_limit() {
@@ -3645,7 +3686,11 @@ impl Ctx {
         if let Some((dev, host, sizes, granted)) = if room { self.heap_budgets() } else { None } {
             if let Some((used, budget)) = host {
                 let fits = |reserve| used + size + system_spare(budget, reserve) <= budget;
-                from_reserve = mirror && !fits(None) && fits(Some(super::tune::mirror_reserve()));
+                from_reserve = !fits(None) && reserve.is_some() && fits(reserve);
+                if from_reserve && !reserve_open(dev, granted) {
+                    from_reserve = false;
+                    MIRROR_RESERVE_SHUT.fetch_add(1, Relaxed);
+                }
                 room = fits(None) || from_reserve;
                 if !room {
                     note_system_no(mirror, "the host heap's spare", used, budget, size);
@@ -3659,7 +3704,7 @@ impl Ctx {
             }
         }
         if !room {
-            system_refused(size, mirror);
+            system_refused(size, gate);
             return None;
         }
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -3681,7 +3726,7 @@ impl Ctx {
             Err(e) => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| crate::warn!("gpu: system memory for want of video memory failed ({size} bytes, memory type {ty}): {e}"));
-                system_refused(size, mirror);
+                system_refused(size, gate);
                 note_system_no(mirror, "the driver", 0, 0, size);
                 None
             }

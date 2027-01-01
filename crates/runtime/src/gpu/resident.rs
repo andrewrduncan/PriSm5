@@ -3245,9 +3245,9 @@ pub fn spare_line() -> String {
         n => format!("    mirror pages refused: {} pages in {n} placements, read as zeros until they are placed again\n", PAGES_REFUSED[1].load(Ordering::Relaxed)),
     };
     #[cfg(gpu_vulkan)]
-    let system = match super::vk::MIRROR_FROM_RESERVE.load(Ordering::Relaxed) {
-        0 => system,
-        n => system + &format!("    the mirror's blocks given out of the reserve of the PC's memory: {n} ({} MiB in all)\n", n * block_bytes() >> 20),
+    let system = match (super::vk::MIRROR_FROM_RESERVE.load(Ordering::Relaxed), super::vk::MIRROR_RESERVE_SHUT.load(Ordering::Relaxed)) {
+        (0, 0) => system,
+        (n, shut) => system + &format!("    the mirror's blocks given out of the reserve of the PC's memory: {n} ({} MiB in all); shut for {shut}, video memory past its floor\n", n * block_bytes() >> 20),
     };
     let system = system + &short;
     if made == 0 && refused == 0 {
@@ -3470,7 +3470,7 @@ fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
 fn alloc_system_block(m: &Mirror) -> Option<PageMem> {
     let mem = match super::sysstock::take_block(m.type_bits) {
         Some(mem) => mem,
-        None => ctx().system_alloc_for(super::vk::limit::Class::Mirror, m.type_bits, block_bytes(), true)?.0,
+        None => ctx().system_alloc_needed(m.type_bits, block_bytes())?.0,
     };
     super::vk::SYSTEM_COUNT.fetch_add(1, Ordering::Relaxed);
     SYSTEM_BLOCKS[0].fetch_add(1, Ordering::Relaxed);
