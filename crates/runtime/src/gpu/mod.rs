@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 365] = [
+    static ALL: [Tunable; 366] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -425,6 +425,7 @@ pub mod tune {
         Tunable { name: "spin_wait", env: "DS_SPIN_WAIT", default: 200, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_kin", env: "DS_LINEAR_KIN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "stock_apart", env: "DS_STOCK_APART", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2134,6 +2135,15 @@ pub mod tune {
         get(MARK_BLOCKS)
     }
 
+    const LINEAR_GIVEBACK: usize = 365;
+    /// A linear image whose bytes went back to guest memory after the card's store is read from there
+    /// again once the CPU wrote that memory or the title mapped it anew (`images::lend_linear`). 0:
+    /// it stays the card's for good. Live (images lent before stay so).
+    #[inline]
+    pub fn linear_giveback() -> bool {
+        get(LINEAR_GIVEBACK) != 0
+    }
+
     const LINEAR_KIN: usize = 363;
     /// Linear images go back to guest memory after every store of a program once seen storing to
     /// memory the CPU writes too, whatever their address (`CpuSide::stored`), without what the CPU writes
@@ -2578,6 +2588,7 @@ pub mod tune {
         assert_eq!(ALL[SPIN_WAIT].name, "spin_wait");
         assert_eq!(ALL[LINEAR_KIN].name, "linear_kin");
         assert_eq!(ALL[STOCK_APART].name, "stock_apart");
+        assert_eq!(ALL[LINEAR_GIVEBACK].name, "linear_giveback");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
