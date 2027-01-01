@@ -114,7 +114,7 @@ fn hook_named(name: &str) -> Option<(Hook, &'static str)> {
         "dispmode::hook_ui_canvas" => d::hook_ui_canvas,
         // (The x86 build's title fixes, `titlefix`, as hooks.)
         "gamestep::after_step" => return Some((crate::gamestep::after_step, "gamestep")),
-        "cullread::hold_hook" => return Some((crate::cullread::hold_hook, "cullread")),
+        "cullread::wait_hook" => return Some((crate::cullread::wait_hook, "cullread")),
         "cullread::mask_wait_cull" => return Some((crate::cullread::mask_wait_cull, "cullread")),
         "cullread::mask_wait_read" => return Some((crate::cullread::mask_wait_read, "cullread")),
         "cullread::mask_wait_draw" => return Some((crate::cullread::mask_wait_draw, "cullread")),
