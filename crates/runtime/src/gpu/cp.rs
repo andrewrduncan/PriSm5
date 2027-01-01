@@ -7397,12 +7397,11 @@ impl Cp {
         if !(e.busy() && (self.fence_pending || e.deferred_pending())) {
             return false;
         }
-        if !record(e) {
+        if !super::forward::rewrite(dst, bytes, || record(e)) {
             return false;
         }
         self.fence_pending = false;
         super::replay::note_cp_write(dst, bytes);
-        super::forward::written(dst, bytes);
         if super::smalltrack::on() {
             super::smalltrack::cp_write(dst, bytes, false);
         }
