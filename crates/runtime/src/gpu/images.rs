@@ -29976,6 +29976,8 @@ mod promote_tests {
         let mark = || if !hashed { super::super::track::cpu_range(base, LEN, None) };
         let (dst, _m, at) = hal::host_buffer(LEN, hal::BufUsage::TRANSFER_DST).unwrap();
         let flips = |n: u64| { super::super::FRAMES.fetch_add(n, std::sync::atomic::Ordering::Relaxed); };
+        // (The flip the executor would name: without marks a texture is looked at once in each.)
+        let now = || super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         // Read by the next flip's work, as the executor asks: the byte all its texels hold.
         let shows = || {
             flips(1);
@@ -29983,7 +29985,7 @@ mod promote_tests {
             if maybe_borrowed(std::iter::once(&t)) {
                 with(|im| im.check_borrowed(std::iter::once(&t)));
             }
-            let image = with(|im| im.view_as(&t, false, 1, None).unwrap().1);
+            let image = with(|im| im.view_as(&t, false, now(), None).unwrap().1);
             finish_refreshes().unwrap();
             handed_wait();
             flush_uploads();
@@ -30004,7 +30006,7 @@ mod promote_tests {
         };
         // The card stores `v` into the image; its bytes reach guest memory when `back`.
         let store = |v: u8, back: bool| {
-            let image = with(|im| im.view_as(&t, true, 1, None).unwrap().1);
+            let image = with(|im| im.view_as(&t, true, now(), None).unwrap().1);
             finish_refreshes().unwrap();
             handed_wait();
             flush_uploads();
