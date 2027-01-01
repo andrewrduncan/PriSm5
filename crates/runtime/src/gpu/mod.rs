@@ -291,7 +291,7 @@ pub mod tune {
         Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cond_narrow", env: "DS_COND_NARROW", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_numbers", env: "DS_CHAIN_NUMBERS", default: 1, value: AtomicU64::new(UNSET) },
@@ -2243,7 +2243,8 @@ pub mod tune {
     /// A DMA_DATA copy between dword addresses whose length is no whole number of dwords may be
     /// done by the GPU in order with its queue's work, as whole ones are (`cp::dma_copy`); 0: by
     /// the CPU after that work, which the queue then waits for (GTA VI copies 0x1002 bytes so
-    /// once a flip on its graphics queue). Off until measured.
+    /// once a flip on its graphics queue; the boat standing still: shorter in 11 of 12 pairs, median
+    /// -0.85 ms, 2027-01-01). Not on macOS, where a buffer copy may have to be whole dwords.
     #[inline]
     pub fn odd_copies() -> bool {
         get(ODD_COPIES) != 0
