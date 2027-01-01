@@ -97,6 +97,79 @@ fn a_hole_noted_while_a_range_over_it_is_placed_stays_one() {
     assert_eq!(t.again(), [0, FAR, 0], "the hole made after the look");
 }
 
+/// Another thread holds the guest's mappings while ranges over a hole are placed: none is refused (a
+/// refused one was bound as zeros). Memory the title has there again is backed; a hole given memory
+/// so loses it once a buffer meets it, and is bound past again.
+#[test]
+#[ignore = "requires a Vulkan card whose sparse buffers read 0 without memory; run alone under the machine turn lock"]
+fn a_range_over_a_hole_is_placed_while_the_mappings_are_held() {
+    let t = Hole::new();
+    let (a, b) = (t.buf + PIECE, t.buf + 2 * PIECE);
+    t.unmap();
+    assert_eq!(t.run(t.second), [0, FAR, 0], "the hole");
+    assert!(gpu::resident::all_noted_empty(a, b));
+    while_held(a, || gpu::resident::back(t.buf, 3 * PIECE)).expect("a range declared over the hole");
+    t.run(t.second);
+    gpu::resident::take_back_holes_now();
+    assert_eq!(t.again(), [0, FAR, 0], "a hole again");
+    t.map();
+    t.put(MIDDLE, &[OLD + 1; 8]);
+    while_held(a, || gpu::resident::back(a, PIECE)).expect("memory the title has again");
+    assert!(gpu::resident::backed_now(a, PIECE));
+    assert_eq!(t.again(), [OLD + 1, FAR, NEW], "mapped again: read and stored to");
+}
+
+/// The title maps a hole again whose old pages are on their way out, and nothing binds them (a
+/// program may find them through the page table): they keep their memory.
+#[test]
+#[ignore = "requires a Vulkan card whose sparse buffers read 0 without memory; run alone under the machine turn lock"]
+fn a_hole_mapped_again_before_its_pages_are_gone_keeps_them() {
+    let t = Hole::new();
+    let a = t.buf + PIECE;
+    assert_eq!(t.run(t.first), [OLD, FAR, OLD], "the whole buffer while it has its memory");
+    t.unmap();
+    t.run(t.second);
+    assert!(!gpu::resident::backed_now(a, PIECE), "on their way out");
+    t.map();
+    gpu::resident::take_back_holes_now();
+    assert!(gpu::resident::backed_now(a, PIECE), "the title's pages lost their memory");
+}
+
+/// The hole begins and ends inside pages of the mirror's: those stay the title's, with their memory
+/// and its words, while a buffer over the hole is bound and the pages between lose theirs.
+#[test]
+#[ignore = "requires a Vulkan card whose sparse buffers read 0 without memory; run alone under the machine turn lock"]
+fn the_pages_at_a_holes_edges_stay_the_titles() {
+    const PART: u64 = 0x8000;
+    let t = Hole::new();
+    let (a, b) = (t.buf + PIECE + PART, t.buf + 2 * PIECE - PART);
+    assert_eq!(t.run(t.first), [OLD, FAR, OLD], "the whole buffer while it has its memory");
+    crate::mem::lock_image_mapping_write(&[(a, b - a)]).unmap_range(a, b);
+    t.run(t.second);
+    let edges = || gpu::resident::backed_now(a - PART, PART) && gpu::resident::backed_now(b, PART);
+    assert!(edges(), "an edge was put on its way out");
+    assert!(!gpu::resident::backed_now(t.buf + MIDDLE, 4), "the middle stays");
+    gpu::resident::take_back_holes_now();
+    assert!(edges(), "an edge lost its memory");
+}
+
+/// What `f` gives while another thread holds the guest's mappings.
+fn while_held<T>(a: u64, f: impl FnOnce() -> T) -> T {
+    let (held, done) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _g = crate::mem::lock_image_mapping_write(&[(a, PIECE)]);
+            held.wait();
+            done.wait();
+        });
+        held.wait();
+        assert!(crate::mem::try_mapping_read().is_none(), "the mappings are not held");
+        let r = f();
+        done.wait();
+        r
+    })
+}
+
 /// What one program reads of a hole, of the piece behind it and of the hole again after a store to
 /// both, and the word it stored behind the hole as the title reads it. `before`: another program
 /// read the middle while the title still had memory there. `late`: the program runs, the helper does
