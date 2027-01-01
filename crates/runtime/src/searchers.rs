@@ -15,7 +15,9 @@
 //! 3. That alone does not tell searchers from a pool at work in one hot loop: the title's frames
 //!    do. A trial of six parts of `PART`, without and with rests (`WITH`), and the rests are kept
 //!    only if they bring clearly more frames (`verdict`). Else nobody is touched for `REFUSED`,
-//!    then twice that, and so on. Kept rests are tried again once the frames have fallen well below
+//!    then twice that, and so on; or until the frames fall well below what they were then: a no
+//!    found at the limit of the picture's rate says nothing about a scene that does not reach it
+//!    (Demon's Souls: tried at 60 fps before play, left alone through play at 34, 1908). Kept rests are tried again once the frames have fallen well below
 //!    what they were (`Level`), and go only if they now cost frames (`costs`).
 //! 4. A thread that passed and is caught in that place rests for `search_rest` us
 //!    there; `AGAIN` after it went on it is looked at again. Caught anywhere else it
@@ -60,6 +62,8 @@ const WITH: [bool; 6] = [false, true, true, false, false, true];
 /// How long nobody is touched after a trial that brought nothing: at first, and at most.
 const REFUSED: Duration = Duration::from_secs(300);
 const REFUSED_MOST: Duration = Duration::from_secs(3600);
+/// How soon at the earliest fewer frames end that (twice as late after each further no).
+const REFUSED_LEAST: Duration = Duration::from_secs(10);
 
 /// What a trial says (each part's frames and seconds): keep the rests if the parts with them have
 /// at least 8 % more frames a second together and more in each neighbouring pair. None: too few
@@ -101,6 +105,17 @@ const ASK_AGAIN_MOST: Duration = Duration::from_secs(600);
 impl Level {
     fn new(now: Instant) -> Level {
         Level { best: 0.0, low: 0, not_before: now + ASK_AGAIN, gap: ASK_AGAIN }
+    }
+
+    /// After a trial that brought nothing at `fps` frames a second.
+    fn refused(fps: f64, now: Instant) -> Level {
+        Level { best: fps, low: 0, not_before: now + REFUSED_LEAST, gap: REFUSED_LEAST }
+    }
+
+    /// Another trial that brought nothing, at `fps`.
+    fn refused_again(&mut self, fps: f64, now: Instant) {
+        self.kept(now);
+        self.best = fps;
     }
 
     /// A tick's frames a second: whether to try again. (Under 10 a second the title loads or shows
@@ -239,6 +254,8 @@ struct Watch {
     /// Nobody is touched until then, and for how long after the next trial that brings nothing.
     not_before: Option<Instant>,
     refused: Duration,
+    /// The frames that trial found: far fewer end the time before its end.
+    refused_at: Option<Level>,
     /// The title's threads, its frames so far, and whether an address is its code.
     tids: fn() -> Vec<i32>,
     frames: fn() -> u64,
@@ -247,7 +264,7 @@ struct Watch {
 
 impl Watch {
     fn new() -> Watch {
-        Watch { last: HashMap::new(), alone: HashMap::new(), due: [None; SLOTS], pause: [(AGAIN, 0); SLOTS], learning: None, looks: Vec::new(), rested: 0, quiet: 0, trial: None, level: None, frames_then: None, not_before: None, refused: REFUSED, tids: title_threads, frames: title_frames, code: title_code }
+        Watch { last: HashMap::new(), alone: HashMap::new(), due: [None; SLOTS], pause: [(AGAIN, 0); SLOTS], learning: None, looks: Vec::new(), rested: 0, quiet: 0, trial: None, level: None, frames_then: None, not_before: None, refused: REFUSED, refused_at: None, tids: title_threads, frames: title_frames, code: title_code }
     }
 
     fn free(&mut self, k: usize) {
@@ -305,6 +322,13 @@ impl Watch {
         }
         if self.not_before.is_some_and(|t| now < t) {
             self.last.clear();
+            let fps = then.map(|then| frames.saturating_sub(then) as f64 / over.as_secs_f64());
+            if let (Some(l), Some(fps)) = (&mut self.refused_at, fps) {
+                if l.tick(fps, now) {
+                    crate::info!("searching threads: {fps:.1} frames a second, {:.1} when the rests brought nothing: watching again", l.best);
+                    self.not_before = None;
+                }
+            }
             return;
         }
         let tids = (self.tids)();
@@ -416,6 +440,7 @@ impl Watch {
         if said == Some(true) {
             crate::info!("searching threads: the rests bring frames and are kept (fps without - and with +: {list})");
             self.refused = REFUSED;
+            self.refused_at = None;
             match &mut self.level {
                 Some(l) => l.kept(Instant::now()),
                 None => self.level = Some(Level::new(Instant::now())),
@@ -434,6 +459,11 @@ impl Watch {
         crate::info!("searching threads: {}, left alone for {} s (fps without - and with +: {list})", if said.is_some() { "the rests bring no frames" } else { "too few frames to judge" }, wait.as_secs());
         if said.is_some() {
             self.refused = (self.refused * 2).min(REFUSED_MOST);
+            let fps = parts.iter().map(|p| p.0 as f64).sum::<f64>() / parts.iter().map(|p| p.1).sum::<f64>();
+            match &mut self.refused_at {
+                Some(l) => l.refused_again(fps, Instant::now()),
+                None => self.refused_at = Some(Level::refused(fps, Instant::now())),
+            }
         }
         self.stop();
         self.not_before = Some(Instant::now() + wait);
@@ -639,6 +669,39 @@ mod tests {
     }
 
     /// Looks noted while another thread is held never make their list grow.
+    /// Demon's Souls, 1908: tried at the picture's limit before play, where rests can bring
+    /// nothing, and left alone through play at 34 frames a second.
+    #[test]
+    fn a_no_ends_when_the_frames_fall_below_those_it_was_found_at() {
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        let ticks = |w: &mut Watch, fps: u64, most: u32| {
+            (1..=most).find(|_| {
+                FRAMES.fetch_add(2 * fps, Ordering::SeqCst);
+                w.tick(TICK);
+                w.not_before.is_none()
+            })
+        };
+        let mut w = Watch::new();
+        (w.tids, w.frames, w.code) = (Vec::new, || FRAMES.load(Ordering::SeqCst), |_| false);
+        let now = Instant::now();
+        let refuse = |w: &mut Watch| w.not_before = Some(now + Duration::from_secs(3000));
+        refuse(&mut w);
+        w.refused_at = Some(Level::refused(60.0, now));
+        assert_eq!(ticks(&mut w, 30, 20), None, "not within its first seconds");
+        w.refused_at.as_mut().unwrap().not_before = now;
+        assert_eq!(ticks(&mut w, 60, 20), None, "the same scene");
+        assert_eq!(ticks(&mut w, 0, 20), None, "loading");
+        assert_eq!(ticks(&mut w, 55, 20), None, "a little less");
+        assert_eq!(ticks(&mut w, 34, 20), Some(LOW_TICKS), "play");
+        // Asked again and refused at 34: that is the measure now, and the next time comes later.
+        refuse(&mut w);
+        let l = w.refused_at.as_mut().unwrap();
+        l.refused_again(34.0, now);
+        assert_eq!((l.best, l.gap), (34.0, 2 * REFUSED_LEAST));
+        l.not_before = now;
+        assert_eq!(ticks(&mut w, 34, 20), None);
+    }
+
     #[test]
     fn noting_looks_never_allocates() {
         let mut w = Watch::new();
