@@ -389,6 +389,9 @@ pub struct Cp {
     /// The last such request: its EVENT_WRITE event type, 64 ACQUIRE_MEM
     /// (diagnosis: `exec::CPW_FENCES`).
     fence_kind: u8,
+    /// What made `fence_pending` wrote the L2 back (ACQUIRE_MEM's GL2_WB): a label behind it is
+    /// one the title's CPU may read results behind, as RELEASE_MEM's with that action.
+    fence_wb: bool,
     /// SET_PREDICATION state for packets with the predicate bit.
     pred: Option<Pred>,
     /// When the title submitted the command buffer being executed.
@@ -2859,7 +2862,7 @@ const WAITED_AGE: Duration = Duration::from_secs(120);
 // (Neither waited on nor written for that long.)
 
 /// A CP of ours waits on the label at `a` (8-byte aligned).
-fn note_waited(a: u64) {
+pub(super) fn note_waited(a: u64) {
     let now = Instant::now();
     let mut g = WAITED.lock();
     let m = g.get_or_insert_with(Default::default);
@@ -3990,6 +3993,7 @@ impl Cp {
             fe2_view: (super::fe2::wanted() && super::fe2::views_on() && (compute || super::fe2::gfx_views())).then(|| super::fe2::view_cell(name)),
             fence_pending: false,
             fence_kind: 0,
+            fence_wb: false,
             pred: None,
             submitted_at: None,
             sub_index: 0,
@@ -9505,6 +9509,9 @@ impl Cp {
             // after earlier work: GPU work is already ordered by barriers, so
             // only a following CP memory write has to wait (see `fence`).
             Op::Sync(sync) => {
+                // (Of the packets since the last CP write, any one.)
+                let wb = matches!(sync, IrSync::Acquire { words } if words.count > IrSync::GCR_WORD && p(words.first as u64 + IrSync::GCR_WORD as u64) & IrSync::GCR_GL2_WB != 0);
+                self.fence_wb = wb || (self.fence_pending && self.fence_wb);
                 self.fence_pending = true;
                 self.fence_kind = match sync {
                     IrSync::Event { event, counters } => {
@@ -10347,7 +10354,16 @@ impl Cp {
                 };
                 // Without address increment only the last value stays.
                 let gpu_vals = if no_incr { vec![*vals.last().unwrap()] } else { vals.clone() };
-                if self.gpu_cp_write(a, &gpu_vals, label, false) {
+                // (A label behind a flush that wrote the L2 back: `Exec::label_for_cpu`.)
+                let behind = label.is_some() && self.fence_pending && self.fence_wb;
+                if let Some(e) = self.exec.as_mut() {
+                    e.label_for_cpu = behind as u8;
+                }
+                let done = self.gpu_cp_write(a, &gpu_vals, label, false);
+                if let Some(e) = self.exec.as_mut() {
+                    e.label_for_cpu = 0;
+                }
+                if done {
                     if let Some(e) = self.exec.as_mut().filter(|_| self.held.is_none()) {
                         e.forward_cp_write(a, gpu_vals);
                     }
@@ -10775,11 +10791,11 @@ impl Cp {
             let vals = [data as u32, (data >> 32) as u32];
             let (vals, label) = if data_sel == 1 { (&vals[..1], (data & 0xFFFF_FFFF, 4u8)) } else { (&vals[..], (data, 8u8)) };
             if let Some(e) = self.exec.as_mut() {
-                e.label_for_cpu = r.writes_l2_back();
+                e.label_for_cpu = if r.writes_l2_back() { 2 } else { 0 };
             }
             let done = self.gpu_cp_write(a, vals, Some(label), true);
             if let Some(e) = self.exec.as_mut() {
-                e.label_for_cpu = false;
+                e.label_for_cpu = 0;
             }
             if done {
                 return;

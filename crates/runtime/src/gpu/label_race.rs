@@ -32,13 +32,28 @@ fn dispatch(cb: &mut Vec<u32>, program: u64, user: &[u32], groups: u32) {
 /// reads a shader's output at the label.
 const WRITE_BACK: u32 = 1 << 9;
 /// Submits `cb` with a label at its end, and `after` behind the label.
-fn send(cb: &[u32], after: &[u32]) -> (u64, u64, u32) {
-    let label = guest(&[0], "race completion");
+/// `flush`: the label is a WRITE_DATA behind a flush that writes the L2 back, not a RELEASE_MEM.
+/// `waited`: a command processor of ours has waited on that label before.
+fn send(cb: &[u32], after: &[u32], waited: bool, flush: bool) -> (u64, u64, u32) {
+    let label = if waited { rundispatch::title_memory(4096, "race completion").unwrap() } else { guest(&[0], "race completion") };
+    if waited {
+        cp::note_waited(label);
+    }
     let memory = rundispatch::guest(65536, "race command buffer").unwrap();
     // SAFETY: a fresh allocation, larger than any of these buffers.
     unsafe { std::ptr::copy_nonoverlapping(cb.as_ptr(), platform::guestspace::host(memory) as *mut u32, cb.len()) };
     let mut state = [memory, memory + 65536, memory + 4 * cb.len() as u64, memory + 65536, 0, 0, 0, 0];
-    assert_ne!(unsafe { agc::sceAgcCbReleaseMem(state.as_mut_ptr() as u64, 0x28, WRITE_BACK, 0, 0, label, 1, 1, 0, 0, 0, 0) }, 0);
+    if flush {
+        let mut end = Vec::new();
+        packet(&mut end, 0x46, &[0x407]); // CS_PARTIAL_FLUSH
+        packet(&mut end, 0x58, &[0, !0, 0xff, 0, 0, 10, 1 << 15]); // ACQUIRE_MEM, GL2_WB
+        packet(&mut end, 0x37, &[5 << 8 | 1 << 20, label as u32, (label >> 32) as u32, 1]);
+        // SAFETY: the same allocation, behind `cb`.
+        unsafe { std::ptr::copy_nonoverlapping(end.as_ptr(), platform::guestspace::host(state[2]) as *mut u32, end.len()) };
+        state[2] += 4 * end.len() as u64;
+    } else {
+        assert_ne!(unsafe { agc::sceAgcCbReleaseMem(state.as_mut_ptr() as u64, 0x28, WRITE_BACK, 0, 0, label, 1, 1, 0, 0, 0, 0) }, 0);
+    }
     // SAFETY: the same allocation, behind the label's packet.
     unsafe { std::ptr::copy_nonoverlapping(after.as_ptr(), platform::guestspace::host(state[2]) as *mut u32, after.len()) };
     let words = ((state[2] - memory) / 4) as u32 + after.len() as u32;
@@ -58,16 +73,16 @@ fn adder() -> u64 {
 /// `rounds` times: a dispatch adds to `sum`, a label follows, long work of the same batch comes
 /// behind the label. Returns the rounds whose sum was not there when the label was seen, and those
 /// whose sum had not come 2 s later either.
-fn run(program: u64, sum: u64, count: u64, rounds: u32) -> (u32, u32) {
+fn run(program: u64, (sum, bytes): (u64, u32), count: u64, rounds: u32, waited: bool, flush: bool) -> (u32, u32) {
     let (mut late, mut lost) = (0, 0);
     for _ in 0..rounds {
         let want = word(sum).wrapping_add(64);
         let (mut cb, mut after) = (Vec::new(), Vec::new());
-        dispatch(&mut cb, program, &rdna::conformance::raw_buffer(sum, 4), 1);
+        dispatch(&mut cb, program, &rdna::conformance::raw_buffer(sum, bytes), 1);
         for _ in 0..2 {
             dispatch(&mut after, program, &rdna::conformance::raw_buffer(count, 4), 4096);
         }
-        let label = send(&cb, &after);
+        let label = send(&cb, &after, waited, flush);
         enqueue(GFX, Vec::new(), Some(Ctl::Finish));
         // (Looked at without a pause: `wait_label` looks every 200 us and misses most late sums.)
         let since = Instant::now();
@@ -95,17 +110,17 @@ fn results_are_there_with_their_label() {
     unsafe { for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1"), ("DS_GPU_CHECKPOINTS", "1"), ("DS_FEED_GPU", "0")] { std::env::set_var(k, v); } }
     mem::reserve_guest_range().unwrap();
     assert!(crate::sections::on() && tune::set("par", 0));
-    let (program, sum, count) = (adder(), guest(&[0], "race sum"), guest(&[0], "race count"));
+    let (program, sum, count) = (adder(), (guest(&[0], "race sum"), 4), guest(&[0], "race count"));
     assert!(tune::set("label_merges", 0));
-    let off = run(program, sum, count, 100);
+    let off = run(program, sum, count, 100, false, false);
     assert_eq!(exec::LABELS_OPEN[2].load(Relaxed), 0, "switched off nothing is merged for a label");
     assert!(tune::set("label_merges", 1));
-    let on = run(program, sum, count, 100);
+    let on = run(program, sum, count, 100, false, false);
     let merged = exec::LABELS_OPEN[2].load(Relaxed);
     // Every merge refused, at the label and at the batch's close: whole copies take their place.
     let before = exec::MERGES_REFUSED.load(Relaxed);
     exec::REFUSE_MERGES.store(true, Relaxed);
-    let refused = run(program, sum, count, 20);
+    let refused = run(program, sum, count, 20, false, false);
     exec::REFUSE_MERGES.store(false, Relaxed);
     let refusals = exec::MERGES_REFUSED.load(Relaxed) - before;
     eprintln!("LABEL RACE (late, lost) of 100 rounds: off {off:?}, on {on:?}; of 20 with merges refused {refused:?}; {merged} labels merged first, {refusals} merges refused");
@@ -114,4 +129,34 @@ fn results_are_there_with_their_label() {
     assert_eq!(on, (0, 0), "every sum is there with its label");
     assert!(refusals >= 20, "each round's merge was refused");
     assert_eq!(refused, (0, 0), "refused merges lose nothing");
+    // The other kind of label, and both where our command processors wait on them as well (`tune
+    // fe2_cpw_waited`): 3 as before, 1 with the results, as the packets ask for.
+    let left = || exec::SCATTER_SITES[4].load(Relaxed);
+    let flushed = run(program, sum, count, 100, false, true);
+    eprintln!("LABEL RACE, WRITE_DATA behind a flush: {flushed:?}");
+    // (Memory of the runtime's own goes through working copies, a title's through the mirror, whose
+    // write-back this is about: the old way must show its fault there, or nothing was tested.)
+    let pages = (rundispatch::title_memory(65536, "race pages").unwrap(), 65536);
+    assert!(fe2::on() && fe2::in_span(pages.0, 65536), "the mirror holds it");
+    let mut now = Vec::new();
+    let mut faults = [0; 2];
+    for flush in [false, true] {
+        for buffer in [sum, pages] {
+            for level in [3, 1] {
+                assert!(tune::set("fe2_cpw_waited", level));
+                let start = left();
+                let r = run(program, buffer, count, 100, true, flush);
+                let skipped = left() - start;
+                eprintln!("LABEL RACE, command processors wait on it too, {}, {} bytes, fe2_cpw_waited {level}: {r:?}, {skipped} labels without their results", if flush { "WRITE_DATA" } else { "RELEASE_MEM" }, buffer.1);
+                if level == 1 {
+                    now.push((r, skipped));
+                } else if skipped >= 100 {
+                    faults[flush as usize] += r.0;
+                }
+            }
+        }
+    }
+    assert_eq!(flushed, (0, 0), "every result is there with its WRITE_DATA label");
+    assert_eq!(now, [((0, 0), 0); 4], "every result is there with its label, whoever else waits");
+    assert!(faults.iter().all(|&n| n > 0), "the old way shows its fault with both kinds of label: {faults:?}");
 }

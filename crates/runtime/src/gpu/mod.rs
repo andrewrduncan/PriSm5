@@ -4156,10 +4156,14 @@ pub mod tune {
     /// on (`cp::cp_waited`: GPU-to-GPU synchronization; those threads read
     /// GPU-written data on the CPU only once the writer's batch is done, its
     /// close's write-back included); labels no CP waits on keep theirs (a
-    /// title thread may poll them). Left open: a title thread polling a label
-    /// our CPs wait on too, and reading data before the batch completes.
-    pub fn fe2_cpw_waited() -> bool {
-        get(FE2_CPW_WAITED) != 0
+    /// title thread may poll them). Labels whose packet writes the L2 back keep
+    /// theirs too (`Exec::label_for_cpu`): the title asks for that where its CPU
+    /// reads the results, whoever else waits; so does a label behind an
+    /// ACQUIRE_MEM that writes the L2 back. 2: those behind an ACQUIRE_MEM go
+    /// without, 3: all do, as before 2027-01-01 (a title thread waiting on such
+    /// a label can read older data). 0: no label goes without. Live.
+    pub fn fe2_cpw_waited() -> u64 {
+        get(FE2_CPW_WAITED)
     }
 
     /// Diagnosis: ns of spin at each draw and dispatch of the executors

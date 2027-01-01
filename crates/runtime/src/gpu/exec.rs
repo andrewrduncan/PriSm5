@@ -21862,9 +21862,10 @@ pub struct Exec {
     job_unknown: Vec<u64>,
     job_reports: std::collections::VecDeque<(Vec<(u64, u64)>, String)>,
     since_draws: bool,
-    /// The end-of-pipe label about to be written is one the title's CPU may read results behind
-    /// (`tune label_merges`; `Cp::release_mem`).
-    pub(super) label_for_cpu: bool,
+    /// The label about to be written is one the title's CPU may read results behind (`tune
+    /// label_merges`, `fe2_cpw_waited`): 2 RELEASE_MEM's that writes the L2 back, 1 WRITE_DATA's
+    /// behind an ACQUIRE_MEM that did, 0 neither.
+    pub(super) label_for_cpu: u8,
     /// The batch's barrier segments so far (`seg_stamps`).
     segs: Vec<SegMark>,
     /// The record the next segment mark ends (a write-back's: `SegMark::wb`)
@@ -23707,7 +23708,7 @@ impl Exec {
                 job_unknown: Vec::new(),
                 job_reports: Default::default(),
                 since_draws: false,
-                label_for_cpu: false,
+                label_for_cpu: 0,
                 segs: Vec::new(),
                 seg_wb: 0,
                 wb_counted: 0,
@@ -31123,7 +31124,7 @@ impl Exec {
         // guest memory before the label does. It went there at the batch's close, behind the
         // label and all work recorded after it: a CPU that waits for the label and reads the
         // result found the old one, `label_race`, every round, 2026-12-31.)
-        if self.label_for_cpu && !self.resident.is_empty() {
+        if self.label_for_cpu != 0 && !self.resident.is_empty() {
             LABELS_OPEN[0].fetch_add(1, Ordering::Relaxed);
             LABELS_OPEN[1].fetch_add(self.resident.len() as u64, Ordering::Relaxed);
             if super::tune::label_merges() {
@@ -31175,11 +31176,13 @@ impl Exec {
         let mut after_scatter = false;
         if self.fe2_marked {
             // (A label our command processors wait on: GPU-to-GPU
-            // synchronization, `tune fe2_cpw_waited`.)
+            // synchronization, `tune fe2_cpw_waited`. Not one whose packet writes the L2 back:
+            // that is asked for so that the CPU can read the results behind it, and a title's
+            // thread may wait on the same label.)
             if waited {
                 SCATTER_SITES[3].fetch_add(1, Ordering::Relaxed);
             }
-            if super::tune::fe2_cpw_close() || (waited && super::tune::fe2_cpw_waited()) {
+            if super::tune::fe2_cpw_close() || (waited && super::tune::fe2_cpw_waited() > self.label_for_cpu as u64) {
                 SCATTER_SITES[4].fetch_add(1, Ordering::Relaxed);
                 if cpw_census_on() {
                     cpw_census_note(a, end_of_pipe, false, &self.name);
