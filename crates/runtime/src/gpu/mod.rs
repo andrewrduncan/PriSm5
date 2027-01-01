@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 358] = [
+    static ALL: [Tunable; 359] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -416,6 +416,7 @@ pub mod tune {
         Tunable { name: "sync_census", env: "DS_SYNC_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stock_holds", env: "DS_STOCK_HOLDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "unbind_words", env: "DS_UNBIND_WORDS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1885,6 +1886,17 @@ pub mod tune {
         get(ORDER_STAMPS)
     }
 
+    const HOLE_PIECES: usize = 358;
+
+    /// A buffer of at most this many MiB that goes on past a hole in the guest's mappings is
+    /// placed in front end 2's mirror with every mapped piece of it, and bound up to the end of the
+    /// last one (`exec::Exec::fe2_place`). 0: placed and bound up to the first hole; what lies
+    /// behind reads 0 and stores there are lost. Live.
+    #[inline]
+    pub fn hole_pieces() -> u64 {
+        get(HOLE_PIECES)
+    }
+
     const WHOLE_RUNS: usize = 327;
 
     /// Each thread remembers which ranges it found mapped without a hole (`exec::mapped_short`)
@@ -2494,6 +2506,7 @@ pub mod tune {
         assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
         assert_eq!(ALL[ORDER_STAMPS].name, "order_stamps");
         assert_eq!(ALL[WHOLE_RUNS].name, "whole_runs");
+        assert_eq!(ALL[HOLE_PIECES].name, "hole_pieces");
         assert_eq!(ALL[RAY_WALK].name, "ray_walk");
         assert_eq!(ALL[RING_STOCK].name, "ring_stock");
         assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
