@@ -2,7 +2,8 @@
 //! it stands and lets it go on, at once or after its rest.
 //!
 //! While a thread is held the watching thread takes none of the runtime's locks (`searchers` lets
-//! all go before its tick and its verdicts): one the held thread owned would never be given back.
+//! all go before its tick and its verdicts) and does not allocate (`Watch::note`, `arm`): a lock the
+//! held thread owned would never be given back.
 
 use crate::searchers::{AT, REST_NS, RESTING, SIZE, SLOT, SLOTS};
 use std::cell::RefCell;
@@ -42,6 +43,13 @@ thread_local! {
 }
 
 impl Hand {
+    fn forget(&mut self) {
+        if !self.thread.is_null() {
+            unsafe { CloseHandle(self.thread) };
+        }
+        (self.tid, self.thread) = (0, std::ptr::null_mut());
+    }
+
     fn release(&mut self, k: usize) {
         if self.until.take().is_some() {
             unsafe { ResumeThread(self.thread) };
@@ -50,11 +58,11 @@ impl Hand {
     }
 }
 
-/// Ends the rests that are over. (And those nearly over: the next looks then come together.)
+/// Ends the rests that are over.
 pub fn go_on(now: Instant) {
     HANDS.with_borrow_mut(|h| {
         for (k, h) in h.iter_mut().enumerate() {
-            if h.until.is_some_and(|t| t <= now + Duration::from_micros(30)) {
+            if h.until.is_some_and(|t| t <= now) {
                 h.release(k);
             }
         }
@@ -74,6 +82,8 @@ pub fn next_end(now: Instant) -> Option<Duration> {
 /// also where the title's threads want them all.)
 pub fn arm() -> bool {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    // (The first sleep makes the thread's timer and reads its switch: not while a thread is held.)
+    crate::thread::short_sleep(Duration::from_micros(1));
     true
 }
 
@@ -88,12 +98,8 @@ pub fn look(k: usize) -> bool {
     HANDS.with_borrow_mut(|h| {
         let h = &mut h[k];
         if h.tid != tid || h.thread.is_null() {
-            unsafe {
-                if !h.thread.is_null() {
-                    CloseHandle(h.thread);
-                }
-                h.thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, tid as u32);
-            }
+            h.forget();
+            h.thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, tid as u32) };
             h.tid = tid;
         }
         if h.thread.is_null() {
@@ -103,6 +109,8 @@ pub fn look(k: usize) -> bool {
         c.0.ContextFlags = CONTEXT_CONTROL_AMD64;
         // From here to its going on: no lock, no allocation.
         if unsafe { SuspendThread(h.thread) } == u32::MAX {
+            // (It ended. A later thread may get its number: that one needs a handle of its own.)
+            h.forget();
             return false;
         }
         let rip = if unsafe { GetThreadContext(h.thread, &mut c.0) } != 0 { c.0.Rip } else { 0 };
@@ -117,6 +125,11 @@ pub fn look(k: usize) -> bool {
         }
         true
     })
+}
+
+#[cfg(test)]
+pub fn cached(k: usize) -> bool {
+    HANDS.with_borrow(|h| !h[k].thread.is_null())
 }
 
 #[cfg(test)]

@@ -49,6 +49,8 @@ const LOOKS: usize = 10;
 const TICK: Duration = Duration::from_secs(2);
 const LEARN: Duration = Duration::from_millis(700);
 const LEARN_EVERY: Duration = Duration::from_millis(2);
+/// More looks than one learning can bring.
+const LOOKS_MOST: usize = SLOTS * (LEARN.as_micros() / LEARN_EVERY.as_micros() + 2) as usize;
 const AGAIN: Duration = Duration::from_micros(10);
 const SELDOM: Duration = Duration::from_millis(1);
 const LEAVE_ALONE: Duration = Duration::from_secs(30);
@@ -334,8 +336,21 @@ impl Watch {
                 SLOT[k].tid.store(tid, Ordering::Release);
                 self.due[k] = Some(now);
             }
-            self.looks.clear();
+            self.room();
             self.learning = Some(now + LEARN);
+        }
+    }
+
+    /// Room for all looks of one learning, made while no thread is held: `note` must not allocate
+    /// (on Windows a held thread might own the heap's lock).
+    fn room(&mut self) {
+        self.looks.clear();
+        self.looks.reserve_exact(LOOKS_MOST);
+    }
+
+    fn note(&mut self, k: usize, at: u64) {
+        if self.looks.len() < self.looks.capacity() {
+            self.looks.push((k, at));
         }
     }
 
@@ -474,7 +489,7 @@ impl Watch {
             match self.due[k] {
                 None => {
                     if !rests {
-                        self.looks.push((k, s.at.load(Ordering::Relaxed)));
+                        self.note(k, s.at.load(Ordering::Relaxed));
                     }
                     let rested = s.rested.load(Ordering::Relaxed);
                     let (last, before) = self.pause[k];
@@ -621,6 +636,21 @@ mod tests {
             young.kept(t0);
         }
         assert_eq!(young.gap, ASK_AGAIN_MOST);
+    }
+
+    /// Looks noted while another thread is held never make their list grow.
+    #[test]
+    fn noting_looks_never_allocates() {
+        let mut w = Watch::new();
+        w.note(0, 1);
+        assert!(w.looks.is_empty() && w.looks.capacity() == 0, "no room made: nothing noted");
+        w.room();
+        let (at, room) = (w.looks.as_ptr(), w.looks.capacity());
+        assert!(room >= SLOTS * 350);
+        (0..room + 1000).for_each(|n| w.note(n % SLOTS, n as u64));
+        assert_eq!((w.looks.as_ptr(), w.looks.capacity(), w.looks.len()), (at, room, room));
+        w.room();
+        assert_eq!((w.looks.as_ptr(), w.looks.capacity(), w.looks.len()), (at, room, 0));
     }
 
     #[test]
@@ -883,6 +913,8 @@ mod tests {
                 assert!(t0.elapsed() < Duration::from_secs(5), "the slot of a thread that ended under a look is lost");
             }
         }
+        #[cfg(windows)]
+        assert!(!looks::cached(k), "the handle of an ended thread is kept: its number may come again");
         // (It ended with a look under way: nobody else ends that one.)
         s.busy.store(true, Ordering::SeqCst);
         forget_ended();
