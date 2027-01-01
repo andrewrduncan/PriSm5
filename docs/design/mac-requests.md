@@ -38,7 +38,7 @@ The x86 build applies Demon's Souls' title fixes by patching code (`titlefix.rs`
 build applies the same fixes as translator hooks that call the same handlers by name. Ask: one
 table in the runtime, `name -> (handler, part to initialise)`, used by both, holding today's
 handlers plus three small forms the hooks need (on the `recomp` branch):
-`cullread::hold_hook` (the wait, then the hold), `titlefix::cmesh_unload_hook`, and
+`cullread::wait_hook` (the wait), `titlefix::cmesh_unload_hook`, and
 `gamestep::init` reachable from title start. PC cost: none (the x86 patcher keeps its own path
 or uses the same table).
 

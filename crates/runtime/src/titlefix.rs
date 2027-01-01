@@ -160,20 +160,19 @@ const FIXES: &[Fix] = &[
     // the FNV-1a loop's start), where a held spawn enable goes back (and with `DS_VG_DIAG` the
     // list is logged) ...
     // The job threads' reads of the culled index counts (`cmp dword ptr [r10+rbx*4], 0`,
-    // `cullread`): a read waits for the GPU work in flight that writes the counts, and a record
-    // read non-zero in the last two flips is not dropped on a 0 read between the GPU's clear of
-    // the counts and their refill (the intro's sky flashes, walls missing for a frame) ...
+    // `cullread`): a read waits for the GPU work in flight that writes the counts (the intro's
+    // sky flashes, walls missing for a frame) ...
     Fix {
-        name: "culling results read after the GPU's writes, held over their clear",
+        name: "culling results read after the GPU's writes",
         offset: 0xad91de,
         from: (5, 0x0731273bf58b8b71),
-        change: Change::Insert { at: 0, code: crate::cullread::hold_code },
+        change: Change::Insert { at: 0, code: crate::cullread::wait_code },
         kind: "title timing",
         why: "the CPU read the counts while the GPU's culling was still landing; a visible object then missed the depth pre-pass",
         only_with: Some("!DS_CULLREAD_DIAG"),
         tool_only: false,
     },
-    // ... or, with `DS_CULLREAD_DIAG`, a hook with the same hold and a log of the reads.
+    // ... or, with `DS_CULLREAD_DIAG`, a hook with the former hold and a log of the reads.
     Fix {
         name: "culling results read (diagnosis)",
         offset: 0xad91de,
