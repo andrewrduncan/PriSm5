@@ -29911,7 +29911,16 @@ mod promote_tests {
             for way in [hal::GuestImageUse::MovedOut, hal::GuestImageUse::Texture, hal::GuestImageUse::Moved] {
                 let before = im.map[&k].image;
                 let buried = super::super::exec::buried_images();
-                let new = im.swap_texture(k, way).unwrap();
+                // (The stock's first piece may still be on its way: a game leaves the texture where
+                // it is and asks again later, as here. That it comes is part of the test.)
+                let t0 = std::time::Instant::now();
+                let new = loop {
+                    match im.swap_texture(k, way) {
+                        Err(e) if e.contains("in stock now") && t0.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(1)),
+                        r => break r.unwrap(),
+                    }
+                };
+                println!("new memory ({}) after {} ms", if way == hal::GuestImageUse::MovedOut { "MovedOut" } else { "video" }, t0.elapsed().as_millis());
                 if way == hal::GuestImageUse::Moved && !slabbed {
                     assert!(new.is_none() && im.map[&k].image == before, "no slabs on this card: it stays");
                     continue;
