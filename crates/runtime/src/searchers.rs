@@ -87,15 +87,20 @@ struct Slot {
     /// It passed: it rests when caught in the place.
     rests: AtomicBool,
     rested: AtomicU64,
+    /// The last look found it in the place.
+    there: AtomicBool,
 }
 
 const SLOTS: usize = 64;
 static SLOT: [Slot; SLOTS] = [const {
-    Slot { tid: AtomicI32::new(0), busy: AtomicBool::new(false), sent: AtomicI32::new(0), at: AtomicU64::new(0), rests: AtomicBool::new(false), rested: AtomicU64::new(0) }
+    Slot { tid: AtomicI32::new(0), busy: AtomicBool::new(false), sent: AtomicI32::new(0), at: AtomicU64::new(0), rests: AtomicBool::new(false), rested: AtomicU64::new(0), there: AtomicBool::new(false) }
 }; SLOTS];
 /// The place's first byte (0: none).
 static AT: AtomicU64 = AtomicU64::new(0);
 static REST_NS: AtomicU64 = AtomicU64::new(0);
+/// `tune search_twice`: 0: one look in the place is enough for a rest; 1: the look before must have
+/// found the thread there too; 2: so for every rest anew.
+static TWICE: AtomicU64 = AtomicU64::new(0);
 /// The rests are on (not in a trial's part without them).
 static RESTING: AtomicBool = AtomicBool::new(false);
 
@@ -116,7 +121,14 @@ extern "C" fn on_look(_signal: i32, info: *mut libc::siginfo_t, context: *mut li
         let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
         s.at.store(rip, Ordering::Relaxed);
         let place = AT.load(Ordering::Acquire);
-        if place != 0 && RESTING.load(Ordering::Acquire) && rip.wrapping_sub(place) < PLACE && s.rests.load(Ordering::Acquire) {
+        let there = place != 0 && rip.wrapping_sub(place) < PLACE;
+        // (Who left the place since has found work, and runs on until a second look finds it there.)
+        let before = s.there.swap(there, Ordering::Relaxed);
+        let twice = TWICE.load(Ordering::Relaxed);
+        if there && (before || twice == 0) && RESTING.load(Ordering::Acquire) && s.rests.load(Ordering::Acquire) {
+            if twice > 1 {
+                s.there.store(false, Ordering::Relaxed);
+            }
             s.rested.fetch_add(1, Ordering::Relaxed);
             let mut t = libc::timespec { tv_sec: 0, tv_nsec: REST_NS.load(Ordering::Relaxed).min(5_000_000) as i64 };
             while t.tv_nsec > 0 && unsafe { libc::nanosleep(&t, &mut t) } != 0 && unsafe { *errno } == libc::EINTR {}
@@ -240,6 +252,7 @@ impl Watch {
 
     fn free(&mut self, k: usize) {
         SLOT[k].rests.store(false, Ordering::Release);
+        SLOT[k].there.store(false, Ordering::Relaxed);
         SLOT[k].tid.store(0, Ordering::Release);
         self.due[k] = None;
     }
@@ -477,6 +490,7 @@ pub fn start() {
             }
             armed = true;
             REST_NS.store(rest * 1000, Ordering::Relaxed);
+            TWICE.store(crate::gpu::tune::search_twice(), Ordering::Relaxed);
             std::thread::sleep(w.step(&mut ticked));
         }
     };
@@ -756,6 +770,18 @@ mod tests {
         AT.store(0, Ordering::SeqCst);
         once();
         assert_eq!(s.rested.load(Ordering::SeqCst), 1, "no place: no rest");
+        // (`tune search_twice`: the look before must have found it there as well.)
+        AT.store(at - PLACE / 2, Ordering::SeqCst);
+        for (twice, rests) in [(1, [1, 2, 3, 4]), (2, [4, 5, 5, 6])] {
+            TWICE.store(twice, Ordering::SeqCst);
+            s.there.store(false, Ordering::SeqCst);
+            for n in rests {
+                once();
+                assert_eq!(s.rested.load(Ordering::SeqCst), n, "twice {twice}");
+            }
+        }
+        TWICE.store(0, Ordering::SeqCst);
+        AT.store(0, Ordering::SeqCst);
         // Slots given up with a look under way are free again once it ended (as `Watch::stop`).
         for _ in 0..500 {
             s.tid.store(TID.load(Ordering::SeqCst), Ordering::SeqCst);

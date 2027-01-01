@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 361] = [
+    static ALL: [Tunable; 362] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -421,6 +421,7 @@ pub mod tune {
         Tunable { name: "abs_wait_clock", env: "DS_ABS_WAIT_CLOCK", default: 1, value: AtomicU64::new(UNSET) },
         // A thread that only asks with waits of zero, over and over, waits this long (us; 0: never).
         Tunable { name: "spin_wait", env: "DS_SPIN_WAIT", default: 200, value: AtomicU64::new(UNSET) },
+        Tunable { name: "search_twice", env: "DS_SEARCH_TWICE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2009,6 +2010,7 @@ pub mod tune {
     const SEARCH_REST: usize = 358;
     const ABS_WAIT_CLOCK: usize = 359;
     const SPIN_WAIT: usize = 360;
+    const SEARCH_TWICE: usize = 361;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
     /// for it first. Live.
@@ -2535,6 +2537,7 @@ pub mod tune {
         assert_eq!(ALL[SEARCH_REST].name, "search_rest");
         assert_eq!(ALL[ABS_WAIT_CLOCK].name, "abs_wait_clock");
         assert_eq!(ALL[SPIN_WAIT].name, "spin_wait");
+        assert_eq!(ALL[SEARCH_TWICE].name, "search_twice");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -3619,6 +3622,13 @@ pub mod tune {
     #[inline]
     pub fn job_idle() -> u64 {
         get(JOB_IDLE)
+    }
+
+    /// How many looks in a row must find a searching thread in the place (`searchers::TWICE`).
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub fn search_twice() -> u64 {
+        get(SEARCH_TWICE)
     }
 
     /// Microseconds a thread waits that only asks with waits of zero, over and over.
