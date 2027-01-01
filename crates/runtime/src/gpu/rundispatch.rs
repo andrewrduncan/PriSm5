@@ -1907,3 +1907,6 @@ mod tests {
 #[cfg(all(test, gpu_vulkan, target_os = "linux"))]
 #[path = "open_buffer_extent_test.rs"]
 mod open_buffer_extent_test;
+#[cfg(all(test, gpu_vulkan))]
+#[path = "hole_pieces_test.rs"]
+mod hole_pieces_test;
