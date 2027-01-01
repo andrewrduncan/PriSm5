@@ -19,6 +19,7 @@ pub mod cp;
 pub mod front;
 pub mod ircheck;
 pub mod labelhold;
+pub mod linearback;
 pub mod pace;
 pub mod shaderpause;
 pub mod buildfirst;
@@ -2133,7 +2134,8 @@ pub mod tune {
 
     const LINEAR_KIN: usize = 363;
     /// Linear images go back to guest memory after every store of a program once seen storing to
-    /// memory the CPU writes too, whatever their address (`CpuSide::stored`). 0: each image's own
+    /// memory the CPU writes too, whatever their address (`CpuSide::stored`), without what the CPU writes
+    /// there meanwhile (`linearback`). 0: each image's own
     /// memory has to show it. Live.
     #[inline]
     pub fn linear_kin() -> bool {

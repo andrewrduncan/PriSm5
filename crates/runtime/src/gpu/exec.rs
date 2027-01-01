@@ -6318,7 +6318,18 @@ static CPU_SIDE: Mutex<Option<CpuSide>> = Mutex::new(None);
 /// Beside it the memory where one was seen, as ranges [from, to) in order that neither overlap nor
 /// touch: every store asks for it. Last the programs that stored to such memory.
 #[derive(Default)]
-struct CpuSide(HashMap<(u64, u64), Option<u32>>, Vec<(u64, u64)>, HashSet<u64>);
+pub(super) struct CpuSide(HashMap<(u64, u64), Option<u32>>, Vec<(u64, u64)>, HashSet<u64>);
+
+/// What `CpuSide::stored` says of a store.
+pub(super) enum Goes {
+    /// Not written back.
+    Not,
+    /// Copied into guest memory by the card.
+    Back,
+    /// Known by its program alone: carried over at the batch's completion, without what the CPU
+    /// writes from now on (`linearback`).
+    Merged(super::linearback::Watch),
+}
 
 impl CpuSide {
     /// Whether a CPU write was seen to an image's memory that shares bytes with [a, a+n).
@@ -6350,12 +6361,17 @@ impl CpuSide {
     /// every address. A title with several depth pyramids in turn, or another one after a change of
     /// its render size, prepares one of them alone: the others went back once, and the CPU culled by
     /// that one old frame from then on (the far mountains of an open world gone or full of holes).
-    fn stored(&mut self, a: u64, n: u64, by_memory: bool, by: u64, kin: bool) -> (bool, bool) {
+    /// Such a store is merged (`Goes::Merged`): the CPU may use that memory for something else.
+    /// (`by`: every program of the batch that stored to the image.)
+    pub(super) fn stored(&mut self, a: u64, n: u64, by_memory: bool, by: &[u64], kin: bool) -> (Goes, bool) {
+        // (Before the marks are taken: a write in between is one the merge must leave.)
+        let known = kin && by.iter().any(|p| self.2.contains(p)) && matches!(self.0.get(&(a, n)), Some(Some(_)));
+        let watch = if known { super::linearback::Watch::new(a, n) } else { None };
         let (keep, found) = self.stored_there(a, n, by_memory);
         if kin && (found || keep && (self.0.get(&(a, n)) == Some(&None) || by_memory && self.seen(a, n))) {
-            self.2.insert(by);
+            self.2.extend(by);
         }
-        (keep || kin && self.2.contains(&by), found)
+        (if keep { Goes::Back } else { watch.map_or(Goes::Not, Goes::Merged) }, found)
     }
 
     /// `stored` by the image's own memory alone.
@@ -6431,32 +6447,21 @@ fn a_linear_image_of_another_size_keeps_what_its_memory_is_for() {
     assert!(c.0[&(a + n, 0x3000)].is_some());
 }
 
-/// A program seen storing to memory the CPU prepares has its other linear images written back every
-/// time as well, wherever they lie; another program's, or with the switch off, only the first time.
+/// What was seen of an image's memory is learned for every program that stored to it in the batch,
+/// not from a first store alone, and not with the switch off. (That another image of such a program
+/// goes back: `linearback`'s test, on guest memory.)
 #[test]
-fn a_linear_image_goes_back_when_its_program_stores_for_the_cpu() {
-    // (No guest memory there, so the second store of an unwritten image is made by hand: a region
-    // that heard of no write answers `false`, here an image of a program never seen.)
-    let (a, b, n) = (0x7a50_0000, 0x7a60_0000, 8192);
-    let (pyramid, other) = (0x80_0004_1d60, 0x80_0003_9b70);
-    let mut c = CpuSide::default();
-    assert_eq!(c.stored(a, n, true, pyramid, true), (true, false), "the first store goes back");
-    assert!(c.2.is_empty(), "a first store alone says nothing of the program");
-    super::track::cpu_pages(&[a + 4096], None);
-    assert_eq!(c.stored(a, n, true, pyramid, true), (true, true), "the CPU wrote there");
-    assert!(c.2.contains(&pyramid) && !c.2.contains(&other));
-    for i in 0..3 {
-        assert_eq!(c.stored(b, n, true, pyramid, true).0, true, "store {i} of the same program elsewhere");
+fn a_linear_image_the_cpu_writes_tells_its_programs() {
+    let (a, n) = (0x7a50_0000, 8192);
+    let by = [0x80_0003_9b70, 0x80_0004_1d60];
+    for kin in [true, false] {
+        let mut c = CpuSide::default();
+        assert!(matches!(c.stored(a, n, true, &by, kin), (Goes::Back, false)));
+        assert!(c.2.is_empty());
+        super::track::cpu_pages(&[a + 4096], None);
+        assert!(matches!(c.stored(a, n, true, &by, kin), (Goes::Back, true)));
+        assert_eq!(c.2.len(), if kin { 2 } else { 0 });
     }
-    // Another program storing into the same memory is the CPU's too, by the memory.
-    assert!(c.stored(a + 4096, 4096, true, other, true).0);
-    assert!(c.2.contains(&other));
-    // Off: nothing is learned.
-    let mut c = CpuSide::default();
-    c.stored(a, n, true, pyramid, false);
-    super::track::cpu_pages(&[a + 4096], None);
-    assert_eq!(c.stored(a, n, true, pyramid, false), (true, true));
-    assert!(c.2.is_empty());
 }
 
 /// The ranges answer as a walk over every image seen does, and stay in order and apart.
@@ -21996,8 +22001,10 @@ pub struct Exec {
     owned: Vec<(u64, u64)>,
     /// Linear images the batch's dispatches store to: copied back to guest memory at its end
     /// (`linear_write_back`).
-    /// (With the program that stored.)
-    linear_written: Vec<(u64, super::images::LinearStore)>,
+    /// (With the programs that stored.)
+    linear_written: Vec<(Vec<u64>, super::images::LinearStore)>,
+    /// The batch's linear images carried over at its completion (`linearback`).
+    linear_back: Option<super::linearback::Back>,
     /// Lazy mirror mode: the batch's ownership of its written ranges (made
     /// no-access before it is handed over: `resident::own_begin`).
     mm_own: Option<std::sync::Arc<super::resident::Owned>>,
@@ -23190,6 +23197,8 @@ struct Closed {
     slot: usize,
     /// Its write-backs without an import (`Exec::fallback`), stored at its completion.
     fallback: Option<super::fe2::Fallback>,
+    /// `Exec::linear_back` of the batch, stored after those.
+    linear_back: Option<super::linearback::Back>,
     /// `Exec::table_read` of the batch.
     table_read: bool,
     pre: Option<hal::CmdBuffer>,
@@ -23808,6 +23817,7 @@ impl Exec {
                 census_kind: 0,
                 owned: Vec::new(),
                 linear_written: Vec::new(),
+                linear_back: None,
                 mm_own: None,
                 extra_used: 0,
                 mm_copy: Vec::new(),
@@ -24460,7 +24470,8 @@ impl Exec {
                 o[OP_FILLS] != 0,
                 o[OP_FAST_CLEARS] != 0,
                 o[OP_WRITE_BACK_BYTES] != 0,
-                !self.actions.is_empty() || self.fallback.is_some(),
+                // (A linear image written back may be the CPU's to store at the completion.)
+                !self.actions.is_empty() || self.fallback.is_some() || super::tune::linear_kin() && !self.linear_written.is_empty(),
                 !self.pending_promises.is_empty(),
                 !self.mm_cp.is_empty() || !self.owned.is_empty(),
                 self.held || self.past || seg_stamps(),
@@ -24560,7 +24571,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), table_read: self.table_read.take().is_some(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), linear_back: self.linear_back.take(), table_read: self.table_read.take().is_some(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -24624,13 +24635,16 @@ impl Exec {
         let mut actions = actions;
         // (Front end 2's written ranges without an import: the CPU stores their write-back first,
         // before the batch's CP effects, and the batch counts as one with CPU effects.)
+        // (Linear images carried over: no later batch waits for them, so they do not count as the
+        // batch's CPU effects; before those and after the fallback's stores.)
+        let back = self.linear_back.take().map(|b| actions.insert(0, Box::new(move || b.store()))).is_some();
         let fb_id = self.fallback.take().map(|f| {
             let id = f.id();
             actions.insert(0, Box::new(move || super::fe2::store_fallback(f)));
             id
         });
-        let from_cpu = writes_from_cpu(actions.len() - fb_id.is_some() as usize, raises, fb_id.is_some());
-        let has_actions = has_actions || fb_id.is_some();
+        let from_cpu = writes_from_cpu(actions.len() - fb_id.is_some() as usize - back as usize, raises, fb_id.is_some());
+        let has_actions = has_actions || fb_id.is_some() || back;
         if pre_on_c && !self.fe2_up.is_empty() {
             let (up, gens) = (self.fe2_up.clone(), self.fe2_gens.clone());
             actions.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
@@ -25343,6 +25357,7 @@ impl Exec {
     fn linear_write_back(&mut self) {
         use super::resident as res;
         let mut stores = std::mem::take(&mut self.linear_written);
+        let mut merged = Vec::new();
         // Only images whose memory the CPU wrote (a title preparing what it will read back, as
         // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
         // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
@@ -25352,29 +25367,37 @@ impl Exec {
                 return true;
             }
             LINEAR_ASKED.fetch_add(1, Ordering::Relaxed);
-            let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes, super::tune::linear_memory(), *by, super::tune::linear_kin());
+            let (goes, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes, super::tune::linear_memory(), by, super::tune::linear_kin());
             if found {
                 crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory; written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
             }
-            keep
+            match goes {
+                Goes::Back => true,
+                Goes::Not => false,
+                Goes::Merged(watch) => {
+                    merged.push((*ls, watch));
+                    false
+                }
+            }
         });
-        if stores.is_empty() {
+        if stores.is_empty() && merged.is_empty() {
             return;
         }
         let cmd = self.cmd();
         global_barrier(cmd);
         let mirror = if res::mirror_mode() { res::mirror() } else { None };
         static SPLIT: AtomicU64 = AtomicU64::new(0);
+        let copy = |ls: &super::images::LinearStore, off: u64| hal::BufferImageCopy {
+            buffer_offset: off,
+            buffer_row_length: ls.pitch,
+            buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: ls.level, base_array_layer: ls.layer, layer_count: 1 },
+            image_offset: hal::Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: hal::Extent3D { width: ls.width, height: ls.height, depth: 1 },
+        };
         for (_, ls) in stores {
             let a = ls.base + ls.offset;
-            let region = |off: u64| hal::BufferImageCopy {
-                buffer_offset: off,
-                buffer_row_length: ls.pitch,
-                buffer_image_height: 0,
-                image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: ls.level, base_array_layer: ls.layer, layer_count: 1 },
-                image_offset: hal::Offset3D { x: 0, y: 0, z: 0 },
-                image_extent: hal::Extent3D { width: ls.width, height: ls.height, depth: 1 },
-            };
+            let region = |off: u64| copy(&ls, off);
             let pieces = guest_pieces(a, ls.bytes);
             let [(dst, dst_off, _, len)] = pieces[..] else {
                 if SPLIT.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -25401,6 +25424,30 @@ impl Exec {
             super::precache::invalidate_gpu(a, ls.bytes);
             LINEAR_WRITE_BACKS[0].fetch_add(1, Ordering::Relaxed);
             LINEAR_WRITE_BACKS[1].fetch_add(ls.bytes, Ordering::Relaxed);
+        }
+        // Known by their program alone: into memory of ours, and at the batch's completion to the
+        // guest's (`linearback`). The mirror has them now, for the card's later readers.
+        let images: HashMap<u64, super::images::LinearStore> = merged.iter().map(|(ls, _)| (ls.base + ls.offset, *ls)).collect();
+        let levels = merged.into_iter().map(|(ls, watch)| {
+            let at = ls.base + ls.offset;
+            // (`bytes` is whole rows but the last's end: `images::linear_store`.)
+            let texel = ls.bytes / (ls.pitch as u64 * (ls.height as u64 - 1) + ls.width as u64);
+            let mirrored = mirror.is_some() && res::holds_range(at, ls.bytes) && res::back(at, ls.bytes).is_ok();
+            super::linearback::Level { at, bytes: ls.bytes, row: ls.width as u64 * texel, pitch: ls.pitch as u64 * texel, mirrored, watch }
+        });
+        if let Some((back, buf)) = super::linearback::Back::new(levels.collect()) {
+            for (a, off, mirrored) in back.places() {
+                let Some(ls) = images.get(&a) else { continue };
+                hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, buf, &[copy(ls, off)]);
+                super::zk::clear(cmd, a, ls.bytes);
+                if let (true, Some((mbuf, _))) = (mirrored, mirror) {
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, mbuf, &[copy(ls, res::mirror_at(a))]);
+                    super::precache::invalidate_gpu(a, ls.bytes);
+                }
+            }
+            self.linear_back = Some(back);
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
         }
         global_barrier(cmd);
         self.barrier_wanted = false;
@@ -33327,6 +33374,9 @@ impl Exec {
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             let mut acts: Vec<Action> = b.eager_action.into_iter().collect();
             // (Its write-backs without an import: stored first, `fe2::store_fallback`.)
+            if let Some(back) = b.linear_back {
+                acts.insert(0, Box::new(move || back.store()));
+            }
             let fb_id = b.fallback.map(|f| {
                 let id = f.id();
                 acts.insert(0, Box::new(move || super::fe2::store_fallback(f)));
@@ -36847,8 +36897,10 @@ impl Exec {
             self.since_unknown |= unknown;
         }
         for ls in &bound.linear_stores {
-            if !self.linear_written.iter().any(|(_, x)| x.image == ls.image && x.level == ls.level && x.layer == ls.layer) {
-                self.linear_written.push((p.addr, *ls));
+            match self.linear_written.iter_mut().find(|(_, x)| x.image == ls.image && x.level == ls.level && x.layer == ls.layer) {
+                Some((by, _)) if by.contains(&p.addr) => {}
+                Some((by, _)) => by.push(p.addr),
+                None => self.linear_written.push((vec![p.addr], *ls)),
             }
         }
         // Arguments draws read on the GPU since the last barrier, which this
@@ -37645,7 +37697,7 @@ fn linear_line() -> String {
     }
     let (images, ranges, programs) = CPU_SIDE.lock().as_ref().map_or((0, 0, 0), |c| (c.0.len(), c.1.len(), c.2.len()));
     let [copies, bytes] = [0, 1].map(|i| LINEAR_WRITE_BACKS[i].load(Ordering::Relaxed));
-    format!("    linear images stored to: {asked} asked for the CPU's writes ({images} levels known, {ranges} ranges of memory the CPU writes, {programs} programs storing for it); {copies} written back ({} MiB)\n", bytes >> 20)
+    format!("    linear images stored to: {asked} asked for the CPU's writes ({images} levels known, {ranges} ranges of memory the CPU writes, {programs} programs storing for it); {copies} written back ({} MiB)\n{}", bytes >> 20, super::linearback::line())
 }
 
 /// Status part: `WRITE_MERGES` ("" with none).
