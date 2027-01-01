@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 359] = [
+    static ALL: [Tunable; 360] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -417,6 +417,7 @@ pub mod tune {
         Tunable { name: "stock_holds", env: "DS_STOCK_HOLDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "unbind_words", env: "DS_UNBIND_WORDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "page_sums", env: "DS_PAGE_SUMS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reset_twins", env: "DS_RESET_TWINS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2009,6 +2010,14 @@ pub mod tune {
         get(PAGE_SUMS) != 0
     }
 
+    const RESET_TWINS: usize = 359;
+    /// A fast clear of a metadata block two images share reaches both when their formats differ in
+    /// sRGB only (`Images::meta_reach`). 0: only images of exactly one format. Live.
+    #[inline]
+    pub fn reset_twins() -> bool {
+        get(RESET_TWINS) != 0
+    }
+
     const STOCK_HOLDS: usize = 356;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
@@ -2530,6 +2539,7 @@ pub mod tune {
         assert_eq!(ALL[SYNC_CENSUS].default, 0);
         assert_eq!(ALL[STOCK_HOLDS].name, "stock_holds");
         assert_eq!(ALL[PAGE_SUMS].name, "page_sums");
+        assert_eq!(ALL[RESET_TWINS].name, "reset_twins");
         assert_eq!(ALL[351].name, "table_memo");
         assert_eq!(ALL[352].name, "depth_looks");
         assert_eq!(ALL[UNBIND_WORDS].name, "unbind_words");

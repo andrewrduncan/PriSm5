@@ -7437,6 +7437,9 @@ static LEFT_SIZES: Mutex<Vec<(u32, u32, u64)>> = Mutex::new(Vec::new());
 /// Frames within which an image sharing a reached metadata address must have been used to take
 /// the write too (`Images::meta_reach`; issue #6's pair is used every frame).
 const META_SHARE_RECENT: u64 = 4;
+/// Fast clears passed on to an image that differs from the block's other one in sRGB only
+/// (`tune reset_twins`).
+static RESET_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const LEFT_SETTLE: u64 = 300;
 const LEFT_PULSE: u64 = 30;
 const LEFT_RECENT: u64 = 60;
@@ -20600,7 +20603,11 @@ impl Images {
             let mut more = Vec::new();
             // (`out` holds each address once.)
             for (m2, holder, k2) in out.iter().filter(|o| o.0 != 0).flat_map(|o| self.meta_now.at(o.0).iter().map(|&k2| (o.0, o.1, k2))) {
-                if holder.format != k2.format || out.iter().any(|o| o.1 == k2) {
+                // (An sRGB and a plain view of one memory are one kind: the fill's words mean the same
+                // in both. A mask stored to as R8 sRGB and a plain R8 target shared a block: only the
+                // target was cleared, and the mask, multiplied every frame, went dark for good.)
+                let twins = holder.format != k2.format && unorm_of(holder.format) == unorm_of(k2.format);
+                if holder.format != k2.format && !(twins && super::tune::reset_twins()) || out.iter().any(|o| o.1 == k2) {
                     continue;
                 }
                 let Some(img) = self.map.get(&k2) else { continue };
@@ -20614,7 +20621,12 @@ impl Images {
                             more.push((m2, k2, mask));
                         }
                     }
-                    None if m2 >= b && m2 < e && (!fill || m2 + 4 <= e) => more.push((m2, k2, 0)),
+                    None if m2 >= b && m2 < e && (!fill || m2 + 4 <= e) => {
+                        if twins && fill && RESET_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                            crate::info!("images: the fill of metadata {m2:#x} clears {:#x} ({:?} {}x{}) too, not only {:#x} ({:?})", k2.base, k2.format, k2.width, k2.height, holder.base, holder.format);
+                        }
+                        more.push((m2, k2, 0))
+                    }
                     None => {}
                 }
             }
@@ -30524,6 +30536,48 @@ mod refresh_completion_tests {
         let job = RefreshJob { key, image, t, region, range: (base, 4096), parts: Some(vec![(base, 1)]),
             all: false, cause: 3, remap: None, wait, first: false, keep: vec![], large: false };
         (im, job)
+    }
+
+    /// A block shared by an R8 sRGB mask and a plain R8 target of the same size: a fill clears both,
+    /// whichever holds the block; with `reset_twins` 0, and for another kind of format, the holder only.
+    /// (Empty handles: metadata alone, no GPU.)
+    #[test]
+    fn a_fill_clears_the_srgb_twin_of_its_blocks_image() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = super::super::FRAMES.load(Relaxed);
+        let meta = 0x69_0080_0000u64;
+        let image = |key| Image {
+            key, image: hal::Image::default(), views: Default::default(), gpu_written: true,
+            source: None, hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false,
+            block_gen: 0, gpu_parts: vec![], part_gens: Vec::new(), layer_gens: None,
+            mip_gens: vec![], span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+            writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 0,
+            used: UseStamp::new(now),
+        };
+        let mask = ImageKey { base: 0x69_0000_0000, format: hal::Format::R8_SRGB, width: 3328, height: 1872,
+            layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+        for (format, on, both) in [
+            (hal::Format::R8_UNORM, 1, true),
+            (hal::Format::R8_UNORM, 0, false),
+            (hal::Format::R8_SRGB, 0, true),
+            (hal::Format::R8_UINT, 1, false),
+            (hal::Format::R16_SFLOAT, 1, false),
+        ] {
+            let target = ImageKey { base: 0x69_0100_0000, format, ..mask };
+            for (holder, other) in [(target, mask), (mask, target)] {
+                assert!(super::super::tune::set("reset_twins", on));
+                let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+                for k in [holder, other] {
+                    im.map_insert(k, image(k));
+                    im.meta_now.insert(k, (meta, now));
+                }
+                im.meta_of.insert(meta, (holder, [0, 0]));
+                im.note_meta_fill(meta, 0x8000, 0x8080_8080);
+                assert_eq!(im.pending_clears.get(&holder).map(|c| c.1), Some(Some(0x8080_8080)), "{format:?}: the block's image");
+                assert_eq!(im.pending_clears.contains_key(&other), both, "{format:?} with reset_twins {on}: the other image");
+            }
+        }
+        assert!(super::super::tune::set("reset_twins", 1));
     }
 
     /// An applied depth clear goes to the surface's next size, but not once the old image was drawn
