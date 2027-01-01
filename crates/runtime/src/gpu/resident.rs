@@ -4101,6 +4101,20 @@ fn take_back_holes(m: &Mirror, drain: u32, max: u32) -> Result<(), String> {
 /// Why `back_in` refuses a range with pages of a hole while the mapping table is held.
 const MAPPINGS_HELD: &str = "a hole's pages, and the guest's mappings are held";
 
+/// Why one look of `back_in`'s is not enough: the guest's mappings changed since, or the first hole
+/// was noted, before which none is taken.
+const MAPPINGS_OLD: &str = "a hole's pages, and the guest's mappings changed";
+
+/// Called once by the next placement, between its look at the guest's mappings and the lock.
+#[cfg(test)]
+pub static AFTER_ASKING: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> = parking_lot::Mutex::new(None);
+
+/// `HOLES_NOTED`.
+#[cfg(test)]
+pub fn holes_noted() -> bool {
+    HOLES_NOTED.load(Ordering::Acquire)
+}
+
 /// The next claim of a page fails (`take_page`).
 #[cfg(test)]
 pub static FAIL_A_CLAIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4356,6 +4370,18 @@ pub fn back_ahead_line() -> String {
 }
 
 fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), String> {
+    for _ in 0..3 {
+        match back_in_told(m, base, len, count) {
+            // (What was claimed stays so; the rest is judged by the mappings as they are now.)
+            Err(e) if e == MAPPINGS_OLD => {}
+            r => return r,
+        }
+    }
+    back_in_told(m, base, len, count)
+}
+
+/// `back_in` with one look at the guest's mappings.
+fn back_in_told(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), String> {
     if !placed_range(base, len) {
         return Err(format!("{base:#x}+{len:#x} is outside the mirror"));
     }
@@ -4402,7 +4428,15 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     // whose holders must not wait for the mappings'.)
     let helper = IN_AHEAD.with(|f| f.get());
     let asked = !helper && HOLES_NOTED.load(Ordering::Acquire);
+    let maps = crate::mem::MAP_GEN.load(Ordering::SeqCst);
     let title_has: Option<Vec<(u64, u64)>> = if asked { super::holes::mapped_runs_now(guest_at(first * m.page), (last + 1 - first) * m.page) } else { None };
+    #[cfg(test)]
+    {
+        let then = AFTER_ASKING.lock().take();
+        if let Some(f) = then {
+            f();
+        }
+    }
     let gone = |p: u64| {
         let a = guest_at(first * m.page) + (p - first) * m.page;
         title_has.as_ref().is_some_and(|runs| !runs.iter().any(|&(x, e)| x < a + m.page && a < e))
@@ -4413,10 +4447,26 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     };
     // A page of the range that stays without memory: a hole's, and the title has nothing there.
     let left = |g: &Backing, p: u64| noted(g, p) && gone(p);
+    // Whether noted pages of the range may be judged by `title_has`; asked at every hold of the lock.
+    // The first hole of all may be noted between that look and the lock (CODEX-MW4's reading of
+    // ee758ca8), and the title may give up there what it had when asked, also while the lock is
+    // given up below; whoever notes that hole has seen it gone, so the number has moved.
+    let told = |g: &Backing| -> Result<(), String> {
+        if !(first..=last).any(|p| noted(g, p)) {
+            return Ok(());
+        }
+        if helper {
+            return Err(KEPT_EMPTY.into());
+        }
+        if !asked || crate::mem::MAP_GEN.load(Ordering::SeqCst) != maps {
+            return Err(MAPPINGS_OLD.into());
+        }
+        // (Not known whether the title has them again: this placement goes another way.)
+        if title_has.is_none() { Err(MAPPINGS_HELD.into()) } else { Ok(()) }
+    };
     let mut g = m.blocks.lock();
-    // (Not known whether the title has them again: this placement goes another way.)
-    if asked && title_has.is_none() && (first..=last).any(|p| noted(&g, p)) {
-        return Err(MAPPINGS_HELD.into());
+    if !helper {
+        told(&g)?;
     }
     restore_draining(&mut g, m, first / 64, last / 64);
     if !g.leaving.is_empty() {
@@ -4445,9 +4495,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     let (mut alloc_ns, mut binds_here, mut pages_here, mut bind_ns) = (0u64, 0u64, 0u64, 0u64);
     let mut claim = |g: &mut Backing, a: u64, b: u64| -> Result<(), String> {
         // (The helper's job reaches into a hole that is to stay empty: queued before it was one.)
-        if helper && (first..=last).any(|p| g.empty[(p / 64) as usize] & (1u64 << (p % 64)) != 0) {
-            return Err(KEPT_EMPTY.into());
-        }
+        told(g)?;
         for p in a..=b {
             let (w, bit) = ((p / 64) as usize, 1u64 << (p % 64));
             if g.claimed[w] & bit != 0 {
@@ -4498,7 +4546,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         }
     };
     let refused = |g: &Backing, e: String| {
-        if e == KEPT_EMPTY {
+        if e == KEPT_EMPTY || e == MAPPINGS_OLD || e == MAPPINGS_HELD {
             return e;
         }
         let without = (first..=last).filter(|&p| g.claimed[(p / 64) as usize] & (1u64 << (p % 64)) == 0).count() as u64;
