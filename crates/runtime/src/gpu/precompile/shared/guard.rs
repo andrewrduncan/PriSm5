@@ -268,6 +268,15 @@ mod tests {
         });
         rx.recv().unwrap();
         match how.as_str() {
+            "quit after compact"=>{
+                let p=path.join("built-ahead.txt");
+                let mut f=std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+                f.write_all(&vec![b'#';(16<<20)+1]).unwrap();f.write_all(b"\n").unwrap();drop(f);
+                // A normal journal append compacts it while the worker's entry is live.
+                crate::gpu::before_play::note_entry(0xDEAD,crate::gpu::before_play::EntryState::Done,true).unwrap();
+                assert!(std::fs::metadata(p).unwrap().len()<16<<20);
+                crate::platform::signals::end_compiles(0);unsafe{libc::_exit(0)}
+            }
             "quit"=>{crate::platform::signals::end_compiles(0);unsafe{libc::_exit(0)}}
             "term"=>unsafe{libc::raise(libc::SIGTERM);}
             "kill"=>unsafe{libc::raise(libc::SIGKILL);}
@@ -325,6 +334,18 @@ mod tests {
         let journal=std::fs::read_to_string(t.0.join("built-ahead.txt")).unwrap();
         eprintln!("review journal after quit then worker fault:\n{journal}");
         assert_eq!(session("asks"),Some(11),"worker really failed after quit; it must remain quarantined");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn review_orderly_end_after_compaction_is_retryable() {
+        let t=Temp::new();
+        let session=|how:&str|std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::precompile::shared::guard::tests::session_child","--test-threads=1"])
+            .env("PRISM_UNLISTED_STORE",&t.0).env("PRISM_SESSION_ENDS",how).output().unwrap().status.code();
+        assert_eq!(session("quit after compact"),Some(0));
+        let journal=std::fs::read_to_string(t.0.join("built-ahead.txt")).unwrap();
+        eprintln!("review journal after compact then quit:\n{journal}");
+        assert_eq!(session("asks"),Some(10),"orderly quit after compaction must not quarantine the live worker");
     }
     #[test]
     fn child_dies_inside_guarded_entry() {
