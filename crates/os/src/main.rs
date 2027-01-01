@@ -23,11 +23,14 @@
 mod app;
 mod cli;
 mod config;
+mod console;
 mod controller_ui;
+mod folders_ui;
 mod jobs;
 mod launch;
 mod library;
 mod menu;
+mod optimize;
 mod pad;
 mod pages;
 mod single;
@@ -45,7 +48,7 @@ fn usage() -> std::process::ExitCode {
     eprintln!(
         "usage: prism5-os [--windowed] [--games <folder>] [--list [folder]] [--shot <file.png> [--shot-after <s>] [--select <n>] [--screen <name>] [--size <w>x<h>]] [--version]\n       \
          prism5-os --check <game> | --convert <game> [--out <file.zar>] [--threads N] [--gdeflate] | --prepare <game> [--threads N] [--tour] | --play <game>\n       \
-         (<game>: a game folder, .zar archive or .pkg package; screens: home, options, confirm, settings, display, computer, saves, install, shaders, playing, convert, updates, update, update-notes)"
+         (<game>: a game folder, .zar archive or .pkg package; screens: home, options, confirm, console, display, controller, folders, system, advanced, quit, computer, saves, install, shaders, playing, convert, updates, update, update-notes)"
     );
     std::process::ExitCode::from(2)
 }
@@ -91,12 +94,15 @@ fn main() -> std::process::ExitCode {
                 None => return usage(),
             },
             "--list" => {
-                let dir = args.next().map(PathBuf::from).or_else(|| config::Config::load(&dsconfig::paths::Paths::current()).games);
-                let Some(dir) = dir else {
+                let dirs = match args.next() {
+                    Some(d) => vec![PathBuf::from(d)],
+                    None => config::Config::load(&dsconfig::paths::Paths::current()).games_dirs(),
+                };
+                if dirs.is_empty() {
                     eprintln!("No games folder: give one, or choose it in Settings.");
                     return std::process::ExitCode::FAILURE;
-                };
-                for p in library::candidates(&dir) {
+                }
+                for p in dirs.iter().flat_map(|d| library::candidates(d)) {
                     let e = library::read(&p);
                     let pic = |i: &Option<setup_core::icon::Rgba>| i.as_ref().map_or("none".to_string(), |i| format!("{}x{}", i.w, i.h));
                     println!("{} | {} | {} {} | icon {} | background {}{}", e.file, e.title, e.id, e.version, pic(&e.icon), pic(&e.background), e.problem.map(|p| format!(" | {p}")).unwrap_or_default());

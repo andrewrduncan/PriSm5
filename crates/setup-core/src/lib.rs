@@ -3,15 +3,13 @@
 //! (`game`), what this computer brings (`pc`), the game's logs (`logs`), the game's start
 //! (`launch`), the file manager (`open`), the settings chosen before a start (`settings`) and
 //! the saves and their backups (`saves`), the shaders prepared ahead (`shaders`), and the game
-//! added to Steam as a non-Steam shortcut with its artwork (`steam`). Windows only: NVIDIA's
-//! DLSS file fetched on the player's consent (`dlss`, through `winhttp`), the cache folder moved
-//! to another drive (`cachemove`) and PriSm5 uninstalled (`uninstall`).
+//! added to Steam as a non-Steam shortcut with its artwork (`steam`). Windows only: the cache
+//! folder moved to another drive (`cachemove`) and PriSm5 uninstalled (`uninstall`).
 //!
 //! PriSm5 OS (`crates/os`, egui) calls these; the user interface stays there (docs/prism5-os.md).
 //! What the game itself shares with it stays in `dsconfig`.
 
 pub mod cachemove;
-pub mod dlss;
 pub mod game;
 pub mod icon;
 pub mod install;
@@ -25,7 +23,6 @@ pub mod settings;
 pub mod shaders;
 pub mod steam;
 pub mod uninstall;
-pub mod winhttp;
 
 /// `p` shortened to about `max` characters, its middle left out ("C:\Games\...\PPSA01341-app0").
 pub fn short(p: &std::path::Path, max: usize) -> String {

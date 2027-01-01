@@ -6,6 +6,7 @@
 //! advanced settings (`advanced`), among them how large a range of addresses the graphics card is
 //! asked for (`address_range`).
 
+pub mod addons;
 pub mod address_range;
 pub mod combo;
 pub mod advanced;

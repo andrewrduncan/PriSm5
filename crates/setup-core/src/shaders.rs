@@ -171,7 +171,8 @@ pub fn windows_progress(paths: &Paths) -> PathBuf {
 pub struct Request {
     pub program: PathBuf,
     pub home: Option<PathBuf>,
-    pub readonly_root: Option<PathBuf>,
+    /// The folders the game only reads (`DS_READONLY_ROOTS`): its games folder, its add-ons'.
+    pub readonly_roots: Vec<PathBuf>,
     pub app: PathBuf,
     pub title_id: String,
     pub threads: usize,
@@ -184,9 +185,12 @@ pub fn command(paths: &Paths, r: &Request) -> std::process::Command {
     if let Some(home) = &r.home {
         cmd.env("DSPORT_HOME", home);
     }
-    if let Some(root) = &r.readonly_root {
-        cmd.env("DS_READONLY_ROOTS", root);
+    if let Ok(roots) = std::env::join_paths(&r.readonly_roots)
+        && !r.readonly_roots.is_empty()
+    {
+        cmd.env("DS_READONLY_ROOTS", roots);
     }
+    // (Add-ons: the game looks where PriSm5 OS's settings say, `dsconfig::addons::dirs`.)
     if cfg!(windows) {
         cmd.arg("--precompile-all").arg(r.threads.to_string()).arg("--progress").arg(windows_progress(paths));
     } else {
@@ -812,7 +816,7 @@ mod tests {
     #[cfg(unix)]
     fn unix_command_line() {
         let p = temp_paths("cmd");
-        let r = Request { program: p.exe_dir.join("custom/prism5"), home: Some(p.user.clone()), readonly_root: Some("/games".into()), app: "/games/x-app0".into(), title_id: "PPSA00000".into(), threads: 6, tour: true };
+        let r = Request { program: p.exe_dir.join("custom/prism5"), home: Some(p.user.clone()), readonly_roots: vec!["/games".into()], app: "/games/x-app0".into(), title_id: "PPSA00000".into(), threads: 6, tour: true };
         let c = command(&p, &r);
         assert_eq!(c.get_program(), r.program.as_os_str());
         assert_eq!(c.get_current_dir(), r.program.parent());

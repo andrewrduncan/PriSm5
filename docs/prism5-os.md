@@ -4,7 +4,7 @@
 
 <img src="images/app/home.jpg" alt="The PriSm5 app's home screen with Astro Bot chosen" width="820">
 
-PriSm5 is one app on Windows, Linux and macOS (the program `prism5-os`; **PriSm5.app** on a Mac). Earlier builds called it PriSm5 OS. Point it at a folder of games and it shows them as a row of tiles, each with the game's own icon and background picture. From there you play them with a controller, install them as apps of your computer, add them to Steam, prepare their shaders, look after their saves and choose the display settings. When a game ends, PriSm5 comes back.
+PriSm5 is one app on Windows, Linux and macOS (the program `prism5-os`; **PriSm5.app** on a Mac). Earlier builds called it PriSm5 OS. Point it at a folder of games and it shows them as a row of tiles, each with the game's own icon and background picture. From there you play them with a controller, install them as apps of your computer, add them to Steam, prepare their shaders, look after their saves and choose what games are told about your console and how the picture is shown. When a game ends, PriSm5 comes back.
 
 There are two ways to play, and both use the same game check, the same settings and the same saves:
 
@@ -15,7 +15,7 @@ Nothing is compiled on your computer. The games are your own copies, read where 
 
 ## Your games
 
-PriSm5 lists every `.zar` archive, `.pkg` package and game folder in the games folder (one level down). Their titles, icons and backgrounds are read from each game's own `sce_sys` folder, from your copy. Nothing is downloaded. A game that cannot be read is shown greyed out, with the reason. The games you played most recently come first.
+PriSm5 lists every `.zar` archive, `.pkg` package and game folder in the games folders (one level down). You can have several games folders, for example one on each drive. A folder that is not there, such as a drive that is not plugged in, is skipped without an error, and its games come back when it is there again. Add-on packages (DLC) in a games folder are not listed as games. Their titles, icons and backgrounds are read from each game's own `sce_sys` folder, from your copy. Nothing is downloaded. A game that cannot be read is shown greyed out, with the reason. The games you played most recently come first.
 
 A `.pkg` must be a debug ("fake") package of a full game, with its executable and libraries decrypted. Retail packages (encrypted with a key that is not available) and patch or update images are shown greyed out with the reason. Listing a package opens it only while its `sce_sys` files are read (a few hundredths of a second), so a folder of large packages lists quickly and costs no memory once listed.
 
@@ -32,14 +32,32 @@ Triangle (or Tab) on a game opens its options. The note at the top shows the res
 - **Add to Steam** / **Remove from Steam**: see [Steam](#steam).
 - **Prepare shaders**: compiles the game's shaders ahead, so they don't stutter the first time they are needed. It runs in the background with its progress shown and can be stopped and resumed. The page offers the number of compiler threads, a level tour where the game supports one, and **Prepare automatically after an update**.
 - **Saves**: the game's saves and their backups. Restore a backup (after a confirmation), import saves from another folder, and open the saves, backups or PS5 saves folders.
-- **Convert to .zar** (folders and packages): see below.
+- **Optimize**: converts the game and its add-ons to `.zar`; see below. Greyed out (**Already .zar**) once there is nothing left to convert.
 - **I own this game** and **I own its add-on content**.
+- **Add-ons found**: the game's add-on packages in the add-ons folders (see [Add-ons](#add-ons-dlc)), each with its name, label and size. A package that cannot be read is listed with the reason.
 
-### Convert to .zar
+### Optimize
 
-**Convert to .zar** makes `<name>.zar` beside the game, one file that PriSm5 reads in place, faster than a package. The new archive is checked byte for byte against the original before it gets its name. While it runs you see its progress; Circle or **Stop** stops it, and nothing of it is kept. When it is done, PriSm5 asks whether to keep the original or delete it (asked once more before anything is deleted). The new `.zar` appears in the list in the game's place and keeps its saves (a game's saves folder is its file name without `.zar` or `.pkg`).
+**Optimize** converts to `.zar` archives: one file each, beside the original, that PriSm5 reads in place, faster than a package. The page has three switches:
+
+- **Main game**: the game's folder or `.pkg` package (off and greyed out when the game is a `.zar` already).
+- **Include add-ons**: the game's add-ons that are still packages or folders (see [Add-ons](#add-ons-dlc)). Each add-on's `.zar` stays in its add-ons folder; the game finds it by its contents, whatever its name.
+- **Remove originals** (off by default): an original is deleted only after its `.zar` is made and confirmed identical to it byte for byte, and checked once more just before the deletion. If a conversion fails or is stopped, its original is kept. Off, the originals stay beside the archives.
+
+Each one is converted in turn, with its progress; Circle or **Stop** stops the one under way and the rest, and its unfinished archive is removed (its original is untouched). One that cannot be converted is said at the end and the others go on. The end says what was done. The game's new `.zar` appears in the list in its place and keeps its saves (a game's saves folder is its file name without `.zar` or `.pkg`). The same conversion is available from the command line: `prism5-os --convert <game>`.
 
 Converting needs free space beside the game. A package's archive can be larger than the package: a package stores repeated and empty blocks once, while the archive holds every file whole, compressed again. Quitting PriSm5 during a conversion stops it and removes the unfinished archive.
+
+## Add-ons (DLC)
+
+Put your add-on packages in an `Add-ons` folder inside your games folder and they work: PriSm5 hands them to the game, which finds the ones that are its own. Choose other folders in **Settings > Add-ons folders**, for example on another drive.
+
+- Packages can be `.pkg` packages, `.zar` archives or unpacked folders, at most three folders down, with any names. PriSm5 reads what each one is from inside it (`sce_sys/param.json`: its game, its label and its name), and only uses the file or folder name when the package cannot be read. An add-on is matched to its game by the title ID, ignoring the last digit (the region).
+- A game is never taken for an add-on: you can choose the games folder itself as the add-ons folder. (An add-on and its game have the same title ID, but only a game has `eboot.bin` and an `applicationCategoryType`.)
+- The game only reads the add-ons folders, so the saves folder cannot be inside one.
+- What each package is is remembered by its path, size and date, so a package is opened again only when it changes.
+- A folder that is not there is skipped: the game starts without its add-ons. Add-ons in PriSm5's own `Add-ons` folders (see [docs/linux.md](linux.md#add-ons-and-ps5-save-import)) keep working.
+- **I own its add-on content** is separate: it tells the game you own content that has no package here. It adds no files.
 
 ## Install
 
@@ -67,18 +85,20 @@ You can change any of these pictures in Steam: right-click the entry in the libr
 
 ## Settings
 
-Options (or F1) opens Settings:
+Options (or F1) opens Settings. It has six tabs; L1 and R1 (LB and RB; Q and E, or Page Up and Page Down, on a keyboard) move between them from any row, and Circle goes back to the games. Every setting is global: one value for all games. See [Settings](settings.md#the-prism5-apps-settings).
 
-- **Games folder**: where your games are.
-- **Saves folder**: where every game's saves go, shared by the PriSm5 app, installed games and Steam entries. **Use PriSm5's own saves folder** goes back to the default. (Older versions could keep each game in its own folder, `<saves folder>/<game>`; that keeps working until you choose **Stop using per-game folders**.)
-- **Start games fullscreen**: on by default.
-- **Display settings**: window mode, output resolution and refresh rate (Windows exclusive fullscreen), upscaler, render resolution and frame-rate cap. Settings suggested for this computer are shown with the reasons, with **Use suggested**, **Reset settings** and the settings folder. On Windows, the page also downloads NVIDIA's DLSS file, after you accept NVIDIA's license.
-- **This computer**: processor, memory (and on a Mac, Rosetta 2) and advice about them.
-- **Shader cache folder** (Windows): moves the prepared shaders and logs to another drive, or back.
-- **PriSm5 program**: the `prism5` program that starts games. By default, the one beside the app.
-- **Updates**: see [Updates](#updates).
-- **Add PriSm5 to Steam**: see [Steam](#steam).
-- **Open logs**, **Look for games again**, **Uninstall PriSm5…** (Windows), **Quit**.
+- **Console**: what PriSm5 tells games about your console and TV; each game decides what to do with it, from its next start. **TV resolution** (4K or 1080p) is told only to games that ask for it. The HDR settings, with the brightness rows shown while HDR is not Off. **Reset**.
+- **Display**: how games are shown on this screen: window mode, monitor, the screen's refresh rate (Windows exclusive fullscreen), frame rate limit, sharpening and texture memory. **Reset**.
+- **Controller**: touch mode and the buttons that open the in-game menu.
+- **Folders**:
+  - **Games folders**: where your games are. Add as many folders as you like; choose one to remove it from the list (nothing in it is touched). A folder that is not there now shows **Not connected**.
+  - **Add-ons folders**: where your add-on packages are. By default, an `Add-ons` folder in each games folder; **Use the default** goes back to that. See [Add-ons](#add-ons-dlc).
+  - **Saves folder**: where every game's saves go, shared by the PriSm5 app, installed games and Steam entries. **Use PriSm5's own saves folder** goes back to the default. (Older versions could keep each game in its own folder, `<saves folder>/<game>`; that keeps working for saves and shaders until you choose **Stop using per-game folders**. Settings are shared even then.)
+  - **Shader cache folder** (Windows): moves the prepared shaders and logs to another drive, or back.
+- **System**: Shader progress, Build shaders before playing, Pause the game while the in-game menu is open, Pause when another app is in front, **This computer** (processor, memory, advice), **Updates** (see [Updates](#updates)), **Add PriSm5 to Steam** (see [Steam](#steam)), **Look for games again**, **Open logs**, **Open the settings folder**, **Uninstall PriSm5…** (Windows) and **Quit PriSm5**.
+- **Advanced**: settings that can stop games from working, here in case one helps a game run: Graphics address range, Video memory limit and Shaders still compiling (Windows and Linux), and the **PriSm5 program** that starts games (by default the one beside the app). **Reset all to Automatic** resets only these.
+
+Circle on the home screen asks **Quit PriSm5?**, so you can quit without opening Settings.
 
 The app's own settings are kept in `os.txt` in PriSm5's user folder (`~/.local/share/PriSm5` on Linux and macOS, `%APPDATA%\PriSm5` on Windows). Each game's output from its last start is in `os-logs/<game>.log` in PriSm5's cache folder.
 
@@ -139,7 +159,7 @@ Tests of the updater: `--update-check` checks at once, `--update-install` instal
 ## Code
 
 - `crates/os`: the app (egui through eframe, with wgpu: Metal on macOS, DX12 or Vulkan on Windows, Vulkan or OpenGL on Linux; controllers through SDL3; the system's file pickers through rfd). Only user-interface code, and the updater (`update`: manifests, download, unpack and swap; `update_ui`: its pages and notice).
-- `crates/setup-core`: the logic without a user interface, for all three systems: the game check (`game`), this computer and the advice about it (`pc`), the game's start (`launch`), install (`install`), shader preparation (`shaders`), saves (`saves`), settings (`settings`), Steam's non-Steam games (`steam`), logs, and on Windows the DLSS download, the cache folder move and the uninstall.
+- `crates/setup-core`: the logic without a user interface, for all three systems: the game check (`game`), this computer and the advice about it (`pc`), the game's start (`launch`), install (`install`), shader preparation (`shaders`), saves (`saves`), settings (`settings`), Steam's non-Steam games (`steam`), logs, and on Windows the cache folder move and the uninstall.
 - `crates/dsconfig`: what the game shares with the app (paths, game archives and packages, the conversion into a `.zar`).
 
 ## Look

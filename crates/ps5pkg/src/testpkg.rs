@@ -29,12 +29,12 @@ pub struct Inner {
     regions: Vec<(usize, usize, bool)>,
 }
 
-fn inner_image() -> Inner {
+fn inner_image(first: &'static str) -> Inner {
     let x = 0xA0000; // the metadata: superblock, inode table, listings
     let total = x + 0x40000;
     let mut img = vec![0u8; total];
     let files = vec![
-        ("eboot.bin", 0usize, pattern(300_000, 1)),
+        (first, 0usize, pattern(300_000, 1)),
         ("data/a.txt", 0x50000, pattern(5000, 2)),
         ("sce_sys/about.txt", 0x60000, b"about this".to_vec()),
         ("zeros.bin", 0x80000, vec![0u8; 0x20000]),
@@ -47,7 +47,7 @@ fn inner_image() -> Inner {
     let uroot = listing(&[
         (1, 4, "."),
         (0, 5, ".."),
-        (2, DIRENT_FILE, "eboot.bin"),
+        (2, DIRENT_FILE, first),
         (3, DIRENT_DIR, "data"),
         (5, DIRENT_DIR, "sce_sys"),
         (7, DIRENT_FILE, "zeros.bin"),
@@ -154,7 +154,15 @@ fn store(inner: &Inner) -> (Vec<u8>, Vec<u8>) {
 
 /// Builds the whole package. `encrypt`: Some((sha3, new_crypt)) encrypts the outer image.
 pub fn build(encrypt: Option<(bool, bool)>) -> (Vec<u8>, Inner) {
-    let inner = inner_image();
+    let param = format!(r#"{{"titleId":"TEST00001","contentId":"{CID}"}}"#).into_bytes();
+    build_with(encrypt, CID, param, "eboot.bin", 0)
+}
+
+/// `build` with another content ID (36 characters), param.json, first file of the root (a game's
+/// `eboot.bin`, an add-on's content) and content type.
+fn build_with(encrypt: Option<(bool, bool)>, cid: &str, param: Vec<u8>, first: &'static str, content_type: u32) -> (Vec<u8>, Inner) {
+    assert_eq!(cid.len(), 36);
+    let inner = inner_image(first);
     let (stored, layout) = store(&inner);
     let n = stored.len().div_ceil(BS);
     let (lb, sb, it, rd, ud) = (n, n + 1, n + 2, n + 3, n + 4);
@@ -187,7 +195,7 @@ pub fn build(encrypt: Option<(bool, bool)>) -> (Vec<u8>, Inner) {
     put(&mut outer, rd * BS, &root);
     put(&mut outer, ud * BS, &uroot);
     if let Some((sha3, new_crypt)) = encrypt {
-        let ekpfs = crypto::compute_keys(CID, DEFAULT_PASSCODE, 1, sha3).unwrap();
+        let ekpfs = crypto::compute_keys(cid, DEFAULT_PASSCODE, 1, sha3).unwrap();
         let (t, d) = crypto::pfs_gen_enc_key(&ekpfs, &seed, new_crypt);
         let x = Xts::new(&t, &d);
         for (b, chunk) in outer.chunks_mut(BS).enumerate() {
@@ -204,9 +212,9 @@ pub fn build(encrypt: Option<(bool, bool)>) -> (Vec<u8>, Inner) {
     let cnt_offset = pfs_offset + outer.len();
     let mut cnt = vec![0u8; 0x1000];
     put(&mut cnt, 0, &[0x7F, b'C', b'N', b'T']);
-    put(&mut cnt, 0x40, CID.as_bytes());
+    put(&mut cnt, 0x40, cid.as_bytes());
+    put(&mut cnt, 0x74, &content_type.to_be_bytes());
     let names = b"\0param.json\0icon0.png\0";
-    let param = br#"{"titleId":"TEST00001","contentId":"UP0000-TEST00001_00-SYNTHETICPACKAGE"}"#.to_vec();
     let icon = [&b"\x89PNG\r\n\x1a\n"[..], &pattern(1000, 9)].concat();
     // the protected nptitle.dat, encrypted as a SHA-256 package would
     let npt_plain = [&b"NPTD"[..], &pattern(60, 3)].concat();
@@ -230,7 +238,7 @@ pub fn build(encrypt: Option<(bool, bool)>) -> (Vec<u8>, Inner) {
         use aes::Aes128;
         use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::NoPadding};
         use sha2::Digest;
-        let seed = crypto::compute_keys(CID, DEFAULT_PASSCODE, 3, false).unwrap();
+        let seed = crypto::compute_keys(cid, DEFAULT_PASSCODE, 3, false).unwrap();
         let mut row = [0u8; 32];
         for (k, v) in [0x0402u32, 0, 0x8000_0000, 3 << 12, npt_off, 64].into_iter().enumerate() {
             row[k * 4..k * 4 + 4].copy_from_slice(&v.to_be_bytes());
@@ -274,6 +282,19 @@ pub fn write(path: &std::path::Path) -> std::io::Result<Vec<(String, Vec<u8>)>> 
     let (bytes, inner) = build(None);
     std::fs::write(path, bytes)?;
     Ok(inner.files.into_iter().map(|(p, _, d)| (p.to_string(), d)).collect())
+}
+
+/// Writes a synthetic add-on package to `path`: content ID `cid` (36 characters), no `eboot.bin`
+/// (its first file is `dlc0.pak`), content type 0x21 (as two real DLC packages have), and a
+/// param.json with `titleName` `name` and no `applicationCategoryType`; `param` false leaves
+/// param.json out (the package's header still names it).
+pub fn write_addon(path: &std::path::Path, cid: &str, name: &str, param: bool) -> std::io::Result<()> {
+    let json = if param {
+        format!(r#"{{"contentId":"{cid}","titleId":"{}","localizedParameters":{{"defaultLanguage":"en-US","en-US":{{"titleName":"{name}"}}}}}}"#, &cid[7..16])
+    } else {
+        String::new()
+    };
+    std::fs::write(path, build_with(None, cid, json.into_bytes(), "dlc0.pak", 0x21).0)
 }
 
 /// A test's file in a folder of its own, both removed at the end of the test, passed or not.

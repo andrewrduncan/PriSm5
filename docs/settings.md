@@ -6,12 +6,41 @@
 
 - The port adds nothing to the game's own menus ([content policy](content-policy.md)); the game's SETTINGS screen has the game's own settings only. The port's settings are kept in `pcsettings.txt` in the settings folder.
 - In the game's window: **Advanced Settings** sets the port's settings while the game runs. Open and close it with F2, with **Settings…** in the app menu (⌘,) on macOS, with the controller's PS / Guide button, or by holding View and Menu together for a second (Create and Options on a PlayStation controller). It is drawn over the game's picture, never into the game's menus; the game keeps running behind it and gets no controller or keyboard input while it is open. See [Controls](controls.md#advanced-settings) for moving in it.
-- It offers the Frame Rate Limit (30 FPS, 60 FPS, Uncapped, Automatic), Render Scale, Window Mode, the anti-aliasing or upscaler with its Upscaling mode, and Sharpening. The upscalers are the ones ready on your machine: MetalFX on macOS; DLSS, FSR and XeSS on Windows; none yet on Linux, where it offers the game's TAA or Off and no Upscaling row. On Windows it also offers the monitor, the fullscreen resolution and the refresh rate. macOS and Linux have Windowed and Borderless Fullscreen.
+- Its tabs are the app's (below) but Folders: Quit Game, Console (HDR and Calibrate HDR), Display (Frame Rate Limit, Window Mode, Sharpening, Texture Memory; on Windows also the monitor and the screen's refresh rate), Controller (touch mode), System and Advanced. A tab with nothing on this system is left out. L1 and R1 move between them; Apply applies the changes waiting on every tab. macOS and Linux have Windowed and Borderless Fullscreen.
 - Every change takes effect at once, with no restart, and is kept in `pcsettings.txt`, the same file the app writes. Changed values are marked until you apply them; closing the panel drops changes not applied.
-- In [the PriSm5 app](prism5-os.md): **Settings > Display settings** sets the window mode, resolution, refresh rate, upscaler, render resolution and frame rate limit before the game starts, and suggests settings for your computer.
-- Motion Blur Fix is No Blur by default: the game's motion blur is off, so plants and detail stay sharp while the camera moves. Game's Blur uses the game's own Motion Blur setting, which smears every camera move. Reduced Blur keeps a tenth of it.
-- Shadow Distance shortens how far the sun's shadows reach. A shorter distance raises the frame rate in busy places.
-- Performance Overlay shows in the bottom-right corner the frame rate and its 1% and 0.1% lows over the last 20 seconds, the CPU use of the game's busiest thread (100% is a whole core, the limit when one thread holds the frame rate back), the GPU's use and clock, and video memory and memory, the game's and all in use. Frame Rate shows the first line only. The GPU clock needs an NVIDIA card.
+- Every setting is global: one value for all games.
+
+### The PriSm5 app's Settings
+
+In [the PriSm5 app](prism5-os.md), Settings has six tabs. L1 and R1 (LB and RB; Q and E or Page Up and Page Down on a keyboard) move between them.
+
+**Console**: what PriSm5 tells games about your console and TV. Each game decides what to do with it; changes take effect the next time a game starts.
+
+- **TV resolution** (4K or 1080p): only some games ask for this; at 1080p some of them may draw less and run faster, others look the same or softer. A game asks when its `sce_sys/param.json` has bit 4 of `attribute3` set (likely, not proven on a real PS5); any other game always hears 4K.
+- **HDR**: Automatic or Off. While it is not Off, **HDR range maximum**, **HDR peak brightness**, **HDR full-screen brightness** and **HDR black level** tell games that use HDR about your screen; find them with Calibrate HDR in the in-game menu.
+- **Reset**: these back to their defaults, nothing else.
+
+**Display**: how games are shown on this screen.
+
+- **Window mode**: a window, borderless fullscreen (the default) or (Windows) exclusive fullscreen. Safe mode always starts in a window. It is the only fullscreen setting: the app's old "Start games fullscreen" was moved to it once (on: your fullscreen kind, else borderless; off: a window).
+- **Monitor**: the monitor games open on, when there is more than one.
+- **Screen refresh rate** (Windows, exclusive fullscreen): your screen's own refresh rate; games are not told about it. Games always run at the desktop's resolution.
+- **Frame rate limit**: 60 fps is the game's own. 30 gives a steadier picture and less heat if a game can't hold 60; it doesn't make a slow game faster. Uncapped: some games may run too fast. Automatic keeps 60 where this computer holds it and 30 where it does not.
+- **Sharpening**: changes the finished picture only.
+- **Texture memory**: smaller textures, less video memory.
+- **Reset**: these back to their defaults, nothing else.
+
+**Controller**: touch mode and the buttons that open the in-game menu ([Controls](controls.md)).
+
+**Folders**: games, add-ons and saves folders, and on Windows the shader cache folder.
+
+**System**: Shader progress, Build shaders before playing, the two pause settings, This computer, Updates, Add PriSm5 to Steam, logs and Quit.
+
+**Advanced**: change these only if a game has problems; a wrong choice can stop games from working. Graphics address range, Video memory limit and Shaders still compiling (Windows and Linux), and the PriSm5 program. **Reset all to Automatic** resets only these.
+
+Every setting is global: one value for all games. A game with a folder of its own (per-game folders from older versions) keeps only its saves and shaders there; PriSm5 gives it the shared settings at each start, and what its in-game panel changed becomes the shared setting when it ends.
+
+PriSm5 has no render resolution, upscaler or output resolution setting: a PS5 game chooses its own render size. Values an older version kept for them are not used.
 
 ## Frame rate and refresh rate
 
@@ -20,15 +49,7 @@ The game runs at the same speed at every frame rate. With the 60 limit each fram
 - At 60, 120 or 240 Hz the game shows 60 frames a second.
 - With G-SYNC or FreeSync it shows 60 in borderless or exclusive fullscreen.
 - In a window on a 165 Hz or 144 Hz screen it shows an even 55 or 48 (G-SYNC is often on only for fullscreen). For 60 there, use borderless or exclusive fullscreen with G-SYNC or FreeSync, or set the screen to 120 Hz.
-- Exclusive fullscreen with Refresh Rate on Automatic picks a rate where 60 fits, unless the screen has G-SYNC or FreeSync.
-
-## DLSS, FSR and XeSS
-
-Upscaling sets how far below your screen's resolution DLSS, FSR or XeSS render: Quality, Balanced, Performance or Ultra Performance. The upscaler then fills in to your screen's resolution. Performance runs faster, Quality looks sharper. Native AA renders at your screen's resolution and only smooths edges. With the game's TAA, Render Scale sets the resolution instead.
-
-NVIDIA's 'nvngx_dlss.dll' is under NVIDIA's own license and not included. In PriSm5, **Settings > Display settings > Download NVIDIA's DLSS file** fetches it from NVIDIA's DLSS SDK on GitHub once you accept NVIDIA's license, and checks it is NVIDIA's file as released. You can also copy your own into the 'upscalers' folder beside 'prism5.exe' (games with DLSS have it in their installation folder). Then DLSS appears in the Anti-Aliasing list. XeSS, FSR and NVIDIA Streamline ship in the 'upscalers' folder with their licenses, and each is loaded only after its maker's digital signature checks out. DLSS is first tried in a short separate check: if your 'nvngx_dlss.dll' cannot be loaded, the game starts without DLSS and its log says why. It is tried again when the file changes.
-
-NVIDIA and DLSS are trademarks of NVIDIA Corporation. Intel and XeSS are trademarks of Intel Corporation. AMD and FSR are trademarks of Advanced Micro Devices, Inc.
+- Exclusive fullscreen with Screen refresh rate on Automatic picks a rate where 60 fits, unless the screen has G-SYNC or FreeSync.
 
 ## Saves and files
 

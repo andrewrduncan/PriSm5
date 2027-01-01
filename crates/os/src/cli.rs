@@ -229,6 +229,10 @@ pub fn play(args: &mut impl Iterator<Item = String>) -> ExitCode {
     match crate::launch::start(&cfg, &paths, &e, false, false) {
         Ok(mut child) => {
             let code = child.wait().ok().and_then(|s| s.code());
+            // (As the home screen does at a game's end: what its panel changed is every game's.)
+            if let Err(e) = crate::config::take_back_settings(&paths, &cfg.game_paths(&paths, e.stem())) {
+                eprintln!("could not keep the settings changed in the game: {e}");
+            }
             exit_code(code)
         }
         Err(e) => not_played(&e),

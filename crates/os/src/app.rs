@@ -1,5 +1,5 @@
 //! The home screen: the games as a row of tiles over the chosen game's own background, its title,
-//! Play and its options (Convert to .zar among them, for a folder or `.pkg` game); Settings; the
+//! Play and its options (Optimize among them: the game and its add-ons converted to `.zar`, `optimize`); Settings; the
 //! screen shown while a game runs. Drawn at any size from a 1920x1080 layout (`s`: the window's
 //! height over 1080).
 
@@ -7,14 +7,14 @@ use dsconfig::theme;
 use crate::config::Config;
 use crate::library::{self, Entry};
 use crate::pad::{self, Action};
-use dsconfig::convert::Phase;
+
 use dsconfig::owned::Owned;
 use dsconfig::paths::Paths;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,9 +49,16 @@ pub enum Screen {
     Options,
     /// "Do you own this game?" before its first start.
     Confirm,
+    /// Settings' tabs (`TABS`): System (everyday settings), Display (what PriSm5 does with the
+    /// finished picture), Console (what games are told about the console and TV, `console`),
+    /// Folders and Advanced. (The Controller tab is `Controller`, below.)
     Settings,
-    /// Settings' Display settings: the defaults games start with.
     Display,
+    Console,
+    Folders,
+    Advanced,
+    /// "Quit PriSm5?" (Circle on the home screen).
+    QuitConfirm,
     /// "Stop using per-game folders?"
     PerGameConfirm,
     /// "Reset settings?"
@@ -77,12 +84,6 @@ pub enum Screen {
     ConvertAsk,
     /// A conversion under way: its progress; Back stops it.
     Converting,
-    /// A conversion done: keep the original or delete it.
-    Converted,
-    /// "Delete the original?" once more, Cancel first.
-    DeleteConfirm,
-    /// Windows (`windows_ui`): NVIDIA's license before the DLSS file's download.
-    DlssConfirm,
     /// Windows: the shader cache folder, its move asked about, the move under way (its progress;
     /// Back stops it), and at the start a recorded folder that is not there.
     CacheFolder,
@@ -100,6 +101,10 @@ pub enum Screen {
     UpdateNotice,
     /// The offered build's notes.
     UpdateNotes,
+    /// Settings' games and add-ons folders (`folders_ui`), and "Remove this folder?".
+    GamesFolders,
+    AddonsFolders,
+    FolderRemove,
     /// Settings' Controller page (`controller_ui`), its combo recording and its touch mode test.
     Controller,
     ComboRecord,
@@ -112,15 +117,18 @@ impl Screen {
             "home" => Screen::Home,
             "options" => Screen::Options,
             "confirm" => Screen::Confirm,
-            "settings" => Screen::Settings,
+            "settings" | "system" => Screen::Settings,
             "display" => Screen::Display,
+            "console" => Screen::Console,
+            "folders" => Screen::Folders,
+            "advanced" => Screen::Advanced,
+            "quit" => Screen::QuitConfirm,
             "computer" => Screen::Computer,
             "saves" => Screen::Saves,
             "install" => Screen::Install,
             "shaders" => Screen::Shaders,
             "playing" => Screen::Playing,
             "convert" => Screen::ConvertAsk,
-            "dlss" => Screen::DlssConfirm,
             "cache" => Screen::CacheFolder,
             "cache-missing" => Screen::CacheMissing,
             "uninstall-prism5" => Screen::PrismUninstall,
@@ -128,10 +136,30 @@ impl Screen {
             "update" => Screen::UpdateNotice,
             "update-notes" => Screen::UpdateNotes,
             "controller" => Screen::Controller,
+            "games-folders" => Screen::GamesFolders,
+            "addons-folders" => Screen::AddonsFolders,
             "record" => Screen::ComboRecord,
             "touch-test" => Screen::TouchTest,
             _ => return None,
         })
+    }
+
+    /// Which of Settings' tabs this is.
+    pub fn tab(self) -> Option<usize> {
+        TABS.iter().position(|t| *t == self)
+    }
+
+    /// A tab's name on the tab bar.
+    pub fn tab_name(self) -> &'static str {
+        match self {
+            Screen::Console => "Console",
+            Screen::Display => "Display",
+            Screen::Controller => "Controller",
+            Screen::Folders => "Folders",
+            Screen::Settings => "System",
+            Screen::Advanced => "Advanced",
+            _ => "",
+        }
     }
 
     /// A list screen (rows from `App::page`).
@@ -145,25 +173,28 @@ impl Screen {
             Screen::Install => "install",
             Screen::Shaders => "shaders",
             Screen::Saves => "saves",
-            Screen::Display => "display",
             Screen::Computer => "computer",
             Screen::ConvertAsk => "convert",
             Screen::SteamConfirm => "steam-add",
             Screen::PerGameConfirm => "per-game-off",
             Screen::ResetConfirm => "reset",
             Screen::UninstallConfirm => "uninstall",
-            Screen::DlssConfirm => "dlss-get",
             Screen::CacheFolder => "cache",
             Screen::CacheConfirm => "cache-move",
             Screen::PrismUninstall => "uninstall-prism5",
             Screen::Updates => "updates",
             Screen::UpdateNotes => "update-notes",
-            Screen::Controller => "controller",
+            Screen::GamesFolders => "games-folders",
+            Screen::AddonsFolders => "addons-folders",
             Screen::TouchTest => "touch-test",
             _ => "",
         }
     }
 }
+
+/// Settings' tabs, in their order on the tab bar; L1 and R1 (Q and E, Page Up and Page Down)
+/// move between them.
+pub const TABS: [Screen; 6] = [Screen::Console, Screen::Display, Screen::Controller, Screen::Folders, Screen::Settings, Screen::Advanced];
 
 pub(crate) struct Running {
     exit: Arc<Mutex<Option<i32>>>,
@@ -173,26 +204,9 @@ pub(crate) struct Running {
     progress: PathBuf,
     /// When it was started (for the time shown while it starts).
     began: std::time::Instant,
-}
-
-/// A game being converted into a `.zar` (`dsconfig::convert`) on a thread of its own, or one
-/// converted whose original the player has not decided about yet.
-pub(crate) struct Conversion {
-    pub(crate) title: String,
-    /// The game's file name in the games folder (its place among the recent ones).
-    file: String,
-    /// What the games folder lists: the package, or the game's folder.
-    entry: PathBuf,
-    /// The `.zar` made beside it.
-    out: PathBuf,
-    progress: Arc<Mutex<(Phase, u64, u64)>>,
-    stop: Arc<AtomicBool>,
-    /// The outcome, with the game's files that were converted (what Delete removes).
-    result: Arc<Mutex<Option<std::io::Result<PathBuf>>>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    /// Done: the converted files (the package, or the application folder).
-    source: Option<PathBuf>,
-    deleting: bool,
+    /// Where it reads its settings (`Config::game_paths`): what its panel changed there is taken
+    /// back at its end (`config::take_back_settings`).
+    game_paths: Paths,
 }
 
 /// `--shot`: the window written to a PNG once the games are read and `after` has passed.
@@ -211,6 +225,11 @@ pub struct App {
     pub(crate) cfg: Config,
     pub(crate) games: Vec<Game>,
     scan: Option<mpsc::Receiver<Option<Entry>>>,
+    /// The add-ons folders' packages, being read (`library::scan_addons`), then as read.
+    addon_scan: Option<mpsc::Receiver<dsconfig::addons::Found>>,
+    pub(crate) addons_found: Option<dsconfig::addons::Found>,
+    /// Settings' folder lists: the folder Remove was asked for.
+    pub(crate) folder_remove: Option<(crate::folders_ui::Which, PathBuf)>,
     /// A small cache of decoded backgrounds, including games with no usable artwork.
     backgrounds: VecDeque<(PathBuf, Option<TextureHandle>)>,
     background_load: Option<(PathBuf, mpsc::Receiver<Option<setup_core::icon::Rgba>>)>,
@@ -238,12 +257,14 @@ pub struct App {
     first: usize,
     /// A later start asked this one to come to the front (`single`).
     front: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) conversion: Option<Conversion>,
+    pub(crate) conversion: Option<crate::optimize::Conversion>,
+    /// What the Optimize page has chosen.
+    pub(crate) opt: crate::optimize::Choice,
     /// The window had the focus since it last came forward: from then on the controller counts
     /// only while it has it. (Before, it counts anyway: some sessions never tell.)
     focused: bool,
     /// The game to choose once the games folder is read again (a `.zar` just made).
-    want: Option<String>,
+    pub(crate) want: Option<String>,
     /// The games' full checks (Install and Prepare shaders need the checked game).
     pub(crate) checks: crate::jobs::Checks,
     /// Where installs go, and the game program they bundle.
@@ -265,6 +286,12 @@ pub struct App {
     /// Display settings while that page is shown, and the display's modes (Windows).
     pub(crate) display: Option<setup_core::settings::Settings>,
     pub(crate) modes: crate::pages::Modes,
+    /// Console settings while that page is shown.
+    pub(crate) console: crate::console::Console,
+    /// The Settings tab shown last (Options opens Settings on it).
+    pub(crate) last_tab: Screen,
+    /// The tab whose Reset is being asked about (`Screen::ResetConfirm`).
+    pub(crate) reset_tab: Screen,
     /// The chosen game's saves page, and the backup asked to be restored.
     pub(crate) saves_view: Option<crate::pages::SavesView>,
     pub(crate) restore: usize,
@@ -302,6 +329,9 @@ impl App {
             cfg,
             games: Vec::new(),
             scan: None,
+            addon_scan: None,
+            addons_found: None,
+            folder_remove: None,
             backgrounds: VecDeque::new(),
             background_load: None,
             sel: 0,
@@ -322,6 +352,7 @@ impl App {
             scanned: None,
             front: Default::default(),
             conversion: None,
+            opt: Default::default(),
             focused: false,
             want: None,
             checks: Default::default(),
@@ -337,6 +368,9 @@ impl App {
             pc: setup_core::pc::read(),
             display: None,
             modes: Default::default(),
+            console: Default::default(),
+            last_tab: Screen::Console,
+            reset_tab: Screen::Display,
             saves_view: None,
             restore: 0,
             steam: Default::default(),
@@ -349,8 +383,9 @@ impl App {
             crate::single::listen(l, app.front.clone(), move || c3.request_repaint());
         }
         app.rescan(&ctx);
-        if app.cfg.games_dir().is_none() {
-            app.go(Screen::Settings);
+        app.move_start_fullscreen();
+        if app.cfg.no_games_folder() {
+            app.open_tab(Screen::Folders);
         }
         app.windows_startup();
         app.update_startup(upd, shooting, single_port);
@@ -365,10 +400,13 @@ impl App {
         self.scanned = None;
         self.sel = 0;
         self.fade_from = None;
-        self.scan = self.cfg.games_dir().cloned().map(|d| {
+        // (No games folder chosen: nothing to read.)
+        self.scan = (!self.cfg.no_games_folder()).then(|| {
             let c = ctx.clone();
-            library::scan(d, self.paths.user.join("os-library"), move || c.request_repaint())
+            library::scan(self.cfg.games_dirs(), self.paths.user.join("os-library"), move || c.request_repaint())
         });
+        let c = ctx.clone();
+        self.addon_scan = Some(library::scan_addons(self.cfg.addons_dirs(), self.paths.cache.join(dsconfig::addons::SEEN_FILE), move || c.request_repaint()));
     }
 
     /// Takes in the games read so far (their pictures made textures), in recent-play order.
@@ -485,7 +523,8 @@ impl App {
                 });
                 self.pad.pause(true);
                 let file = g.e.file.clone();
-                self.running = Some(Running { exit, title: g.e.title.clone(), log: crate::launch::log_file(&self.paths, &g.e), progress: crate::launch::progress_file(&self.paths, &g.e), began: std::time::Instant::now() });
+                let game_paths = self.cfg.game_paths(&self.paths, g.e.stem());
+                self.running = Some(Running { exit, title: g.e.title.clone(), log: crate::launch::log_file(&self.paths, &g.e), progress: crate::launch::progress_file(&self.paths, &g.e), began: std::time::Instant::now(), game_paths });
                 self.screen = Screen::Playing;
                 self.cfg.played(&file);
                 self.save_cfg();
@@ -521,6 +560,9 @@ impl App {
         };
         let r = self.running.take().unwrap();
         self.pad.pause(false);
+        if let Err(e) = crate::config::take_back_settings(&self.paths, &r.game_paths) {
+            self.toast(format!("Could not keep the settings changed in the game: {e}"));
+        }
         // (Presses made during the game are not answered here.)
         self.drop_presses();
         self.focused = false;
@@ -532,137 +574,6 @@ impl App {
             self.toast(format!("{} ended with an error (exit code {code}). Its log: {}", r.title, r.log.display()));
         }
         come_forward(ctx);
-    }
-
-    /// The note shown with the conversion's screens.
-    pub(crate) fn convert_note(&self) -> String {
-        let fname = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match (self.screen, self.conversion.as_ref(), self.games.get(self.sel)) {
-            (Screen::ConvertAsk, _, Some(g)) => {
-                let out = dsconfig::convert::zar_beside(&g.e.path);
-                let what = if g.e.path.is_dir() { "this game's folder" } else { "this .pkg package" };
-                let free = setup_core::install::free_space(&out).map(|f| format!(" Free on that drive: {}.", setup_core::gb(f))).unwrap_or_default();
-                format!(
-                    "Makes {} beside it from {what}: one file that PriSm5 reads in place, and faster than a package. It is checked byte for byte against the original, which is kept until you choose. A package's archive can be larger than the package itself.{free}",
-                    fname(&out)
-                )
-            }
-            (Screen::Converted, Some(c), _) => format!("{} is ready and was checked byte for byte against the original. Keep the original, or delete it to free its space?", fname(&c.out)),
-            (Screen::DeleteConfirm, Some(c), _) => format!("Delete {}? PriSm5 checks it against {} again before deleting. This cannot be undone.", c.source.as_ref().unwrap_or(&c.entry).display(), fname(&c.out)),
-            _ => String::new(),
-        }
-    }
-
-    /// Converts the chosen game into a `.zar` beside it, on a thread of its own.
-    pub(crate) fn start_convert(&mut self, ctx: &egui::Context) {
-        if self.prepared_now() {
-            self.toast("This game's shaders are being prepared from this copy. Stop that first (the game's options, Prepare shaders).");
-            return;
-        }
-        let Some(g) = self.games.get(self.sel) else { return };
-        let entry = g.e.path.clone();
-        let out = dsconfig::convert::zar_beside(&entry);
-        let progress = Arc::new(Mutex::new((Phase::Writing, 0u64, 0u64)));
-        let stop = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let (p2, s2, r2, e2, o2, c2) = (progress.clone(), stop.clone(), result.clone(), entry.clone(), out.clone(), ctx.clone());
-        let thread = std::thread::spawn(move || {
-            let r = library::source(&e2).and_then(|src| {
-                dsconfig::convert::convert(&src, &o2, dsconfig::convert::default_threads(), &|phase, done, total| {
-                    *p2.lock().unwrap() = (phase, done, total);
-                    c2.request_repaint_after(Duration::from_millis(100));
-                    !s2.load(Ordering::Relaxed)
-                })
-                .map(|_| src.path().to_path_buf())
-            });
-            *r2.lock().unwrap() = Some(r);
-            c2.request_repaint();
-        });
-        self.conversion = Some(Conversion { title: g.e.title.clone(), file: g.e.file.clone(), entry, out, progress, stop, result, thread: Some(thread), source: None, deleting: false });
-        self.screen = Screen::Converting;
-    }
-
-    /// A conversion's end: done (the new `.zar` listed and chosen; the player asked about the
-    /// original), stopped or failed (said, back home).
-    fn poll_conversion(&mut self, ctx: &egui::Context) {
-        let Some(c) = self.conversion.as_mut() else { return };
-        if c.source.is_some() && !c.deleting {
-            return;
-        }
-        let Some(r) = c.result.lock().unwrap().take() else { return };
-        if let Some(t) = c.thread.take() {
-            let _ = t.join();
-        }
-        if c.deleting {
-            let c = self.conversion.take().unwrap();
-            self.screen = Screen::Home;
-            match r {
-                Ok(_) => self.toast(format!("The original of {} was deleted; its .zar stays.", c.title)),
-                Err(e) => self.toast(format!("The original of {} could not be deleted: {e}", c.title)),
-            }
-            self.want = c.out.file_name().map(|n| n.to_string_lossy().into_owned());
-            self.rescan(ctx);
-            return;
-        }
-        match r {
-            Ok(source) => {
-                c.source = Some(source);
-                let new_file = c.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let old_file = c.file.clone();
-                self.cfg.renamed(&old_file, &new_file);
-                self.save_cfg();
-                self.screen = Screen::Converted;
-                self.row = 0;
-                self.want = Some(new_file);
-                self.rescan(ctx);
-            }
-            Err(e) => {
-                let title = c.title.clone();
-                self.conversion = None;
-                self.screen = Screen::Home;
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    self.toast(format!("The conversion of {title} was stopped; nothing of it was kept."));
-                } else {
-                    self.toast(format!("{title} could not be converted: {e}. Nothing of it was kept."));
-                }
-            }
-        }
-    }
-
-    /// Deletes the converted original (the package, or the application folder, and the folder
-    /// the games folder listed when nothing else is left in it).
-    pub(crate) fn delete_original(&mut self, ctx: &egui::Context) {
-        let Some(mut c) = self.conversion.take() else { return };
-        if self.prepare.as_ref().is_some_and(|p| p.game == c.entry) {
-            self.toast(format!("The original of {} was kept: its shaders are being prepared from it.", c.title));
-            return;
-        }
-        let Some(src) = c.source.clone() else { return };
-        let (entry, out, progress, stop, result, wake) = (c.entry.clone(), c.out.clone(), c.progress.clone(), c.stop.clone(), c.result.clone(), ctx.clone());
-        *progress.lock().unwrap() = (Phase::Verifying, 0, 0);
-        stop.store(false, Ordering::Relaxed);
-        c.deleting = true;
-        c.thread = Some(std::thread::spawn(move || {
-            let r = dsconfig::convert::delete_verified_original(&src, &out, &|done, total| {
-                *progress.lock().unwrap() = (Phase::Verifying, done, total);
-                wake.request_repaint_after(Duration::from_millis(100));
-                !stop.load(Ordering::Relaxed)
-            }).map(|()| {
-                if entry != src && entry.is_dir() && std::fs::read_dir(&entry).is_ok_and(|mut d| d.next().is_none()) {
-                    let _ = std::fs::remove_dir(&entry);
-                }
-                src
-            });
-            *result.lock().unwrap() = Some(r);
-            wake.request_repaint();
-        }));
-        self.conversion = Some(c);
-        self.screen = Screen::Converting;
-    }
-
-    /// Whether the chosen game's shaders are being prepared now, from the copy chosen.
-    fn prepared_now(&self) -> bool {
-        self.prepare.as_ref().is_some_and(|p| self.games.get(self.sel).is_some_and(|g| g.e.path == p.game))
     }
 
     pub(crate) fn set_owned(&mut self, on: bool) {
@@ -701,8 +612,11 @@ impl App {
 
     /// `--screen`: a page shown as its row would open it.
     fn open_screen(&mut self, s: Screen, ctx: &egui::Context) {
+        if s.tab().is_some() {
+            self.open_tab(s);
+            return;
+        }
         let id = match s {
-            Screen::Display => "display",
             Screen::Saves => "saves",
             Screen::Install => "install",
             Screen::CacheFolder => "cache",
@@ -719,6 +633,17 @@ impl App {
     /// One move from the controller or the keyboard.
     fn act(&mut self, a: Action, ctx: &egui::Context) {
         let n = self.games.len();
+        // (L1 and R1 change Settings' tab from any row of it; elsewhere they are Left and Right.)
+        if let (Some(i), Action::PrevTab | Action::NextTab) = (self.screen.tab(), a) {
+            let m = TABS.len();
+            self.open_tab(TABS[if a == Action::PrevTab { (i + m - 1) % m } else { (i + 1) % m }]);
+            return;
+        }
+        let a = match a {
+            Action::PrevTab => Action::Left,
+            Action::NextTab => Action::Right,
+            a => a,
+        };
         match self.screen {
             Screen::Playing => {}
             Screen::Home => match a {
@@ -726,8 +651,9 @@ impl App {
                 Action::Right if self.sel + 1 < n => self.select(self.sel + 1),
                 Action::Accept => self.play(false),
                 Action::Options if n > 0 => self.go(Screen::Options),
-                Action::Menu | Action::Up => self.go(Screen::Settings),
+                Action::Menu | Action::Up => self.open_tab(self.last_tab),
                 Action::Down => self.open_update_notice(),
+                Action::Back => self.go(Screen::QuitConfirm),
                 _ => {}
             },
             Screen::Converting => {
@@ -768,6 +694,7 @@ impl App {
                         }
                     }
                     Action::Back | Action::Options | Action::Menu => self.back(),
+                    Action::PrevTab | Action::NextTab => {}
                     Action::Accept => {
                         if let Some(r) = rows.get(self.row).filter(|r| r.selectable()).cloned() {
                             self.activate(&r, ctx);
@@ -791,7 +718,7 @@ impl App {
     fn keyboard(&self, ctx: &egui::Context) -> Vec<Action> {
         use egui::Key::*;
         ctx.input(|i| {
-            [(ArrowLeft, Action::Left), (ArrowRight, Action::Right), (ArrowUp, Action::Up), (ArrowDown, Action::Down), (Enter, Action::Accept), (Space, Action::Accept), (Escape, Action::Back), (Backspace, Action::Back), (Tab, Action::Options), (F1, Action::Menu)]
+            [(ArrowLeft, Action::Left), (ArrowRight, Action::Right), (ArrowUp, Action::Up), (ArrowDown, Action::Down), (Enter, Action::Accept), (Space, Action::Accept), (Escape, Action::Back), (Backspace, Action::Back), (Tab, Action::Options), (F1, Action::Menu), (Q, Action::PrevTab), (E, Action::NextTab), (PageUp, Action::PrevTab), (PageDown, Action::NextTab)]
                 .into_iter()
                 .filter(|(k, _)| i.key_pressed(*k))
                 .map(|(_, a)| a)
@@ -801,7 +728,7 @@ impl App {
 
     fn take_shot(&mut self, ctx: &egui::Context) {
         // (After the games are read, the row's moves end before the picture: half a second.)
-        let settled = self.cfg.games_dir().is_none() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
+        let settled = self.cfg.no_games_folder() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
         let ready = self.scan.is_none() && self.background_load.is_none() && settled && self.shot.as_ref().is_some_and(|s| self.started.elapsed() >= s.after);
         if !ready {
             ctx.request_repaint();
@@ -844,10 +771,7 @@ impl eframe::App for App {
             pr.job.stop(&pr.paths);
         }
         if let Some(c) = self.conversion.as_mut() {
-            c.stop.store(true, Ordering::Relaxed);
-            if let Some(t) = c.thread.take() {
-                let _ = t.join();
-            }
+            c.stop_and_wait();
         }
         self.steam_exit();
         self.windows_exit();
@@ -857,6 +781,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_scan(&ctx);
+        if let Some(found) = self.addon_scan.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.addons_found = Some(found);
+            self.addon_scan = None;
+        }
         self.poll_running(&ctx);
         self.poll_conversion(&ctx);
         self.poll_install(&ctx);
@@ -950,10 +878,16 @@ impl App {
         if self.games.is_empty() {
             let msg = if self.scan.is_some() {
                 "Looking for games…".to_string()
-            } else if self.cfg.games_dir().is_none() {
+            } else if self.cfg.no_games_folder() {
                 "Choose the folder with your games in Settings.".to_string()
             } else {
-                format!("No games were found in {}. PriSm5 lists .zar archives, .pkg packages and game folders there.", self.cfg.games_dir().unwrap().display())
+                let dirs = self.cfg.games_dirs();
+                let there: Vec<String> = dirs.iter().filter(|d| d.is_dir()).map(|d| d.display().to_string()).collect();
+                if there.is_empty() {
+                    "The games folders are not there. Plug in their drive, or choose another folder in Settings.".to_string()
+                } else {
+                    format!("No games were found in {}. PriSm5 lists .zar archives, .pkg packages and game folders there.", there.join(", "))
+                }
             };
             p.text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(30.0 * s), DIM);
         } else {
@@ -1201,19 +1135,6 @@ impl App {
         }
     }
 
-    /// The conversion's progress: its phase, a bar, the bytes done, Stop.
-    fn draw_converting(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32) {
-        let Some(c) = &self.conversion else { return };
-        let (phase, done, total) = *c.progress.lock().unwrap();
-        let stopping = c.stop.load(Ordering::Relaxed);
-        let name = c.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let what = if stopping { "Stopping…".to_string() } else { format!("{} ({name})…", phase.text()) };
-        let title = if c.deleting { format!("Checking {} before deletion", c.title) } else { format!("Converting {}", c.title) };
-        if progress_card(ui, p, r, s, &title, &what, done, total, "Stop", stopping) {
-            c.stop.store(true, Ordering::Relaxed);
-        }
-    }
-
     /// An install's progress: its step, a bar, the bytes done, Cancel.
     fn draw_installing(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32) {
         let Some(j) = &self.install else { return };
@@ -1228,7 +1149,7 @@ impl App {
 
     fn draw_hints(&self, p: &egui::Painter, r: Rect, s: f32) {
         let hints: &[(Glyph, &str)] = match self.screen {
-            Screen::Home => &[(Glyph::Cross, "Play"), (Glyph::Triangle, "Options"), (Glyph::Menu, "Settings")],
+            Screen::Home => &[(Glyph::Cross, "Play"), (Glyph::Triangle, "Options"), (Glyph::Menu, "Settings"), (Glyph::Circle, "Quit")],
             Screen::Converting => &[(Glyph::Circle, "Stop")],
             Screen::Installing => &[(Glyph::Circle, "Cancel")],
             Screen::CacheMoving => &[(Glyph::Circle, "Stop")],
@@ -1301,10 +1222,40 @@ impl App {
         self.list_top = top;
         let shown = fits(top);
         let rows_h: f32 = heights[top..top + shown].iter().sum();
-        let h = head + rows_h + 30.0 * s;
+        // (Settings' tabs are all as tall as the screen allows, so the card stays put between them.)
+        let tab = self.screen.tab();
+        let h = if tab.is_some() { max_h } else { head + rows_h + 30.0 * s };
         let card = Rect::from_center_size(r.center(), vec2(w, h));
         p.rect_filled(card, theme::CARD_RADIUS * s, rgb(theme::BACK));
-        p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, &page.title, FontId::proportional(34.0 * s), WHITE);
+        let mut tab_clicked = None;
+        if let Some(at) = tab {
+            // The tab bar: L1 and R1 (LB and RB) at its ends, the tab shown underlined.
+            let ps = self.pad.live().is_none_or(|l| l.playstation);
+            let (l, r) = if ps { ("L1", "R1") } else { ("LB", "RB") };
+            let cy = card.top() + 52.0 * s;
+            let key = |x: f32, t: &str, align: Align2| {
+                let tr = p.text(pos2(x, cy), align, t, FontId::proportional(18.0 * s), DIM);
+                p.rect_stroke(tr.expand2(vec2(8.0, 3.0) * s), 6.0 * s, Stroke::new(1.5 * s, DIM), egui::StrokeKind::Outside);
+            };
+            key(card.left() + 48.0 * s, l, Align2::LEFT_CENTER);
+            key(card.right() - 48.0 * s, r, Align2::RIGHT_CENTER);
+            let (x0, x1) = (card.left() + 110.0 * s, card.right() - 110.0 * s);
+            let wid = (x1 - x0) / TABS.len() as f32;
+            for (i, t) in TABS.iter().enumerate() {
+                let c = pos2(x0 + wid * (i as f32 + 0.5), cy);
+                let chosen = i == at;
+                let tr = p.text(c, Align2::CENTER_CENTER, t.tab_name(), FontId::proportional(if chosen { 27.0 } else { 24.0 } * s), if chosen { WHITE } else { DIM });
+                if chosen {
+                    p.rect_filled(Rect::from_min_max(pos2(tr.left(), tr.bottom() + 8.0 * s), pos2(tr.right(), tr.bottom() + 12.0 * s)), 2.0 * s, ACCENT);
+                }
+                let hit = Rect::from_center_size(c, vec2(wid, 56.0 * s));
+                if !chosen && ui.interact(hit, egui::Id::unique(("tab", i)), Sense::click()).clicked() {
+                    tab_clicked = Some(*t);
+                }
+            }
+        } else {
+            p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, &page.title, FontId::proportional(34.0 * s), WHITE);
+        }
         let mut y = card.top() + 96.0 * s;
         if let Some(g) = note_g {
             p.galley(pos2(card.left() + 40.0 * s, y), g, DIM);
@@ -1383,6 +1334,10 @@ impl App {
         }
         if top + shown < n {
             arrow(y + 6.0 * s, false);
+        }
+        if let Some(t) = tab_clicked {
+            self.open_tab(t);
+            return None;
         }
         clicked
     }
