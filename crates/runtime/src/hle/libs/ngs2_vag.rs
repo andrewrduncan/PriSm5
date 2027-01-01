@@ -12,9 +12,12 @@ pub const UNIT: usize = 16;
 pub const UNIT_SAMPLES: usize = 28;
 const HEADER: usize = 48;
 
-/// The weights of the last four samples, the latest first, in 1/8192. The older kind has these
-/// five (60, 115/-52, 98/-55, 122/-60 in 1/64).
-pub const PREDICTORS: [[i16; 4]; 5] = [[0, 0, 0, 0], [7680, 0, 0, 0], [14720, -6656, 0, 0], [12544, -7040, 0, 0], [15616, -7680, 0, 0]];
+#[path = "ngs2_vag_table.rs"]
+mod table;
+pub use table::PREDICTORS;
+
+/// The predictors of the older kind: the table's first (0, 60, 115/-52, 98/-55, 122/-60 in 1/64).
+const OLDER: usize = 5;
 
 /// The last four samples of a channel, the latest first.
 pub type History = [i32; 4];
@@ -65,7 +68,7 @@ fn fits(units: u32, channels: u32) -> Option<()> {
     units.checked_mul(UNIT as u32 * channels)?.checked_add(HEADER as u32).map(|_| ())
 }
 
-/// None: not such a file, or its samples use a predictor that is not in the table.
+/// None: not such a file, or its samples use a predictor its kind does not have.
 pub fn parse(d: &[u8]) -> Option<File> {
     let word = |o: usize| Some(u32::from_be_bytes(d.get(o..o + 4)?.try_into().ok()?));
     if d.get(..4)? != b"VAGp" {
@@ -77,6 +80,7 @@ pub fn parse(d: &[u8]) -> Option<File> {
         (3 | 0x0002_0001 | 0x0003_0000, &[0, 0, 2, 0]) => 2usize,
         _ => 1,
     };
+    let known = if matches!(version, 0x0002_0001 | 0x0003_0000) { PREDICTORS.len() } else { OLDER };
     let body = d.get(HEADER..)?;
     let body = &body[..size.min(body.len())];
     if rate == 0 || body.len() < UNIT * channels {
@@ -91,7 +95,7 @@ pub fn parse(d: &[u8]) -> Option<File> {
         if flags == 7 && units > 0 && turn.chunks_exact(UNIT).all(filler) {
             break;
         }
-        if turn.chunks_exact(UNIT).any(|u| predictor(u) >= PREDICTORS.len()) {
+        if turn.chunks_exact(UNIT).any(|u| predictor(u) >= known) {
             return None;
         }
         if flags & 4 != 0 {
@@ -175,10 +179,74 @@ pub mod tests {
         assert_eq!(s[0], 1391);
     }
 
+    /// Predictor 127 (1111 in byte 0, 0111 in byte 1), worked out by hand: the weights 5333, 2999,
+    /// 775, -1132 on 1000, -2000, 3000, 500 give 1094000 in 1/8192 = 134; the first half-byte is 3,
+    /// shift 2: 3072. The second is -1: -1024.
+    #[test]
+    fn a_unit_of_the_last_predictor_by_hand() {
+        let mut u = [0u8; UNIT];
+        (u[0], u[1], u[2]) = (0xF2, 0x70, 0xF3);
+        let s = decode(&u, &mut [1000, -2000, 3000, 500]);
+        assert_eq!((s[0], s[1]), (3206, 825));
+    }
+
+    /// The weights are in the right order and each in its place: what a predictor makes of the past
+    /// dies away when nothing is added (with the order turned round 80 of them grow without end).
+    #[test]
+    fn every_predictor_dies_away() {
+        for (p, w) in PREDICTORS.iter().enumerate() {
+            let mut h = [1.0f64, 0.0, 0.0, 0.0];
+            for _ in 0..4000 {
+                let s = w.iter().zip(h).map(|(&a, b)| a as f64 * b).sum::<f64>() / 8192.0;
+                h = [s, h[0], h[1], h[2]];
+                assert!(s.abs() < 5.0, "predictor {p}");
+            }
+            assert!(h[0].abs() < 1e-3, "predictor {p}: {}", h[0]);
+        }
+    }
+
+    /// A file of the newer kind may name all 128, one of the older kind the first five.
+    #[test]
+    fn the_kind_of_the_file_says_which_predictors_it_has() {
+        let unit = |p: usize| { let mut u = [0u8; UNIT]; (u[0], u[1]) = ((p as u8) << 4, p as u8 & 0xF0); u };
+        for (p, newer, older) in [(4, true, true), (5, true, false), (127, true, false), (128, false, false)] {
+            let of = |version| parse(&file(version, 1, 48_000, &unit(p))).is_some();
+            assert_eq!((of(0x0002_0001), of(0x0003_0000), of(0x20), of(3)), (newer, newer, older, older), "{p}");
+        }
+    }
+
+    /// A title's own files, decoded to the end: `VAG_FILES` names a folder of them; beside each goes
+    /// its sound as 16-bit samples. Says the length, the highest sample, how many stand at the
+    /// limit and the largest step between two samples.
+    #[test]
+    #[ignore = "needs a title's VAG files (VAG_FILES)"]
+    fn a_title_s_files_decode_to_their_end() {
+        let mut files: Vec<_> = std::fs::read_dir(std::env::var("VAG_FILES").unwrap()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "vag")).collect();
+        files.sort();
+        assert!(!files.is_empty());
+        for path in files {
+            let d = std::fs::read(&path).unwrap();
+            let f = parse(&d).unwrap_or_else(|| panic!("{path:?} is not read"));
+            let n = f.channels as usize;
+            let mut h = vec![[0; 4]; n];
+            let mut out = vec![0i16; f.units as usize * UNIT_SAMPLES * n];
+            for (k, u) in d[HEADER..].chunks_exact(UNIT).take(f.units as usize * n).enumerate() {
+                for (i, s) in decode(u.try_into().unwrap(), &mut h[k % n]).into_iter().enumerate() {
+                    out[(k / n * UNIT_SAMPLES + i) * n + k % n] = s;
+                }
+            }
+            let peak = out.iter().map(|s| s.unsigned_abs()).max().unwrap();
+            let full = out.iter().filter(|s| matches!(**s, i16::MIN | i16::MAX)).count();
+            let step = (n..out.len()).map(|i| out[i].abs_diff(out[i - n])).max().unwrap_or(0);
+            eprintln!("vag {}: {} bytes, {} channels, {} Hz, {} units = {:.2} s, loop {:?}; peak {peak}, {full} samples at the limit, largest step {step}", path.file_name().unwrap().to_string_lossy(), d.len(), n, f.rate, f.units, f.units as f64 * UNIT_SAMPLES as f64 / f.rate as f64, f.loops);
+            std::fs::write(path.with_extension("s16"), out.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        }
+    }
+
     #[test]
     fn every_predictor_follows_a_tone() {
         let s = tone(28 * 40, 0.09);
-        for p in 0..PREDICTORS.len() {
+        for p in 0..OLDER {
             let d = encode(&s, p, &mut [0; 4]);
             let mut h = [0; 4];
             let got: Vec<i16> = d.chunks_exact(UNIT).flat_map(|u| decode(u.try_into().unwrap(), &mut h)).collect();
