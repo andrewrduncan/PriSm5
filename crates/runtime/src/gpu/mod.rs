@@ -429,7 +429,7 @@ pub mod tune {
         // bytes of the place such threads stand in (0: its own size).
         Tunable { name: "search_rest", env: "DS_SEARCH_REST", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "search_place", env: "DS_SEARCH_PLACE", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 512, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_kin", env: "DS_FILL_KIN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "filled_ways", env: "DS_FILLED_WAYS", default: 8, value: AtomicU64::new(UNSET) },
