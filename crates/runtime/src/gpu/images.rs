@@ -28224,6 +28224,19 @@ mod promote_tests {
     #[cfg(gpu_vulkan)]
     #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
     fn a_depth_arrays_layers_none_of_ours_drew_start_with_their_memory() {
+        depth_array_memory_checks(true);
+    }
+
+    #[test]
+    #[cfg(gpu_vulkan)]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_depth_mapping_change_survives_late_cpu_marks() {
+        depth_array_memory_checks(false);
+    }
+
+    // The second path deliberately omits intermediate looks: a later publication of CPU page
+    // marks must not hide the mapping change. The first keeps the parallel-look coverage.
+    fn depth_array_memory_checks(parallel_looks: bool) {
         const W: u32 = 64;
         const LAYERS: u32 = 24;
         crate::hle::kernel::time::init();
@@ -28295,7 +28308,9 @@ mod promote_tests {
                 let other = target(&Surface { base: base2, layers: 2, ..one }).unwrap();
                 read2 = Some(other.image);
             }
-            assert!(on == 0 || !with(|im| im.depth_looked()), "a recorder in parallel leaves what is to be taken");
+            if parallel_looks {
+                assert!(on == 0 || !with(|im| im.depth_looked()), "a recorder in parallel leaves what is to be taken");
+            }
             with(|im| im.check_depth_waiting());
             assert!(read(0).iter().all(|&x| x == 0.5), "layer 0 is ours: as drawn");
             if on == 0 {
@@ -28325,28 +28340,34 @@ mod promote_tests {
             write(base, 22);
             drop(super::super::track::host_write(base, LAYERS as u64 * slice));
             super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            assert!(on == 0 || !with(|im| im.depth_looked()), "a recorder in parallel leaves what is to be taken");
+            if parallel_looks {
+                assert!(on == 0 || !with(|im| im.depth_looked()), "a recorder in parallel leaves what is to be taken");
+            }
             with(|im| im.check_depth_waiting());
             assert_eq!(read(22), pattern(22), "layer 22 taken once mapped and written");
             assert!(read(3).iter().all(|&x| x == 0.25), "layer 3 is ours: not taken again after a write");
-            // Nothing written since: a recorder in parallel finds so itself, once a frame.
-            let next = || super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            next();
-            with(|im| im.check_depth_waiting());
-            next();
-            assert!(with(|im| im.depth_looked()), "nothing to take");
-            assert_eq!(DEPTH_WAIT_FRAME.load(std::sync::atomic::Ordering::Relaxed), super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), "the frame's look is done");
-            assert_eq!(read(17), pattern(17));
-            // A write of the CPU's alone, known by its marks: left to the one in order, who still finds it.
-            write(base, 5);
-            next();
-            assert!(!with(|im| im.depth_looked()), "layer 5 was written");
-            with(|im| im.check_depth_waiting());
-            assert_eq!(read(5), pattern(5), "layer 5 taken after the recorder in parallel had looked");
+            if parallel_looks {
+                // Nothing written since: a recorder in parallel finds so itself, once a frame.
+                let next = || super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                next();
+                with(|im| im.check_depth_waiting());
+                next();
+                assert!(with(|im| im.depth_looked()), "nothing to take");
+                assert_eq!(DEPTH_WAIT_FRAME.load(std::sync::atomic::Ordering::Relaxed), super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), "the frame's look is done");
+                assert_eq!(read(17), pattern(17));
+                // A write of the CPU's alone, known by its marks: left to the one in order, who still finds it.
+                write(base, 5);
+                next();
+                assert!(!with(|im| im.depth_looked()), "layer 5 was written");
+                with(|im| im.check_depth_waiting());
+                assert_eq!(read(5), pattern(5), "layer 5 taken after the recorder in parallel had looked");
+            }
             // A mapping change over layer 3: its memory is the last writer's, taken again.
             super::super::track::remapped(base + 3 * slice, slice, super::super::track::REMAP_COMMIT);
             super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            assert!(on == 0 || !with(|im| im.depth_looked()), "a recorder in parallel leaves what is to be taken");
+            if parallel_looks {
+                assert!(on == 0 || !with(|im| im.depth_looked()), "a recorder in parallel leaves what is to be taken");
+            }
             with(|im| im.check_depth_waiting());
             assert_eq!(read(3), pattern(3), "layer 3 memory's again after a mapping change over it");
             assert!(read(0).iter().all(|&x| x == 0.5), "layer 0 is ours");
