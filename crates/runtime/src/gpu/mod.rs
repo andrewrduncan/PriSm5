@@ -418,7 +418,7 @@ pub mod tune {
         Tunable { name: "unbind_words", env: "DS_UNBIND_WORDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "page_sums", env: "DS_PAGE_SUMS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reset_twins", env: "DS_RESET_TWINS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "mark_blocks", env: "DS_MARK_BLOCKS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mark_blocks", env: "DS_MARK_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2116,7 +2116,9 @@ pub mod tune {
     }
 
     /// Blocks of the written-bit maps' pages zeroed in one piece when their first page is bound (1),
-    /// not each page at its own bind (0), a submission and a wait every 2 MiB of the mirror.
+    /// not each page at its own bind (0), a submission and a wait every 2 MiB of the mirror. A bind
+    /// alone 21 us instead of 268 (2027-01-01, integrated AMD card, by turns); that GTA VI's stop at
+    /// the film's first frame gets shorter is not shown (four starts).
     const MARK_BLOCKS: usize = 360;
     #[inline]
     pub fn mark_blocks() -> u64 {
