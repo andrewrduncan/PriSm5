@@ -694,6 +694,7 @@ fn a_frame_ends_on_the_clock_of_the_gpus_times() {
 fn stamps_lie_between_submission_and_completion() {
     use crate::platform::os::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use ash::vk;
+    crate::hle::kernel::time::init();
     crate::gpu::vk::init().unwrap();
     let c = crate::gpu::vk::ctx();
     let d = &c.device;
