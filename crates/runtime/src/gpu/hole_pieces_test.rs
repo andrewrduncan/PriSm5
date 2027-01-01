@@ -44,6 +44,9 @@ fn a_late_job_of_the_helper_leaves_the_hole_empty() {
 /// a job for the hole, and the program runs again (what that one read is given).
 fn through_a_hole(before: bool, late: bool) -> ([u32; 3], u32) {
     unsafe { for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] { std::env::set_var(k, v); } }
+    // (As in a game: this thread's write to a page the runtime watches is answered, not fatal.)
+    #[cfg(unix)]
+    crate::platform::signals::ensure_installed().unwrap();
     crate::mem::reserve_guest_range().unwrap();
     assert!(gpu::tune::set("par", 0) && gpu::tune::set("hole_pieces", 64));
     use rdna::asm::{Asm, Src::*};
