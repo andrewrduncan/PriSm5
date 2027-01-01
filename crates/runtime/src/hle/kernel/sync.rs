@@ -1210,6 +1210,75 @@ pub fn cond_broadcast(c: *mut u64) -> i32 {
 }
 
 #[cfg(test)]
+mod timed_wait_desk_tests {
+    use super::*;
+
+    fn timespec(d: Duration) -> [i64; 2] {
+        [d.as_secs() as i64, d.subsec_nanos() as i64]
+    }
+
+    fn unsignalled_cond(deadline: Instant) -> Duration {
+        let mut slot = 0;
+        let c = unsafe { cond_from(&mut slot) }.unwrap();
+        let m = GMutex::new(MUTEX_ERRORCHECK, "timed-wait oracle");
+        assert_eq!(m.lock(None, false), 0);
+        let began = Instant::now();
+        assert_eq!(c.wait(m, Some(deadline)), ETIMEDOUT);
+        let elapsed = began.elapsed();
+        assert_eq!(m.unlock(), 0);
+        elapsed
+    }
+
+    #[test]
+    fn timed_wait_desk_relative_milliseconds_control() {
+        let elapsed = unsignalled_cond(deadline_us(20_000));
+        eprintln!("relative request 20000 us, actual {} us", elapsed.as_micros());
+        assert!(elapsed >= Duration::from_millis(10));
+    }
+
+    #[test]
+    fn timed_wait_desk_unpaused_absolute_control() {
+        let target = super::super::time::clock_value(0).unwrap() + Duration::from_millis(20);
+        let ts = timespec(target);
+        let elapsed = unsignalled_cond(unsafe { deadline_abs(ts.as_ptr()) }.unwrap());
+        eprintln!("unpaused absolute request +20000 us, actual {} us", elapsed.as_micros());
+        assert!(elapsed >= Duration::from_millis(10));
+    }
+
+    #[test]
+    fn timed_wait_desk_future_absolute_after_a_pause() {
+        // The clock is process-global: run this case in a fresh child, without changing
+        // any other test's clock. This is an ordinary pause/resume at divisor 1.
+        if std::env::var_os("PRISM_TIMED_WAIT_ORACLE_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::kernel::sync::timed_wait_desk_tests::timed_wait_desk_future_absolute_after_a_pause", "--nocapture"])
+                .env("PRISM_TIMED_WAIT_ORACLE_CHILD", "1")
+                .env("DS_GUEST_CLOCK_DIV", "1")
+                .output().unwrap();
+            eprintln!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(), "a future guest deadline must remain a future wait after a pause");
+            return;
+        }
+        use super::super::time::{self, Stop};
+        let _ = time::clock_value(0).unwrap();
+        time::stop_clock(Stop::User);
+        std::thread::sleep(Duration::from_millis(120));
+        time::run_clock(Stop::User);
+        assert_eq!(time::clock_div(), 1);
+        let guest = time::clock_value(0).unwrap();
+        let host = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert!(host.saturating_sub(guest) >= Duration::from_millis(100));
+        let ts = timespec(guest + Duration::from_millis(20));
+        let deadline = unsafe { deadline_abs(ts.as_ptr()) }.unwrap();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let elapsed = unsignalled_cond(deadline);
+        eprintln!("divisor 1; host-guest {} us; absolute guest request +20000 us; converted {} us; actual cond wait {} us",
+            host.saturating_sub(guest).as_micros(), remaining.as_micros(), elapsed.as_micros());
+        assert!(elapsed >= Duration::from_millis(10), "a 20 ms guest-future request was not a poll");
+    }
+}
+
+#[cfg(test)]
 mod title_words_tests {
     use super::*;
 
