@@ -30543,6 +30543,9 @@ mod promote_tests {
             im.note_meta_fill(meta, 0x1000, 0);
             assert_eq!(apply(im, &n), 1, "its own draw takes the clear");
             fill(im, &n, 2.0);
+            // (A draw's stamp, which this stand-in leaves out: by it a fill already applied is known
+            // to be over, `applied_fill`.)
+            im.map[&n].used.stamp_drawn(super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             assert!(!im.claim_meta(w, meta, [0, 0]), "nothing pends for the wide one");
             assert_eq!(apply(im, &w), 0);
             assert_eq!(texels(im, &n), [2.0; 2], "the draw after the fill stays");
