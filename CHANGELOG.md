@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.15
+
+### Ghost of Yōtei
+
+- The lake has its water again.
+
+### Assassin's Creed Black Flag Resynced
+
+- The first ship scene runs on a Mac (M4 Max), at about 14 frames a second in Performance mode. On Linux it starts, but we have only reached its setup pages so far.
+
+### Grand Theft Auto VI
+
+- About 1.5 ms less work a frame on our Linux test machine (RX 9070 XT). It is still slow: about 14 frames a second in the opening film and 12 on the boat.
+
+### All games
+
+- Games can load the add-ons you have installed. Street Fighter 6 needs this for its add-on content; we have not been able to try it with a real add-on yet.
+- With HDR off, a game's start screens no longer fill only a quarter of the screen. We saw this in GTA VI.
+- The pause in which shaders are built before play is shorter.
+
 ## 0.2.14
 
 ### Ghost of Yōtei

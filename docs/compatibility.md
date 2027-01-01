@@ -29,7 +29,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 
 The screenshots are captures of PriSm5's own game window.
 
-**Which build.** Unmarked games were tested with what is in the current release, 0.2.14, or older builds.
+**Which build.** Unmarked games were tested with what is in the current release, 0.2.15, or older builds.
 
 - **†** was tested on development builds that are ahead of `main`. Until their fixes reach `main`, these games may not get as far for you.
 
@@ -51,7 +51,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Marvel's Spider-Man 2](#marvels-spider-man-2) † | PPSA08338 | 01.005.001 | **In game** | 2026-12-23 | RX 9070 XT | About 18, street (RX 9070 XT) |
 | [Resident Evil Requiem](#resident-evil-requiem) | PPSA31246 | 01.310.000 | **In game** | 2026-12-27 | RX 9070 XT, M4 Max | About 14 to 17, city street (RX 9070 XT) |
 | [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) | PPSA01649 | 01.113.000 | **In game** | 2026-12-27 | Radeon 8060S, RX 9070 XT | About 6, first mission (RX 9070 XT) |
-| [Assassin's Creed Black Flag Resynced](#assassins-creed-black-flag-resynced) † | PPSA28183 | 01.006.038 | **In game** | 2026-12-31 | M4 Max | About 14, first ship scene, in Performance mode (M4 Max) |
+| [Assassin's Creed Black Flag Resynced](#assassins-creed-black-flag-resynced) | PPSA28183 | 01.006.038 | **In game** | 2026-12-31 | M4 Max | About 14, first ship scene, in Performance mode (M4 Max) |
 | [Jak and Daxter: The Lost Frontier](#jak-and-daxter-the-lost-frontier) | PPSA14325 | 01.000.002 | **In game** | 2026-12-29 | M4 Max | 30, the first area; the game's own rate (M4 Max) |
 | [Street Fighter 6](#street-fighter-6) | PPSA02633 | 01.000.034 | **Menus** | 2026-12-29 | M4 Max | About 54, from the start to mode select (M4 Max) |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-30 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
