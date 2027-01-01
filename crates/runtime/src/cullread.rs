@@ -380,9 +380,11 @@ fn note_known_blank(m: u64, flip: u64) {
 /// section's decal cull (eboot+0xa20ce0, the "XPR_ProjectedDecalCull" job) has the GPU write a
 /// visibility mask, one bit a decal, and stores its pointer at the section's block + 0x160 of the
 /// render context's table; the section's decal draws (eboot+0xa20ca0 -> eboot+0xadabb0) walk it on
-/// the CPU, unfenced as the meshes' masks are. Read before our GPU's write landed, the mask held
+/// the CPU, once the label after the culls' write-back is there (the title's own wait, eboot+0xab6d00).
+/// Read before our GPU's write landed, the mask held
 /// none or part of the section's decals: the walls lost their decals for a frame (a flat roughness
-/// layer and the lighting with it).
+/// layer and the lighting with it). The label came before its results then (`tune fe2_cpw_waited`);
+/// where it comes with them the title's wait is enough and ours is Metal's alone (`titlefix`).
 /// Walks: [seen, waited, us, waits given up after 100 ms, no GPU write known, mask blank at the walk].
 static DECAL_WAITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
@@ -394,6 +396,7 @@ pub static DECAL_WAIT: AtomicU64 = AtomicU64::new(1);
 guest! {
 /// The title's draws of one static section's decals (eboot+0xa20cae, past the walk's early out:
 /// rdi the section, rsi the render context): wait for the GPU's writes of the section's decal mask.
+#[cfg_attr(not(gpu_metal), allow(dead_code))] // (Metal's title fix and the Mac's native title code.)
 pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx) = (r(7), r(6));

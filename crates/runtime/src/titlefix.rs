@@ -232,9 +232,15 @@ const FIXES: &[Fix] = &[
         only_with: None,
         tool_only: false,
     },
-    // ... and the static sections' decal draws (eboot+0xa20cae, `mov eax,[rdi+198h]`, past the
-    // walk's early out) wait for the GPU's writes of the section's decal mask (`cullread::
-    // decal_mask_wait`, 2026-11-20: the equipment menu's wall flicker).
+    // ... and, on Metal only, the static sections' decal draws (eboot+0xa20cae, `mov eax,[rdi+198h]`,
+    // past the walk's early out; `cullread::decal_mask_wait`, 2026-11-20: the equipment menu's wall
+    // flicker). The title waits for these masks itself (the label at [context+120h]+200h, written
+    // behind a flush that writes the L2 back after the decals' culls); ours passed that label on
+    // before its results where a command processor of ours waited on it too. Since 2027-01-01 such
+    // a label comes with its results (`tune fe2_cpw_waited`): after the menu, without this wait,
+    // 179 flashes in 6,550 frames with the labels' old order (3), 0 in 6,574 as they go now.
+    // Metal has not been tried.
+    #[cfg(gpu_metal)]
     Fix {
         name: "decal masks walked after the GPU's writes",
         offset: 0xa20cae,
@@ -795,9 +801,13 @@ mod tests {
         let none: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| false)).collect();
         let inherited: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| true)).collect();
         assert_eq!(none, inherited);
-        assert_eq!(none.iter().filter(|&&on| on).count(), if cfg!(target_os = "macos") { 27 } else { 24 } - !cfg!(gpu_metal) as usize);
-        // (The title's own wait before its draws' mask walks is enough where labels come with their results.)
-        assert_eq!(FIXES.iter().any(|f| f.name.ends_with("(draws)")), cfg!(gpu_metal));
+        // (The title's own waits before these walks are enough where labels come with their results.)
+        let metal_only = ["view masks walked after the GPU's writes (draws)", "decal masks walked after the GPU's writes"];
+        for name in metal_only {
+            assert_eq!(FIXES.iter().any(|f| f.name == name), cfg!(gpu_metal), "{name}");
+        }
+        let left_out = if cfg!(gpu_metal) { 0 } else { metal_only.len() };
+        assert_eq!(none.iter().filter(|&&on| on).count(), if cfg!(target_os = "macos") { 27 } else { 24 } - left_out);
         for (fix, &on) in FIXES.iter().zip(&none) {
             assert_eq!(on, !fix.tool_only, "{}", fix.name);
         }
