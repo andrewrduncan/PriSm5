@@ -37850,6 +37850,7 @@ pub fn status() -> String {
         + &bind_census_line()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
+        + &super::resident::mark_zero_line()
         + &super::resident::slots_line()
         + &super::homes::status()
         + &super::resident::status()

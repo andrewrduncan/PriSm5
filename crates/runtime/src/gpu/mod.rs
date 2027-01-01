@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 360] = [
+    static ALL: [Tunable; 361] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -418,6 +418,7 @@ pub mod tune {
         Tunable { name: "unbind_words", env: "DS_UNBIND_WORDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "page_sums", env: "DS_PAGE_SUMS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reset_twins", env: "DS_RESET_TWINS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mark_blocks", env: "DS_MARK_BLOCKS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2114,6 +2115,14 @@ pub mod tune {
         get(RING_STOCK)
     }
 
+    /// Blocks of the written-bit maps' pages zeroed in one piece when their first page is bound (1),
+    /// not each page at its own bind (0), a submission and a wait every 2 MiB of the mirror.
+    const MARK_BLOCKS: usize = 360;
+    #[inline]
+    pub fn mark_blocks() -> u64 {
+        get(MARK_BLOCKS)
+    }
+
     const UNBIND_WORDS: usize = 357;
 
     /// How many cold words of the mirror (4 MiB each with pages of 64 KiB) one unbind takes, with a
@@ -2543,6 +2552,7 @@ pub mod tune {
         assert_eq!(ALL[351].name, "table_memo");
         assert_eq!(ALL[352].name, "depth_looks");
         assert_eq!(ALL[UNBIND_WORDS].name, "unbind_words");
+        assert_eq!(ALL[MARK_BLOCKS].name, "mark_blocks");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

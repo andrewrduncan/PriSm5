@@ -2903,7 +2903,12 @@ struct Backing {
     /// and their bit pages, zeroed once bound.
     mark_claimed: Vec<u64>,
     mark_pending: Vec<(usize, vk::SparseMemoryBind)>,
-    mark_new: Vec<u64>,
+    /// (With whether it is to be zeroed by itself.)
+    mark_new: Vec<(u64, bool)>,
+    /// Blocks of bit pages zeroed in one piece (`tune mark_blocks`): the block whose unused rest is
+    /// zero once the next bind is done, and those (from this offset on) that bind zeroes.
+    mark_clean: Option<usize>,
+    mark_zero: Vec<(PageMem, u64)>,
     /// Per block of `mems`: its pages bound now, and the pages the mirror unbound, taken first
     /// (`take_page`) from the fullest block; a block of mirror pages left with none bound is freed
     /// (`unback_cold`).
@@ -3556,6 +3561,57 @@ fn mark_page_of(at: u64, map_page: u64, span_end: u64) -> Option<u64> {
     (at < span_end).then(|| page_no(guest_at(at)) * 128 / map_page)
 }
 
+/// The binds of ranges never used before, 2 MiB apart so that each needs a bit page of its own in
+/// every map: what one costs with the bit pages zeroed one by one and by whole blocks
+/// (`tune mark_blocks`), by turns of 16, and every bit page bound reads as zeros either way.
+#[cfg(gpu_vulkan)]
+#[test]
+#[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+fn bit_pages_are_zero_and_cheap() {
+    crate::hle::kernel::time::init();
+    super::vk::init().unwrap();
+    make_mirror_once(&|_| {}).unwrap();
+    make_marks().unwrap();
+    let sm = SPARSE_MARKS.get().expect("sparse maps");
+    let m = MIRROR.get().unwrap();
+    // (Blocks handed out hold something else first, as after a game's own use of the card.)
+    for _ in 0..24 {
+        let Ok(mem) = alloc_block_now(m) else { break };
+        let (b, _) = mark_block_buffer().unwrap();
+        unsafe { ctx().device.bind_buffer_memory(b, mem, 0) }.unwrap();
+        one_off_side(|cmd: hal::CmdBuffer| hal::Cmd::raw(cmd).fill_buffer(b, 0, block_bytes(), 0xdead_beef)).unwrap();
+        unsafe { ctx().device.destroy_buffer(b, None) };
+        free_block_now(mem);
+    }
+    let base = MIRROR_BASE + (20 << 30);
+    let (mut us, mut pages) = ([Vec::new(), Vec::new()], Vec::new());
+    for i in 0..320u64 {
+        let on = (i / 16 + i / 32) % 2;
+        assert!(super::tune::set("mark_blocks", on));
+        let at = base + i * (2 << 20);
+        let t = std::time::Instant::now();
+        back(at, 4096).unwrap();
+        us[on as usize].push(t.elapsed().as_nanos() as f64 / 1e3);
+        pages.push(page_no(at) * 128 / sm.page);
+    }
+    let (dst, _mem, p) = hal::host_buffer(sm.page, hal::BufUsage::TRANSFER_DST).unwrap();
+    for (i, &k) in pages.iter().enumerate() {
+        for (n, &map) in sm.bufs.iter().enumerate() {
+            one_off(|cmd| {
+                let c = hal::BufferCopy { src_offset: k * sm.page, dst_offset: 0, size: sm.page };
+                hal::Cmd::raw(cmd).copy_buffer(map, dst, &[c]);
+            }).unwrap();
+            let got = unsafe { std::slice::from_raw_parts(p as *const u32, (sm.page / 4) as usize) };
+            let bad = got.iter().filter(|&&x| x != 0).count();
+            assert_eq!(bad, 0, "bind {i}, map {n}: words of its bit page not zero, first {:#x}", got.iter().find(|&&x| x != 0).unwrap());
+        }
+    }
+    println!("{}", mark_zero_line());
+    let med = us.map(|mut v| { v.sort_by(f64::total_cmp); (v[v.len() / 2], v.iter().sum::<f64>() / v.len() as f64, v[v.len() * 9 / 10]) });
+    println!("MARK BLOCKS, a bind of a new range, us (median, mean, 90 %): one by one {:.0} {:.0} {:.0}, whole blocks {:.0} {:.0} {:.0}", med[0].0, med[0].1, med[0].2, med[1].0, med[1].1, med[1].2);
+    super::tune::set("mark_blocks", 0);
+}
+
 #[cfg(gpu_vulkan)] // (`super::block`: Vulkan only.)
 #[test]
 fn a_slots_page_has_no_written_bits() {
@@ -3577,15 +3633,84 @@ fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> R
     if g.mark_claimed[w] & bit != 0 {
         return Ok(());
     }
+    let whole = super::tune::mark_blocks() != 0 && whole_mark_blocks(m);
     for i in 0..sm.bufs.len() {
-        let (mem, off, _) = take_page(g, m, alloc_ns, true)?;
+        let (mem, off, b) = take_page(g, m, alloc_ns, true)?;
+        // (No page of it from here on was used: bit pages are handed out in order and stay bound.)
+        if whole && g.mark_clean != Some(b) {
+            g.mark_clean = Some(b);
+            g.mark_zero.push((mem, off));
+        } else if !whole {
+            g.mark_clean = None;
+        }
         g.mark_pending.push((i, vk::SparseMemoryBind::default().resource_offset(k * sm.page).size(sm.page).memory(mem).memory_offset(off)));
     }
     g.mark_claimed[w] |= bit;
-    g.mark_new.push(k);
+    g.mark_new.push((k, !whole));
     Ok(())
 }
 
+
+/// [Binds that waited for bit pages to be zeroed, blocks zeroed in one piece, ns of both, all binds
+/// of `back_in`, their ns].
+static MARK_ZEROED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Their status line ("" before any).
+pub fn mark_zero_line() -> String {
+    let v: Vec<u64> = MARK_ZEROED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v[3] == 0 {
+        return String::new();
+    }
+    format!("    the mirror's binds: {} ({:.0} ms); {} of them zeroed pages of the written-bit maps one by one, {} blocks of such pages were zeroed whole (`tune mark_blocks`): {:.0} ms of it\n", v[3], v[4] as f64 / 1e6, v[0], v[1], v[2] as f64 / 1e6)
+}
+
+/// A plain buffer over a whole block of the mirror's memory, to zero it by: whether the driver
+/// takes that memory for one.
+#[cfg(gpu_vulkan)]
+fn mark_block_buffer() -> Result<(hal::Buffer, vk::MemoryRequirements), String> {
+    let c = ctx();
+    let mut bi = vk::BufferCreateInfo::default().size(block_bytes()).usage(vk::BufferUsageFlags::TRANSFER_DST);
+    if c.families.len() > 1 {
+        bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&c.families);
+    }
+    let b = unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (bit pages' block): {e}"))?;
+    Ok((b, unsafe { c.device.get_buffer_memory_requirements(b) }))
+}
+
+#[cfg(gpu_vulkan)]
+fn whole_mark_blocks(m: &Mirror) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        mark_block_buffer().is_ok_and(|(b, r)| {
+            unsafe { ctx().device.destroy_buffer(b, None) };
+            r.memory_type_bits & (1 << m.mem_type) != 0 && r.size <= block_bytes()
+        })
+    })
+}
+
+#[cfg(not(gpu_vulkan))]
+fn whole_mark_blocks(_m: &Mirror) -> bool {
+    false
+}
+
+/// Zeroes block `mem` of bit pages from `from` to its end, and waits: none of those pages was used
+/// yet. One submission for the 128 pages of a block (128 MiB of the mirror with two maps), where
+/// nearly every bind of a new range waited for one of its own (GTA VI's first frame with its world:
+/// 337 binds in one frame, 2026-01-01).
+#[cfg(gpu_vulkan)]
+fn zero_mark_block(mem: PageMem, from: u64) -> Result<(), String> {
+    let (b, _) = mark_block_buffer()?;
+    let r = unsafe { ctx().device.bind_buffer_memory(b, mem, 0) }
+        .map_err(|e| format!("vkBindBufferMemory (bit pages' block): {e}"))
+        .and_then(|_| one_off_side(|cmd: hal::CmdBuffer| hal::Cmd::raw(cmd).fill_buffer(b, from, block_bytes() - from, 0)));
+    unsafe { ctx().device.destroy_buffer(b, None) };
+    r
+}
+
+#[cfg(not(gpu_vulkan))]
+fn zero_mark_block(_mem: PageMem, _from: u64) -> Result<(), String> {
+    Err("no whole blocks of bit pages here".into())
+}
 
 /// Zeroes the maps' bit pages `pages` (just bound), on the copy queue when
 /// there is one (the main queue would wait for the batches queued there),
@@ -3811,7 +3936,7 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
         c.limits.sparse_address_space_size >> 30
     );
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, mark_clean: None, mark_zero: Vec::new(), claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
     super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, held, None);
     let m = Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), kinds: (0..words).map(|_| std::sync::atomic::AtomicU8::new(0)).collect() };
     note(&format!("mirror: at address {va:#x}; giving the zero page and the page table memory"));
@@ -3865,7 +3990,7 @@ fn make_mirror(_note: &dyn Fn(&str)) -> Result<Mirror, String> {
     let va = hal::buffer_address(buf);
     crate::info!("resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, a placement-sparse buffer, pages of {} KiB; device address {va:#x})", size >> 30, page >> 10);
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, mark_clean: None, mark_zero: Vec::new(), claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
     Ok(Mirror { buf, page, mem_type: 0, type_bits: 0, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), kinds: (0..words).map(|_| std::sync::atomic::AtomicU8::new(0)).collect() })
 }
 
@@ -4145,6 +4270,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         let binds = std::mem::take(&mut g.pending);
         let mbinds = std::mem::take(&mut g.mark_pending);
         let mnew = std::mem::take(&mut g.mark_new);
+        let mzero = std::mem::take(&mut g.mark_zero);
         g.binding = true;
         // (Waited for: binds not waited for, every later submission waiting
         // for a timeline value instead, cost the arrival no less and stalled
@@ -4162,12 +4288,26 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             }
             // The maps' new bit pages zeroed before their mirror pages count
             // as backed (no shader marks them before that).
-            match (r, sm) {
-                (Ok(()), Some(sm)) if !mnew.is_empty() => zero_mark_pages(sm, &mnew),
-                (r, _) => r,
+            let (Ok(()), Some(sm)) = (&r, sm) else { return r };
+            let each: Vec<u64> = mnew.iter().filter(|e| e.1).map(|e| e.0).collect();
+            if each.is_empty() && mzero.is_empty() {
+                return r;
             }
+            let tz = std::time::Instant::now();
+            for &(mem, from) in &mzero {
+                zero_mark_block(mem, from)?;
+            }
+            if !each.is_empty() {
+                zero_mark_pages(sm, &each)?;
+            }
+            MARK_ZEROED[0].fetch_add(!each.is_empty() as u64, Ordering::Relaxed);
+            MARK_ZEROED[1].fetch_add(mzero.len() as u64, Ordering::Relaxed);
+            MARK_ZEROED[2].fetch_add(tz.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            Ok(())
         });
         bind_ns += tb.elapsed().as_nanos() as u64;
+        MARK_ZEROED[3].fetch_add(1, Ordering::Relaxed);
+        MARK_ZEROED[4].fetch_add(tb.elapsed().as_nanos() as u64, Ordering::Relaxed);
         g.binding = false;
         for b in &binds {
             let p = b.resource_offset / m.page;
@@ -4188,9 +4328,11 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         if r.is_ok() {
             MARK_PAGES.fetch_add(mbinds.len() as u64, Ordering::Relaxed);
         } else {
-            for &k in &mnew {
+            for &(k, _) in &mnew {
                 g.mark_claimed[(k / 64) as usize] &= !(1u64 << (k % 64));
             }
+            // (Pages of those blocks claimed meanwhile count on it: the next bind zeroes them.)
+            g.mark_zero.extend(mzero);
         }
         m.bound.notify_all();
         r?;
