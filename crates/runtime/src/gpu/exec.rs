@@ -33646,7 +33646,7 @@ impl Exec {
                         // allocator's record holding it (`engine::record_extent`,
                         // checked live), not 256 MiB (FINDINGS.md 2026-11-09
                         // night: the vista x1.023, the swamp level).
-                        if !sized_by && size > 0 && super::tune::unb_bound() {
+                        if !sized_by && size > 0 && crate::engine::known() && super::tune::unb_bound() {
                             use crate::engine as en;
                             match en::record_extent(base) {
                                 Some(e) if e - base < size => {
