@@ -16430,7 +16430,7 @@ pub(crate) mod tests {
         a.vop1("v_mov_b32", 1, I(0));
         a.vop3("v_add_f32", 2, &[V(1), V(1)], Mods::default());
         a.sopp("s_endpgm", 0);
-        for words in [a.words(), crate::wavered::tests::MIN32.to_vec()] {
+        for words in [a.words(), crate::wavered::tests::MIN32.to_vec()].into_iter().chain((1..=15).map(|change| crate::wavered::tests::sentinel_walk_words(false, change))) {
             let code = crate::decode_program(&words).unwrap();
             let plan = crate::analysis::analyze(&code, 8, 0);
             let mut spec = cs_spec([32, 1, 1]);
@@ -16454,14 +16454,14 @@ pub(crate) mod tests {
     /// The own-lane shortcut needs a proved bounded list walk, not just dead reduction partials.
     #[test]
     fn a_vertex_stages_proved_list_minimum_is_the_lanes_own_value() {
-        for (words, expected) in [(crate::wavered::tests::list_walk_words(0), true), (crate::wavered::tests::MIN32.to_vec(), false)] {
+        for (words, expected, wide) in [(crate::wavered::tests::list_walk_words(0), true, false), (crate::wavered::tests::MIN32.to_vec(), false, false), (crate::wavered::tests::sentinel_walk_words(false, 0), true, false), (crate::wavered::tests::sentinel_walk_words(true, 0), true, true)] {
             let code = crate::decode_program(&words).unwrap();
             let plan = crate::analysis::analyze(&code, 8, 0);
             let mut spec = cs_spec([32, 1, 1]);
             spec.stage = Stage::Vertex;
             spec.user_sgprs = 8;
             spec.user_base = 8;
-            spec.wave64 = false;
+            spec.wave64 = wide;
             spec.resources = vec![ResSpec::Buffer { format: 20, dst_sel: 0xFAC }; plan.resources.len()];
             for enabled in [false, true] {
                 VS_FIRST_LANE_TEST.with(|c| c.set(Some(true)));
