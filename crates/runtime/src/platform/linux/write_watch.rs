@@ -454,6 +454,15 @@ fn arming_check(a: u64, pages: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// A test that needs the async write watch cannot run here (a container may forbid userfaultfd):
+/// said aloud, since it then counts as passed without having tested anything. With
+/// `PRISM5_NEED_WATCH=1` (the gate's run on the machine itself) it fails instead.
+#[cfg(test)]
+pub(crate) fn not_tested(what: &str) {
+    eprintln!("NOT TESTED, {what}: this place forbids the async write watch (userfaultfd)");
+    assert!(std::env::var_os("PRISM5_NEED_WATCH").is_none_or(|v| v != "1"), "{what}: PRISM5_NEED_WATCH=1 and no async write watch");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,7 +472,7 @@ mod tests {
     fn async_wp_shared_pages_kernel_writes_remaps_and_partial_scans() {
         // Pure kernel tests have no Vulkan dependency. Skip only a kernel/permission
         // restriction; --write-watch-check in the relay requires success explicitly.
-        let Ok(mut w) = Watch::new() else { eprintln!("async WP unavailable on this kernel/sandbox"); return };
+        let Ok(mut w) = Watch::new() else { return not_tested("async WP in the kernel") };
         let fd = unsafe { libc::memfd_create(c"async-wp-test".as_ptr(), libc::MFD_CLOEXEC) };
         assert!(fd >= 0);
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -544,7 +553,7 @@ mod tests {
             }
             return;
         };
-        if mode == "uffd" && Watch::new().is_err() { println!("SKIP uffd stress: kernel/sandbox denies async WP"); return; }
+        if mode == "uffd" && Watch::new().is_err() { return not_tested("uffd stress"); }
         crate::mem::reserve_guest_range().unwrap();
         crate::gpu::resident::init_linux_faults();
         crate::platform::signals::ensure_installed().unwrap();
@@ -625,7 +634,7 @@ mod tests {
         if let Ok(mode) = std::env::var("PRISM5_WATCH_CHECK") {
             // An unavailable optional kernel mechanism is covered by the low-level test;
             // the external relay separately fails instead of silently substituting modes.
-            if mode == "uffd" && Watch::new().is_err() { return; }
+            if mode == "uffd" && Watch::new().is_err() { return not_tested("uffd tracking"); }
             crate::hle::kernel::time::init();
             check().unwrap();
             return;
