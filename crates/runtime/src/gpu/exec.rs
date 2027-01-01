@@ -10926,6 +10926,7 @@ pub(super) fn table_infos(kind: (rdna::translate::ImageDim, rdna::translate::Num
         let found = super::tableviews::bindings(kind, none, count as usize, bound, frame, want, |t, w| super::images::held_view(t, w, frame), images, &mut infos);
         if !found {
             keep_array(spare, infos);
+            if mode == 3 { super::tableviews::census(kind, none, count as usize, entries, frame, None); }
             return None;
         }
         if mode == 2 {
@@ -10933,9 +10934,12 @@ pub(super) fn table_infos(kind: (rdna::translate::ImageDim, rdna::translate::Num
                 super::tableviews::compared(own.iter().map(hal::binding_key).eq(infos.iter().map(hal::binding_key)));
             }
         }
+        if mode == 3 { super::tableviews::census(kind, none, count as usize, entries, frame, Some(&infos)); }
         return Some(infos);
     }
-    table_each(dim, none, count, entries, frame, images, seen, spare)
+    let infos = table_each(dim, none, count, entries, frame, images, seen, spare);
+    if mode == 3 { super::tableviews::census((kind.0, kind.1, super::images::ms_real()), none, count as usize, entries, frame, infos.as_deref()); }
+    infos
 }
 
 /// `table_infos` entry by entry.

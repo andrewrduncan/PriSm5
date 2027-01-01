@@ -8,6 +8,10 @@
 //! words are the same and every distinct view still holds, by the same rule as a single view's
 //! memo (`images::ViewMemo::miss`); a view that does not is looked up anew, it alone.
 use super::{desc::Tsharp, hal, images};
+mod census;
+#[cfg(all(test, gpu_vulkan))]
+mod small_race;
+pub(super) use census::observe as census;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Entries from which on a table is kept whole: one that grew at least once. The many small ones
@@ -49,9 +53,9 @@ static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub fn line() -> String {
     let v: Vec<u64> = STATS.iter().map(|c| c.load(Relaxed)).collect();
     if v[0] + v[3] + v[4] == 0 {
-        return String::new();
+        return census::line();
     }
-    format!("    large image tables kept whole (tune table_memo): {} handed out again ({} of them with {} views looked up anew), {} made, {} given up; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4], v[5], v[6])
+    format!("    large image tables kept whole (tune table_memo): {} handed out again ({} of them with {} views looked up anew), {} made, {} given up; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4], v[5], v[6]) + &census::line()
 }
 
 /// Counts a comparison with the look-up entry by entry.

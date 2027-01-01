@@ -2051,7 +2051,8 @@ pub mod tune {
     const TABLE_MEMO: usize = 351;
     /// The views of an image table of 64 entries and more are kept and found again as a whole
     /// while its words and their images stand (`tableviews`); 2: and compared with the look-up
-    /// entry by entry; 0: entry by entry, as before. Live.
+    /// entry by entry; 3: normal 64+ memo plus a counter of 16+ candidates (no lower threshold);
+    /// 0: entry by entry, as before. Live.
     #[inline]
     pub fn table_memo() -> u64 {
         get(TABLE_MEMO)
