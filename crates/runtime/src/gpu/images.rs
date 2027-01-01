@@ -14003,8 +14003,8 @@ struct Chosen {
 }
 
 enum Chose {
-    /// Nothing to upload: (base, size).
-    Done((u64, u64)),
+    /// Nothing to upload: (base, size), and whether a part was passed over unread (not mapped).
+    Done((u64, u64), bool),
     Parts(Chosen),
 }
 
@@ -14867,7 +14867,8 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
         }
         PART_UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         PART_UPLOADS[2].fetch_add(key.levels as u64 * layers as u64, std::sync::atomic::Ordering::Relaxed);
-        return Ok(Chose::Done((t.base, size)));
+        // (With nothing to upload, a part wanted is one that was not mapped.)
+        return Ok(Chose::Done((t.base, size), want.contains(&true)));
     }
     if end == 0 && !first {
         return Err(format!("texture {:#x}+{size:#x} not mapped", t.base));
@@ -15731,6 +15732,8 @@ impl Images {
 /// the cache's messages.
 struct Prepared {
     copy: Option<(Staging, Vec<hal::BufferImageCopy>, usize)>,
+    /// A part was passed over unread: without a copy the image need not hold what memory does.
+    unread: bool,
     size: u64,
     notes: Vec<String>,
 }
@@ -16301,7 +16304,7 @@ fn place_large(job: &RefreshJob) -> Option<Result<Prepared, String>> {
     for again in [false, true] {
         let mut notes = Vec::new();
         let c = match choose_2d(job.key, &job.t, job.parts.as_deref(), job.all || again, job.first, Some(job.region), Some(if copy { Windows::Listed } else { Windows::Made(true) }), &job.keep, &mut notes) {
-            Ok(Chose::Done((_, size))) => return Some(Ok(Prepared { copy: None, size, notes })),
+            Ok(Chose::Done((_, size), unread)) => return Some(Ok(Prepared { copy: None, unread, size, notes })),
             Ok(Chose::Parts(c)) => c,
             Err(e) => return Some(Err(e)),
         };
@@ -16422,7 +16425,7 @@ fn place_large(job: &RefreshJob) -> Option<Result<Prepared, String>> {
                     LARGE_LATER[0].fetch_add(1, Relaxed);
                     LARGE_LATER[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 }
-                return Some(Ok(Prepared { copy: None, size: c.size, notes }));
+                return Some(Ok(Prepared { copy: None, unread: c.skipped > 0, size: c.size, notes }));
             }
         }
     }
@@ -16436,7 +16439,7 @@ fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut notes = Vec::new();
     let Chosen { lay, layers, elem, size, precise, sums_on, mut sums, end, mut regions, zeroed, parts, total, zero_off, detiled, skipped, parts_done, parts_left, t_detile, readers, block, .. } = match choose_2d(job.key, &job.t, job.parts.as_deref(), job.all, job.first, Some(job.region), None, &job.keep, &mut notes)? {
-        Chose::Done((_, size)) => return Ok(Prepared { copy: None, size, notes }),
+        Chose::Done((_, size), unread) => return Ok(Prepared { copy: None, unread, size, notes }),
         Chose::Parts(c) => c,
     };
     let t_alloc0 = std::time::Instant::now();
@@ -16486,7 +16489,7 @@ fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
     if skipped > 0 {
         notes.push(partial_residency_note(job.key, skipped, job.first));
     }
-    Ok(Prepared { copy: Some((st, regions, total)), size, notes })
+    Ok(Prepared { copy: Some((st, regions, total)), unread: skipped > 0, size, notes })
 }
 
 /// The copies of a first upload's unmapped (mip, layer)s from the zero area
@@ -17911,7 +17914,7 @@ impl Images {
             self.report(n);
         }
         let Chosen { lay, layers, elem, block, size, precise, held, gpu, windows, readers, sums_on, mut sums, end, mut regions, zeroed, parts, total, zero_len, zero_off, detiled, skipped, parts_done, parts_left, t_detile, t_table, t_locked, t_chosen, take_ms, t_start, c4_ms, .. } = match chose? {
-            Chose::Done(r) => return Ok(r),
+            Chose::Done(r, _) => return Ok(r),
             Chose::Parts(c) => c,
         };
         let range = |mip: usize, layer: u32| part_range(&lay, elem, mip, layer);
@@ -24130,7 +24133,7 @@ impl Images {
             }
         }
         let unchanged = p.copy.is_none() && hashes.is_none();
-        super::pagesums::upload_ended(&job.key, job.image, job.range, job.first || p.copy.is_some() || !live);
+        super::pagesums::upload_ended(&job.key, job.image, job.range, job.first || p.copy.is_some() || p.unread || !live);
         if let Some((st, regions, _)) = p.copy {
             if !live {
                 out[1].fetch_add(1, Relaxed);
@@ -29649,6 +29652,57 @@ mod promote_tests {
         super::super::tune::set("page_sums", 0);
     }
 
+    /// A check that passes a part over unread (a page of it is not mapped) finds nothing to copy and
+    /// has not looked either: the page marked there must not count as what the image holds, or its
+    /// next mark is answered with 'unchanged' and the image keeps the older bytes.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_part_passed_over_unread_makes_no_page_sure() {
+        const W: u32 = 256;
+        // (Writes found by the marks under test, not by page protection.)
+        unsafe { std::env::set_var("DS_TRACK", "0") };
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0b00_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 56, 9, W, W, 1, 9, 0xfac);
+        let key = Images::key_of(&t).unwrap();
+        let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        assert!(len >= 4 * crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let map = |at: u64, n: u64| crate::mem::MEM.lock().map(at, n, crate::mem::VmaKind::Internal, prot, 0, 0, "passed over test").unwrap();
+        map(base, len);
+        let put = |n: u64, v: u8| unsafe { std::ptr::write_bytes(::platform::guestspace::host(base) as *mut u8, v, n as usize) };
+        let used = || {
+            super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            defer_refreshes(false);
+            with(|im| im.view_as(&t, false, 1, None).map(|_| ())).unwrap();
+            finish_refreshes().unwrap();
+            handed_wait();
+            flush_uploads();
+        };
+        assert!(super::super::tune::set("page_sums", 1));
+        put(len, 0x11);
+        used();
+        for _ in 0..3 {
+            super::super::track::cpu_range(base, 4096, None);
+            used();
+        }
+        assert!(super::super::pagesums::knows(&key), "the page is sure before");
+        let hole = base + len - crate::mem::PAGE;
+        crate::mem::MEM.lock().unmap_range(hole, hole + crate::mem::PAGE);
+        used();
+        put(4096, 0x22);
+        for _ in 0..3 {
+            super::super::track::cpu_range(base, 4096, None);
+            used();
+            assert!(!super::super::pagesums::knows(&key), "a page is sure though the image was not given its bytes");
+        }
+        super::super::tune::set("page_sums", 0);
+    }
+
     /// A texture whose memory the GPU clears through a buffer, and whose first bytes the CPU then
     /// writes again: the image shows them. The sums of its first upload (`SUB_SUMS`) said that
     /// nothing had changed, and it stayed black (until 2027-01-01).
@@ -30713,7 +30767,7 @@ mod refresh_completion_tests {
         im.map.get_mut(&job.key).unwrap().gpu_written = true;
         assert!(!job.lands(&im.map[&job.key]), "written without waiting");
         let dropped = REFRESH_OUT[2].load(Relaxed);
-        im.commit_refresh(&job, Ok(Prepared { copy: None, size: 4096, notes: vec![] }), Some([7; SLICES]), Instant::now()).unwrap();
+        im.commit_refresh(&job, Ok(Prepared { copy: None, unread: false, size: 4096, notes: vec![] }), Some([7; SLICES]), Instant::now()).unwrap();
         assert!(REFRESH_OUT[2].load(Relaxed) > dropped);
         assert_eq!(im.map[&job.key].hashes, Some([42; SLICES]), "nothing committed");
         // Bound as a storage image by a dispatch's binding step.
@@ -30722,7 +30776,7 @@ mod refresh_completion_tests {
         note_awaited(&im.refreshing, &job.key);
         REFRESH_DEFER.with(|d| d.set(previous));
         assert!(job.lands(&im.map[&job.key]));
-        im.commit_refresh(&job, Ok(Prepared { copy: None, size: 4096, notes: vec![] }), Some([7; SLICES]), Instant::now()).unwrap();
+        im.commit_refresh(&job, Ok(Prepared { copy: None, unread: false, size: 4096, notes: vec![] }), Some([7; SLICES]), Instant::now()).unwrap();
         assert_eq!(im.map[&job.key].hashes, Some([7; SLICES]), "committed");
         im.map.get_mut(&job.key).unwrap().image = <hal::Image as hal::AsRaw>::from_raw(2);
         assert!(!job.lands(&im.map[&job.key]), "replaced");
@@ -30743,7 +30797,7 @@ mod refresh_completion_tests {
         im.map.insert(job.key, new_image);
         let replacement = Arc::new(RefreshWait::default());
         im.refreshing.insert(job.key, replacement.clone());
-        let prepared = Prepared { copy: None, size: 4096, notes: vec![] };
+        let prepared = Prepared { copy: None, unread: false, size: 4096, notes: vec![] };
         im.commit_refresh(&job, Ok(prepared), None, Instant::now()).unwrap();
         assert!(im.refreshing.get(&job.key).is_some_and(|w| Arc::ptr_eq(w, &replacement)));
         // A third recording thread still collects the replacement's wait.
