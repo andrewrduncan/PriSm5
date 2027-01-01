@@ -21,7 +21,7 @@ pub const NAP: Option<Duration> = None;
 /// The system's timer ends a sleep up to half a millisecond late: what is shorter is waited out.
 pub fn pause(d: Duration) {
     if d > Duration::from_micros(60) {
-        return crate::platform::thread::short_sleep(d);
+        return crate::thread::short_sleep(d);
     }
     let t = Instant::now();
     while t.elapsed() < d {
