@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 361] = [
+    static ALL: [Tunable; 362] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -418,6 +418,8 @@ pub mod tune {
         Tunable { name: "page_sums", env: "DS_PAGE_SUMS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reset_twins", env: "DS_RESET_TWINS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mark_blocks", env: "DS_MARK_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
+        // The absolute ends of the title's waits count from its own time of day (0: from the host's).
+        Tunable { name: "abs_wait_clock", env: "DS_ABS_WAIT_CLOCK", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2019,6 +2021,7 @@ pub mod tune {
     }
 
     const STOCK_HOLDS: usize = 356;
+    const ABS_WAIT_CLOCK: usize = 361;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
     /// for it first. Live.
@@ -2554,6 +2557,7 @@ pub mod tune {
         assert_eq!(ALL[352].name, "depth_looks");
         assert_eq!(ALL[UNBIND_WORDS].name, "unbind_words");
         assert_eq!(ALL[MARK_BLOCKS].name, "mark_blocks");
+        assert_eq!(ALL[ABS_WAIT_CLOCK].name, "abs_wait_clock");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -3642,6 +3646,12 @@ pub mod tune {
     #[inline]
     pub fn job_idle() -> u64 {
         get(JOB_IDLE)
+    }
+
+    /// Whether the absolute ends of the title's waits count from its own time of day.
+    #[inline]
+    pub fn abs_wait_clock() -> bool {
+        get(ABS_WAIT_CLOCK) != 0
     }
 
     /// Microseconds such a worker sleeps before each further look
