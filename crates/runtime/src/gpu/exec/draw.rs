@@ -4225,7 +4225,7 @@ impl Exec {
         }
         if !d.textures.is_empty() {
             // Texture sync's memo (`sync_textures`) as it would find them.
-            let tag = [self.own_gen, super::INFLIGHT.notes.load(Ordering::Acquire)];
+            let tag = [self.own_gen, super::INFLIGHT.notes.load(Ordering::Acquire), super::super::FRAMES.load(Ordering::Relaxed)];
             if super::super::tune::tex_waits() == 0 || tag != self.tex_clean_tag || !d.textures.iter().all(|r| self.tex_clean.contains(r)) {
                 return Err(6);
             }
