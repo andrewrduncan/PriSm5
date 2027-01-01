@@ -30307,9 +30307,35 @@ impl Exec {
     /// nothing to wait for or release (its forwarded cover only narrows the reads) and is not
     /// run: it cost ~0.75-0.9 us a stage, every one of its steps paid even when all was clean.
     #[inline]
-    fn sync_quick<const COUNT: bool>(&self, reads: &[(u64, u64)]) -> sync_census::Quick {
+    fn sync_quick(&self, reads: &[(u64, u64)]) -> bool {
+        if self.blind() || !super::tune::lane() || !super::tune::clean_pages() || !self.run_writes.is_empty() || self.held_run_writes.is_some() || sync_hooks_on() || super::tune::get_trace_sync() {
+            return false;
+        }
+        // (By region: `tune lane` is on here.)
+        let tag = [0, 0, super::homes::STALE_ADDED.load(Ordering::Acquire)];
+        if tag != self.clean_tag {
+            return false;
+        }
+        for &(a, n) in reads {
+            if n == 0 {
+                continue;
+            }
+            for page in (a >> CLEAN_SHIFT)..=((a + n - 1) >> CLEAN_SHIFT) {
+                let slot = (page as usize) & (CLEAN_SLOTS - 1);
+                if self.clean_pages[slot] != page || self.clean_ctrs[slot] != INFLIGHT.region_now(page << CLEAN_SHIFT) {
+                    return false;
+                }
+            }
+        }
+        super::fe2::c4_reads_known(reads)
+    }
+
+
+    /// The diagnosis version preserves each lazy check, recording its first refusal.
+    #[inline]
+    fn sync_quick_counted(&self, reads: &[(u64, u64)]) -> sync_census::Quick {
         use sync_census::Reason;
-        sync_census::probe::<COUNT>(reads,
+        sync_census::probe::<true>(reads,
             |r| match r {
                 Reason::Blind => self.blind(),
                 Reason::LaneOff => !super::tune::lane(),
@@ -30362,9 +30388,9 @@ impl Exec {
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ResourceSync);
         let count = super::tune::sync_census();
-        let quick = if count { self.sync_quick::<true>(reads) } else { self.sync_quick::<false>(reads) };
-        let census = count.then_some(quick);
-        if quick.accepted() {
+        let census = if count { Some(self.sync_quick_counted(reads)) } else { None };
+        let quick = if let Some(q) = census { q.accepted() } else { self.sync_quick(reads) };
+        if quick {
             if laps() {
                 sync_quick_count();
             }

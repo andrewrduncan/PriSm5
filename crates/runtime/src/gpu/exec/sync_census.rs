@@ -123,7 +123,7 @@ mod tests {
                     assert_eq!(off.accepted(),reference(reads,guards,tag,&slots,region,c4));
                     assert_eq!(on.accepted(),off.accepted());assert_eq!(on.reason,off.reason);assert_eq!(off.pages,0);
                 }}
-            }}}}
+            }}}
         }
     }
     #[test]
