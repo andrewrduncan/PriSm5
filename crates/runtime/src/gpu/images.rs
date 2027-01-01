@@ -29898,6 +29898,12 @@ mod promote_tests {
             });
             if back {
                 put(v);
+                // (The card's bytes land without a mark of the CPU's, which this stand-in leaves.)
+                let _ = super::super::precache::take_written_for(base, LEN, &mut Vec::new(), None, 3);
+                if let Some(region) = with(|im| im.borrowed.get(&key).map(|b| b.region)) {
+                    super::super::track::take_dirty(region);
+                    assert!(!super::super::track::is_dirty(region));
+                }
             }
         };
         put(0x11);
@@ -29913,6 +29919,7 @@ mod promote_tests {
         store(0x44, true);
         flips(LENT_FLIPS);
         assert_eq!(shows(), 0x44, "nothing written since");
+        assert!(with(|im| im.borrowed.contains_key(&key) && im.map[&key].gpu_written), "not given back for our own bytes");
         store(0x45, true);
         if hashed {
             flips(LENT_FLIPS);
