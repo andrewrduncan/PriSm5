@@ -111,15 +111,31 @@ pub fn lookup_gens() -> [u64; 2] {
     [LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire), GPU_IMAGES_GEN.load(std::sync::atomic::Ordering::Acquire)]
 }
 
-/// Generations of the images by address (4,096 buckets): a bucket moves when an image at an
+/// Generations of the images by address (65,536 buckets): a bucket moves when an image at an
 /// address in it is added or removed (`map_insert`, `map_remove`) or a depth plane's newer image
 /// changes (`depth_side_changed`). With GPU_IMAGES_GEN they hold
 /// what a T#'s lookup finds (`Images::lookup` looks at its own address, and at another only
 /// through the GPU-written images' stencil aliases).
-static BASE_GENS: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
+///
+/// So many (256 KiB) that a change seldom outdates what is kept of another address: with 4,096, a
+/// list of 50 textures shares a bucket with one of 50 changes a frame (GTA VI's films) in nearly
+/// half of all frames, by chance alone.
+static BASE_GENS: [std::sync::atomic::AtomicU32; 1 << BASE_GEN_BITS] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << BASE_GEN_BITS];
+const BASE_GEN_BITS: u32 = 16;
 
 fn base_gen(base: u64) -> &'static std::sync::atomic::AtomicU32 {
-    &BASE_GENS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize]
+    &BASE_GENS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BASE_GEN_BITS)) as usize]
+}
+
+/// Addresses as textures have them (4, 64 and 256 KiB apart, in four places of memory) spread over
+/// the generations as by chance: few share one.
+#[test]
+fn few_addresses_share_a_generation() {
+    for step in [0x1000u64, 0x1_0000, 0x4_0000] {
+        let at: std::collections::HashSet<usize> = (0..4096u64).map(|i| base_gen(0x10_0000_0000 + i % 4 * 0x4000_0000 + i / 4 * step) as *const _ as usize).collect();
+        // (4,096 thrown into 65,536 by chance: some 3,970.)
+        assert!(at.len() > 3_800, "{step:#x} apart: {} of 4096", at.len());
+    }
 }
 
 /// What reads of the depth plane at `base` find changed (`Images::newer_depth`).
@@ -2326,20 +2342,87 @@ struct KeyList {
 const KEY_LISTS: usize = 512;
 
 thread_local! {
-    static KEY_LIST_MEMO: std::cell::RefCell<super::fx::Map<u64, KeyList>> = std::cell::RefCell::new(Default::default());
+    static KEY_LIST_MEMO: std::cell::RefCell<super::fx::Map<u64, std::sync::Arc<KeyList>>> = std::cell::RefCell::new(Default::default());
     /// Hashes of lists met of late, by their low bits: a list is kept from its second time on, as
     /// one that never comes again costs more to keep than its look-ups.
     static KEY_LISTS_SEEN: std::cell::RefCell<[u32; 2048]> = const { std::cell::RefCell::new([0; 2048]) };
+    /// The list `stage_keys` last wanted to keep and could not make, a texture of it being in no
+    /// memo of the thread: `ListNote` makes it under the cache's lock.
+    static KEY_LIST_WANTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `tune key_lists` 3: the lists of all threads, by hash. A list says itself whether it holds
+/// (`KeyList::holds`: its T#s word by word, and generations every thread reads alike), so one
+/// thread's answer is the others' too. Without it each recorder makes every list again after each
+/// change of an image, the first time under the cache's lock.
+static SHARED_KEY_LISTS: [parking_lot::RwLock<Option<super::fx::Map<u64, std::sync::Arc<KeyList>>>>; 64] = [const { parking_lot::RwLock::new(None) }; 64];
+/// Lists a part of them keeps at most (4,096 in all, about 16 MiB); full, it forgets its own.
+const SHARED_LISTS: usize = 64;
+
+fn shared_lists(h: u64) -> &'static parking_lot::RwLock<Option<super::fx::Map<u64, std::sync::Arc<KeyList>>>> {
+    &SHARED_KEY_LISTS[(h >> 58) as usize]
+}
+
+/// Keeps `l` for this thread, and with `share` for the others.
+fn keep_list(h: u64, l: std::sync::Arc<KeyList>, share: bool) {
+    if share {
+        let mut g = shared_lists(h).write();
+        let m = g.get_or_insert_with(Default::default);
+        if m.len() >= SHARED_LISTS && !m.contains_key(&h) {
+            m.clear();
+        }
+        m.insert(h, l.clone());
+    }
+    KEY_LIST_MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= key_list_room() {
+            m.clear();
+        }
+        m.insert(h, l);
+    });
+}
+
+/// A stage's list made where its keys are looked up under the cache's lock (`tune key_lists` 3):
+/// begun before the look-ups, so that a change during them leaves a list that does not hold.
+pub struct ListNote(Option<(u64, usize, u64, KeyList)>);
+
+impl ListNote {
+    pub fn begin<'a>(ts: impl Iterator<Item = (&'a Tsharp, bool)> + Clone) -> ListNote {
+        if super::tune::key_lists() < 3 || ts.clone().nth(3).is_none() {
+            return ListNote(None);
+        }
+        #[cfg(target_os = "linux")]
+        if lease::any() {
+            return ListNote(None);
+        }
+        let (h, n) = KeyList::hash(ts.clone());
+        if KEY_LIST_WANTED.with(|w| w.get()) != h && !KEY_LIST_MEMO.with(|m| m.borrow().contains_key(&h)) {
+            return ListNote(None);
+        }
+        let gpu_gen = GPU_IMAGES_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let mut l = KeyList::default();
+        l.note_gens(ts, n);
+        ListNote(Some((h, n, gpu_gen, l)))
+    }
+
+    /// `keys`: those of the T#s given at the beginning, in their order.
+    pub fn done<'a>(self, ts: impl Iterator<Item = (&'a Tsharp, bool)>, keys: &[ImageKey]) {
+        let Some((h, n, gpu_gen, mut l)) = self.0 else { return };
+        l.fill(ts, n, gpu_gen, keys);
+        KEY_LIST_STATS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        keep_list(h, std::sync::Arc::new(l), true);
+    }
 }
 
 /// `tune key_lists`: [stages answered by their list, lists made, lists found outdated or of other
-/// T#s, compared (mode 2), of them different, lists met for the first time].
-static KEY_LIST_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// T#s, compared (modes 2 and 4), of them different, lists met for the first time, stages answered
+/// by another thread's list (modes 3 and 4), lists made under the cache's lock].
+static KEY_LIST_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// `KEY_LIST_STATS`, for the status.
 pub fn key_lists_line() -> String {
     let v = KEY_LIST_STATS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-    format!("    image keys by stage (tune key_lists): {} stages answered by their list, {} lists made, {} found outdated, {} met for the first time; compared {}, different {}\n", v[0], v[1], v[2], v[5], v[3], v[4])
+    format!("    image keys by stage (tune key_lists): {} stages answered by their list, {} lists made, {} found outdated, {} met for the first time; compared {}, different {}; answered by another thread's list {}, lists made under the cache's lock {}\n", v[0], v[1], v[2], v[5], v[3], v[4], v[6], v[7])
 }
 
 fn key_list_room() -> usize {
@@ -2407,6 +2490,16 @@ pub fn stage_keys<'a>(ts: impl Iterator<Item = (&'a Tsharp, bool)> + Clone, out:
     }
     let (h, n) = KeyList::hash(ts.clone());
     let from = out.len();
+    // (A texture this thread's memo has lost since says nothing.)
+    let compare = |out: &[ImageKey]| {
+        let mut one = Vec::new();
+        if (mode == 2 || mode == 4) && each(&mut one) {
+            KEY_LIST_STATS[3].fetch_add(1, Relaxed);
+            if one != out[from..] && KEY_LIST_STATS[4].fetch_add(1, Relaxed) < 8 {
+                crate::warn!("key_lists: a stage's list differs from its textures' keys ({} of {n})", one.len());
+            }
+        }
+    };
     let known = KEY_LIST_MEMO.with(|m| {
         let m = m.borrow();
         let l = m.get(&h)?;
@@ -2418,17 +2511,19 @@ pub fn stage_keys<'a>(ts: impl Iterator<Item = (&'a Tsharp, bool)> + Clone, out:
     });
     if known == Some(true) {
         KEY_LIST_STATS[0].fetch_add(1, Relaxed);
-        if mode == 2 {
-            let mut one = Vec::new();
-            // (A texture this thread's memo has lost since says nothing.)
-            if each(&mut one) {
-                KEY_LIST_STATS[3].fetch_add(1, Relaxed);
-                if one != out[from..] && KEY_LIST_STATS[4].fetch_add(1, Relaxed) < 8 {
-                    crate::warn!("key_lists: a stage's list differs from its textures' keys ({} of {n})", one.len());
-                }
-            }
-        }
+        compare(out);
         return true;
+    }
+    if mode >= 3 {
+        // (Taken out of the lock before it is looked at.)
+        let l = shared_lists(h).read().as_ref().and_then(|m| m.get(&h).cloned());
+        if let Some(l) = l.filter(|l| l.holds(ts.clone(), n)) {
+            out.extend_from_slice(&l.keys);
+            KEY_LIST_STATS[6].fetch_add(1, Relaxed);
+            keep_list(h, l, false);
+            compare(out);
+            return true;
+        }
     }
     if known.is_some() {
         KEY_LIST_STATS[2].fetch_add(1, Relaxed);
@@ -2438,26 +2533,21 @@ pub fn stage_keys<'a>(ts: impl Iterator<Item = (&'a Tsharp, bool)> + Clone, out:
     }
     // (The generations first: a change during the look-up leaves a list that does not hold.)
     let gpu_gen = GPU_IMAGES_GEN.load(Acquire);
-    // (An outdated list is filled again in its own memory.)
-    let mut l = KEY_LIST_MEMO.with(|m| m.borrow_mut().remove(&h)).unwrap_or_default();
+    // (An outdated list is filled again in its own memory, unless another thread holds it too.)
+    let mut l = KEY_LIST_MEMO.with(|m| m.borrow_mut().remove(&h)).and_then(std::sync::Arc::into_inner).unwrap_or_default();
     l.note_gens(ts.clone(), n);
     if !each(out) {
+        KEY_LIST_WANTED.with(|w| w.set(h));
         if known.is_some() {
             // (Outdated as before: it holds for no generation.)
             l.of.clear();
-            KEY_LIST_MEMO.with(|m| m.borrow_mut().insert(h, l));
+            KEY_LIST_MEMO.with(|m| m.borrow_mut().insert(h, std::sync::Arc::new(l)));
         }
         return false;
     }
     KEY_LIST_STATS[1].fetch_add(1, Relaxed);
     l.fill(ts, n, gpu_gen, &out[from..]);
-    KEY_LIST_MEMO.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.len() >= key_list_room() {
-            m.clear();
-        }
-        m.insert(h, l);
-    });
+    keep_list(h, std::sync::Arc::new(l), mode >= 3);
     true
 }
 
@@ -2492,6 +2582,31 @@ fn a_stages_key_list_holds_for_its_textures_and_generations() {
     changed(&|v| drop(v.pop()));
     base_gen(ts[3].0.base).fetch_add(1, Release);
     assert!(!l.holds(it(ts), n), "an image at one of the addresses changed");
+}
+
+/// `tune key_lists` 3: a list one thread made answers another, and no longer once an image at one
+/// of its addresses changed.
+#[test]
+fn a_list_of_one_thread_answers_the_others() {
+    use std::sync::atomic::Ordering::*;
+    let ts: Vec<(Tsharp, bool)> = (0..6u32).map(|i| (Tsharp::decode(&[0x7_9300_00 + i * 64, 56 << 20, 0, 9 << 28 | 0xFAC, 0, 0, 0, 0]), i == 2)).collect();
+    let it = || ts.iter().map(|(t, s)| (t, *s));
+    let (h, n) = KeyList::hash(it());
+    let make = || {
+        let mut l = KeyList::default();
+        let g = GPU_IMAGES_GEN.load(Acquire);
+        l.note_gens(it(), n);
+        l.fill(it(), n, g, &[]);
+        keep_list(h, std::sync::Arc::new(l), true);
+    };
+    let held = || shared_lists(h).read().as_ref().and_then(|m| m.get(&h).cloned()).is_some_and(|l| l.holds(it(), n));
+    // (Other tests' images move the generation of all: made again until it stood still.)
+    assert!((0..1000).any(|_| {
+        std::thread::scope(|s| s.spawn(make).join().unwrap());
+        held()
+    }));
+    base_gen(ts[3].0.base).fetch_add(1, Release);
+    assert!(!held(), "an image at one of the addresses changed");
 }
 
 /// A list filled again in its own memory (`note_gens`, `fill`) against one made new, step by step,
@@ -33441,12 +33556,12 @@ fn race_key_lists() {
     let all: Vec<ImageKey> = ts.iter().map(|t| with(|im| im.resolved_key(t, false)).unwrap()).collect();
     assert_eq!(all.iter().map(|k| k.base).collect::<std::collections::HashSet<_>>().len(), TEX);
     // [stages, ns in the look-ups]
-    let race = |on: bool, again: u64, own: u64, moved: usize| -> [f64; 2] {
-        super::tune::set("key_lists", on as u64);
+    let race = |mode: u64, again: u64, own: u64, moved: usize, threads: u64| -> [f64; 2] {
+        super::tune::set("key_lists", mode);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let sum = parking_lot::Mutex::new([0.0; 2]);
         std::thread::scope(|s| {
-            for n in 0..8u64 {
+            for n in 0..threads {
                 let (ts, all, stop, sum) = (&ts, &all, &stop, &sum);
                 s.spawn(move || {
                     let (mut a, mut x, mut fresh) = ([0.0; 2], n + 1, 1u64 << 32 | n << 24);
@@ -33463,7 +33578,11 @@ fn race_key_lists() {
                         let t0 = std::time::Instant::now();
                         if !stage_keys(list.iter().map(|t| (t, false)), &mut keys) {
                             keys.clear();
-                            with(|im| keys.extend(list.iter().filter_map(|t| im.resolved_key(t, false))));
+                            with(|im| {
+                                let note = ListNote::begin(list.iter().map(|t| (t, false)));
+                                keys.extend(list.iter().filter_map(|t| im.resolved_key(t, false)));
+                                note.done(list.iter().map(|t| (t, false)), &keys);
+                            });
                         }
                         a[1] += t0.elapsed().as_nanos() as f64;
                         a[0] += 1.0;
@@ -33483,14 +33602,14 @@ fn race_key_lists() {
         });
         sum.into_inner()
     };
-    race(true, 100, 100, 48);
+    race(1, 100, 100, 48, 8);
     println!("lists met before, % | key_lists | ns a stage | list hits of stages, %");
     for again in [100u64, 75, 50, 25, 0] {
         let mut rows = Vec::new();
         for p in 0..12u64 {
             let on = (p + p / 2) % 2 == 1;
             let h = KEY_LIST_STATS[0].load(Relaxed);
-            let r = race(on, again, 100, 48);
+            let r = race(on as u64, again, 100, 48, 8);
             rows.push((on, r[1] / r[0], 100.0 * (KEY_LIST_STATS[0].load(Relaxed) - h) as f64 / r[0]));
         }
         for on in [false, true] {
@@ -33512,7 +33631,7 @@ fn race_key_lists() {
             for k in if lot >> 63 == 0 { [0usize, 1] } else { [1, 0] } {
                 super::tune::set("key_list_room", [0, 4096][k]);
                 let h = KEY_LIST_STATS[0].load(Relaxed);
-                let r = race(true, 75, own, 5);
+                let r = race(1, 75, own, 5, 8);
                 ns[k] = r[1] / r[0];
                 all[k].push((ns[k], 100.0 * (KEY_LIST_STATS[0].load(Relaxed) - h) as f64 / r[0]));
             }
@@ -33521,6 +33640,25 @@ fn race_key_lists() {
         let m = |k: usize| { let mut v: Vec<_> = all[k].iter().map(|x| x.0).collect(); v.sort_by(f64::total_cmp); (v[6], all[k].iter().map(|x| x.1).sum::<f64>() / 12.0) };
         println!("ROOM {own} lists come back: 512 kept {:.0} ns a stage ({:.0} % by their list), 4096 kept {:.0} ({:.0} %), 4096 shorter in {won} of 12", m(0).0, m(0).1, m(1).0, m(1).1);
     }
+    // `tune key_lists` 3 against 1: the lists of all threads shared, 1 and 6 threads, 85 % of the
+    // stages naming a list met before (GTA VI's boat), images at 5 or 48 addresses changed every
+    // 2 ms, the order by lot. The keys are compared in every stage.
+    for (threads, own, moved) in [(1u64, 400u64, 5usize), (6, 400, 5), (6, 400, 48), (6, 1500, 5)] {
+        let (mut won, mut all) = (0, [Vec::new(), Vec::new()]);
+        for _ in 0..12 {
+            lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let mut ns = [0.0; 2];
+            for k in if lot >> 63 == 0 { [0usize, 1] } else { [1, 0] } {
+                let r = race([1, 3][k], 85, own, moved, threads);
+                ns[k] = r[1] / r[0];
+                all[k].push(ns[k]);
+            }
+            won += (ns[1] < ns[0]) as u32;
+        }
+        all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+        println!("SHARED {threads} threads, {own} lists, {moved} addresses: own lists {:.0} ns a stage, shared {:.0} (medians), shared shorter in {won} of 12", all[0][6], all[1][6]);
+    }
+    super::tune::set("key_lists", 3);
 }
 
 /// `written_after_clears` with `tune order_stamps`: the image under the key now is noted, also after

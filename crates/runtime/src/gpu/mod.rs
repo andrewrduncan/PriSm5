@@ -375,7 +375,7 @@ pub mod tune {
         Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_ahead", env: "DS_TABLE_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "list_memo", env: "DS_LIST_MEMO", default: 1, value: AtomicU64::new(UNSET) },
@@ -1791,7 +1791,8 @@ pub mod tune {
 
     /// The image keys of a stage's textures are taken as a whole where this thread has met the same
     /// list (`images::stage_keys`); 0: one look-up a texture. 2: both, compared (`profile report`
-    /// counts differences). Live.
+    /// counts differences). 3: the lists of all threads are shared, and made under the image
+    /// cache's lock too where a look-up took it; 4: as 3, compared. Live.
     #[inline]
     pub fn key_lists() -> u64 {
         get(KEY_LISTS)
