@@ -34,7 +34,8 @@ pub enum Read {
     Branch,
 }
 
-/// Those passed, by kind, on the graphics queue and on compute queues. (The last two end no epoch.)
+/// Those passed, by kind, on the graphics queue and on compute queues. (The last two end an
+/// epoch each with `tune rewind_marks`, once their word is read: `Cp::end_scope_after_read`.)
 static READS: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
 
 pub fn note_read(what: Read, compute: bool) {

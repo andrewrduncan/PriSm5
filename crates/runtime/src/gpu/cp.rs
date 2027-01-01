@@ -4804,6 +4804,16 @@ impl Cp {
         self.fe2_sync(None);
     }
 
+    /// After a word of memory was read that decides what runs (COND_EXEC, a branch): the title's CPU
+    /// may have written data before it set the word. With `tune rewind_marks` an epoch ends here;
+    /// without, the REWINDs around such a packet end enough of them. (GTA VI: one a frame.)
+    fn end_scope_after_read(&mut self) {
+        if super::tune::rewind_marks() {
+            super::precache::end_scope(2);
+            self.fe2_sync(None);
+        }
+    }
+
     /// A title submission starts (its command buffers follow): CPU writes
     /// come between submissions, so shared batch-start copies of the
     /// graphics queue are dropped (`gpu::precache`).
@@ -10135,13 +10145,17 @@ impl Cp {
                     let v = if valid(a, 4) { unsafe { rd32(a) } } else { 0xdead_beef };
                     crate::info!("trace cond [{}] for flip {}: COND_EXEC at {at:#x} word {a:#x} = {v:#x}, {} dwords {}", self.name, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, skip, if v == 0 { "skipped" } else { "run" });
                 }
-                if valid(a, 4) && unsafe { rd32(a) } == 0 {
+                let skipped = valid(a, 4) && unsafe { rd32(a) } == 0;
+                self.end_scope_after_read();
+                if skipped {
                     return Flow::Skip(skip);
                 }
             }
             Op::Control(Control::Branch { arguments }) => {
                 super::rewinds::note_read(super::rewinds::Read::Branch, self.compute);
-                return self.branch(at, ir::Branch::decode(arguments, &p));
+                let flow = self.branch(at, ir::Branch::decode(arguments, &p));
+                self.end_scope_after_read();
+                return flow;
             }
             Op::Control(Control::Buffer { address: a, words: size, chain }) => {
                 if chain {
