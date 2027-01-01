@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
 mod map_runs;
+mod texture_facts;
 pub(crate) mod fastpipe;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, EQUAL_SHIFT, start_vs_list, toggle_skip_vs};
 
@@ -2053,9 +2054,9 @@ static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(super) fn whole_runs_line() -> String {
     let v = WHOLE_RUNS.each_ref().map(|c| c.load(Ordering::Relaxed));
     if v == [0; 5] {
-        return map_runs::line();
+        return map_runs::line() + &texture_facts::line();
     }
-    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &map_runs::line()
+    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &map_runs::line() + &texture_facts::line()
 }
 
 /// What the guest's mappings are told apart by: any change of them advances it.
@@ -13468,8 +13469,18 @@ fn bind_gens() -> [u64; 3] {
 }
 
 fn texture_ranges_into(p: &Prepared, out: &mut Vec<((u64, u64), super::desc::Tsharp)>) {
+    let count = super::tune::texture_facts();
+    let from = out.len();
+    texture_ranges_build(&p.resources, out);
+    if count {
+        // Facts only: no early return, and sync_textures/held reads/image hazards stay live.
+        texture_facts::observe(&p.found, super::images::ms_real() as u64, &out[from..]);
+    }
+}
+
+fn texture_ranges_build(resources: &[Resolved], out: &mut Vec<((u64, u64), super::desc::Tsharp)>) {
     let coarse = |t: &super::desc::Tsharp| ((t.base, texture_bytes(t)), *t);
-    for r in p.resources.iter() {
+    for r in resources {
         match r {
             Resolved::Image(t) => out.push(coarse(t)),
             Resolved::ImageTable(e) => out.extend(e.iter().flatten().map(coarse)),
