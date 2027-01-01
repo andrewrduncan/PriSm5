@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub mod draw;
 mod map_runs;
 mod texture_facts;
+mod sync_census;
 pub(crate) mod fastpipe;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, EQUAL_SHIFT, start_vs_list, toggle_skip_vs};
 
@@ -2054,9 +2055,9 @@ static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(super) fn whole_runs_line() -> String {
     let v = WHOLE_RUNS.each_ref().map(|c| c.load(Ordering::Relaxed));
     if v == [0; 5] {
-        return map_runs::line() + &texture_facts::line();
+        return map_runs::line() + &texture_facts::line() + &sync_census::line();
     }
-    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &map_runs::line() + &texture_facts::line()
+    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &map_runs::line() + &texture_facts::line() + &sync_census::line()
 }
 
 /// What the guest's mappings are told apart by: any change of them advances it.
@@ -30306,27 +30307,26 @@ impl Exec {
     /// nothing to wait for or release (its forwarded cover only narrows the reads) and is not
     /// run: it cost ~0.75-0.9 us a stage, every one of its steps paid even when all was clean.
     #[inline]
-    fn sync_quick(&self, reads: &[(u64, u64)]) -> bool {
-        if self.blind() || !super::tune::lane() || !super::tune::clean_pages() || !self.run_writes.is_empty() || self.held_run_writes.is_some() || sync_hooks_on() || super::tune::get_trace_sync() {
-            return false;
-        }
-        // (By region: `tune lane` is on here.)
-        let tag = [0, 0, super::homes::STALE_ADDED.load(Ordering::Acquire)];
-        if tag != self.clean_tag {
-            return false;
-        }
-        for &(a, n) in reads {
-            if n == 0 {
-                continue;
-            }
-            for page in (a >> CLEAN_SHIFT)..=((a + n - 1) >> CLEAN_SHIFT) {
+    fn sync_quick<const COUNT: bool>(&self, reads: &[(u64, u64)]) -> sync_census::Quick {
+        use sync_census::Reason;
+        sync_census::probe::<COUNT>(reads,
+            |r| match r {
+                Reason::Blind => self.blind(),
+                Reason::LaneOff => !super::tune::lane(),
+                Reason::CleanPagesOff => !super::tune::clean_pages(),
+                Reason::RunWrites => !self.run_writes.is_empty(),
+                Reason::HeldWrites => self.held_run_writes.is_some(),
+                Reason::Hooks => sync_hooks_on(),
+                Reason::Trace => super::tune::get_trace_sync(),
+                _ => unreachable!(),
+            },
+            || [0, 0, super::homes::STALE_ADDED.load(Ordering::Acquire)] == self.clean_tag,
+            |page| {
                 let slot = (page as usize) & (CLEAN_SLOTS - 1);
-                if self.clean_pages[slot] != page || self.clean_ctrs[slot] != INFLIGHT.region_now(page << CLEAN_SHIFT) {
-                    return false;
-                }
-            }
-        }
-        super::fe2::c4_reads_known(reads)
+                sync_census::page_reason(self.clean_pages[slot], page,
+                    || self.clean_ctrs[slot] == INFLIGHT.region_now(page << CLEAN_SHIFT))
+            },
+            || super::fe2::c4_reads_known(reads))
     }
 
     /// `sync_for_stage` of a command of `programs`, left out where they never needed it (`still`).
@@ -30345,6 +30345,12 @@ impl Exec {
         self.sync_for_stage(reads, why)
     }
 
+    #[inline]
+    fn sync_census_finish(census: Option<sync_census::Quick>, reads: &[(u64, u64)], full: bool, waited: bool) -> bool {
+        if let Some(q) = census { sync_census::observe(q, reads, full, waited); }
+        waited // Always the real original answer, including waits/stops and diagnostic checks.
+    }
+
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         if self.deferred && !self.held {
             self.chunk_reads.extend_from_slice(reads);
@@ -30355,12 +30361,15 @@ impl Exec {
             }
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ResourceSync);
-        if self.sync_quick(reads) {
+        let count = super::tune::sync_census();
+        let quick = if count { self.sync_quick::<true>(reads) } else { self.sync_quick::<false>(reads) };
+        let census = count.then_some(quick);
+        if quick.accepted() {
             if laps() {
                 sync_quick_count();
             }
             if !page_memo_check_on() {
-                return false;
+                return Self::sync_census_finish(census, reads, false, false);
             }
             // (Diagnosis: the full sync as well; a wait it finds is a wrong answer.)
             let w = self.sync_for_full(reads, why);
@@ -30368,9 +30377,10 @@ impl Exec {
             if w && PAGE_MEMO_CHECKS[10].fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu[{}]: lean sync check: reads {:x?} answered clean, the full sync waited", self.name, &reads[..reads.len().min(4)]);
             }
-            return w;
+            return Self::sync_census_finish(census, reads, true, w);
         }
-        self.sync_for_full(reads, why)
+        let w = self.sync_for_full(reads, why);
+        Self::sync_census_finish(census, reads, true, w)
     }
 
     fn sync_for_full(&mut self, reads: &[(u64, u64)], why: usize) -> bool {

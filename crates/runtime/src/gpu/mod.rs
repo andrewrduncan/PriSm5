@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 355] = [
+    static ALL: [Tunable; 356] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -413,6 +413,7 @@ pub mod tune {
         Tunable { name: "depth_looks", env: "DS_DEPTH_LOOKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "map_run_memo", env: "DS_MAP_RUN_MEMO", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "texture_facts", env: "DS_TEXTURE_FACTS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "sync_census", env: "DS_SYNC_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1982,6 +1983,13 @@ pub mod tune {
     const TWO_STENCILS: usize = 350;
     const MAP_RUN_MEMO: usize = 353;
     const TEXTURE_FACTS: usize = 354;
+    const SYNC_CENSUS: usize = 355;
+
+    /// Why the original quick sync refuses, and whether its full path then waited. Census only.
+    #[inline]
+    pub fn sync_census() -> bool {
+        get(SYNC_CENSUS) != 0
+    }
 
     /// Retained-stage texture-range facts, admission counter ONLY: rebuilds the original
     /// list and compares identity hits. No native image, upload or hazard work is omitted.
@@ -2486,6 +2494,8 @@ pub mod tune {
         assert_eq!(ALL[TWO_STENCILS].name, "two_stencils");
         assert_eq!(ALL[MAP_RUN_MEMO].name, "map_run_memo");
         assert_eq!(ALL[TEXTURE_FACTS].name, "texture_facts");
+        assert_eq!(ALL[SYNC_CENSUS].name, "sync_census");
+        assert_eq!(ALL[SYNC_CENSUS].default, 0);
         assert_eq!(ALL[351].name, "table_memo");
         assert_eq!(ALL[352].name, "depth_looks");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
