@@ -83,7 +83,8 @@ pub fn rg_page_readable(a: u64, len: u64) -> Option<bool> {
         let leaf = unsafe { &*p };
         let i = (g % per) as usize;
         let (w, b) = (i / 64, 1u64 << (i % 64));
-        if leaf.ok[w].load(Ordering::Acquire) & b == 0 {
+        let whole = whole_from(leaf.ok[w].load(Ordering::Acquire), i);
+        if whole == 0 {
             if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
                 return Some(false);
             }
@@ -103,9 +104,18 @@ pub fn rg_page_readable(a: u64, len: u64) -> Option<bool> {
                 return None;
             }
         }
-        g += 1;
+        g += whole.max(1);
     }
     Some(true)
+}
+
+/// How many granules from number `i` of a leaf on are whole, as far as its word `ok` of the map
+/// reaches: a walk over a large range takes them in one step (64 granules, 4 MiB, a word). GTA
+/// VI's buffers over 16 MiB are 148 MiB on average, 2,400 granules, and were walked one by one.
+#[inline]
+fn whole_from(ok: u64, i: usize) -> u64 {
+    // (The shift brings zeros in from above, so the count ends at the word's end by itself.)
+    (!(ok >> (i % 64))).trailing_zeros() as u64
 }
 
 static RG: [std::sync::atomic::AtomicPtr<RgLeaf>; RG_LEAVES] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; RG_LEAVES];
@@ -222,13 +232,14 @@ pub fn rg_readable(a: u64, len: u64, checked: impl FnOnce(u64, u64, u64, bool) -
         let leaf = unsafe { &*p };
         let i = (g % per) as usize;
         let (w, b) = (i / 64, 1u64 << (i % 64));
-        if leaf.ok[w].load(Ordering::Acquire) & b == 0 {
+        let whole = whole_from(leaf.ok[w].load(Ordering::Acquire), i);
+        if whole == 0 {
             if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
                 return checked(a, len, end, false);
             }
             mixed = true;
         }
-        g += 1;
+        g += whole.max(1);
     }
     if mixed {
         None
@@ -262,8 +273,9 @@ pub fn rg_readable_end(from: u64, end: u64) -> Option<u64> {
         let leaf = unsafe { &*p };
         let i = (g % per) as usize;
         let (w, b) = (i / 64, 1u64 << (i % 64));
-        if leaf.ok[w].load(Ordering::Acquire) & b != 0 {
-            a = ge;
+        let whole = whole_from(leaf.ok[w].load(Ordering::Acquire), i);
+        if whole != 0 {
+            a = (gs + (whole << RG_SHIFT)).min(end);
             continue;
         }
         if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
@@ -373,5 +385,159 @@ pub fn update(table: &crate::guestmem::MappingTable, start: u64, end: u64) {
         }
         rg_set_range(g, g + 1, false, any_ok);
         g += 1;
+    }
+}
+
+#[cfg(test)]
+mod whole_words {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// (ok, mixed, pages) of granule `g`; None without its leaf.
+    #[inline(always)]
+    fn granule(g: u64) -> Option<(bool, bool, u32)> {
+        let per = RG_LEAF_GRANULES as u64;
+        let p = RG[(g / per) as usize].load(Ordering::Acquire);
+        if p.is_null() {
+            return None;
+        }
+        let leaf = unsafe { &*p };
+        let i = (g % per) as usize;
+        if leaf.ok[i / 64].load(Ordering::Acquire) >> (i % 64) & 1 != 0 {
+            return Some((true, false, 0));
+        }
+        Some((false, leaf.mixed[i / 64].load(Ordering::Acquire) >> (i % 64) & 1 != 0, leaf.pages[i].load(Ordering::Acquire)))
+    }
+
+    /// `rg_readable_end` granule by granule, as it was.
+    fn end_before(from: u64, end: u64) -> Option<u64> {
+        if from >= end || from < GUEST_BASE || end > GUEST_END {
+            return None;
+        }
+        let mut a = from;
+        while a < end {
+            let gs = a >> RG_SHIFT << RG_SHIFT;
+            let ge = (gs + RG_GRAN).min(end);
+            let Some((ok, mixed, bits)) = granule(a >> RG_SHIFT) else { return Some(a) };
+            if ok {
+                a = ge;
+                continue;
+            }
+            if !mixed {
+                return Some(a);
+            }
+            if bits & RG_PAGES_VALID == 0 {
+                return None;
+            }
+            let (lo, hi) = ((a - gs) >> 12, ((ge - 1) - gs) >> 12);
+            let stop = lo + u64::from((!(bits >> lo)).trailing_zeros());
+            if stop <= hi {
+                return Some((gs + (stop << 12)).max(a));
+            }
+            a = ge;
+        }
+        Some(end)
+    }
+
+    /// `rg_readable` granule by granule, as it was.
+    fn readable_before(a: u64, len: u64) -> Option<bool> {
+        let mut some_mixed = false;
+        for g in a >> RG_SHIFT..=(a + len - 1) >> RG_SHIFT {
+            match granule(g) {
+                Some((true, ..)) => {}
+                Some((false, true, _)) => some_mixed = true,
+                _ => return Some(false),
+            }
+        }
+        if some_mixed { None } else { Some(true) }
+    }
+
+    /// `rg_page_readable` page by page.
+    fn pages_before(a: u64, len: u64) -> Option<bool> {
+        for p in a >> 12..=(a + len - 1) >> 12 {
+            match granule(p >> 4) {
+                Some((true, ..)) => {}
+                Some((false, true, bits)) if bits & RG_PAGES_VALID == 0 => return None,
+                Some((false, true, bits)) if bits >> (p & 15) & 1 != 0 => {}
+                _ => return Some(false),
+            }
+        }
+        Some(true)
+    }
+
+    fn same(a: u64, len: u64) {
+        assert_eq!(rg_readable(a, len, |_, _, _, yes| Some(yes)), readable_before(a, len), "readable {a:#x}+{len:#x}");
+        assert_eq!(rg_readable_end(a, a + len), end_before(a, a + len), "end {a:#x}+{len:#x}");
+        assert_eq!(rg_page_readable(a, len), pages_before(a, len), "pages {a:#x}+{len:#x}");
+    }
+
+    /// Ranges over whole, mixed and missing granules, over the ends of words and of a leaf.
+    #[test]
+    fn words_at_a_time_answer_as_granules_did() {
+        // (256 granules before a leaf's end, and as many behind it.)
+        let base = 0x7e0_4000_0000u64 - 256 * RG_GRAN;
+        let g = base >> RG_SHIFT;
+        let mut x = 88_172_645_463_325_252u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        for round in 0..200 {
+            rg_set_range(g, g + 512, true, false);
+            for _ in 0..round % 7 {
+                let at = g + next(512);
+                match next(4) {
+                    0 => rg_set_range(at, at + 1, false, false),
+                    1 => {
+                        rg_set_pages(at, 0);
+                        rg_set_range(at, at + 1, false, true);
+                    }
+                    _ => {
+                        rg_set_pages(at, RG_PAGES_VALID | (0xffffu32 >> next(17)));
+                        rg_set_range(at, at + 1, false, true);
+                    }
+                }
+            }
+            for n in [1, 63, 64, 65, 128, 256, 257, 512] {
+                same(base, n * RG_GRAN);
+                same(base + next(512 - n + 1) * RG_GRAN, n * RG_GRAN);
+            }
+            for _ in 0..100 {
+                let a = next(512 * RG_GRAN - 1);
+                same(base + a, 1 + next(512 * RG_GRAN - a));
+            }
+        }
+        rg_set_range(g, g + 512, false, false);
+        // (A leaf that was never made ends the walk.)
+        same(0x7f8_0000_0000, 8 * RG_GRAN);
+    }
+
+    /// The isolated race: where a readable buffer ends, by size.
+    #[test]
+    #[ignore]
+    fn race_words_at_a_time() {
+        let base = 0x7c0_0000_0000u64;
+        rg_set_range(base >> RG_SHIFT, (base >> RG_SHIFT) + 8192, true, false);
+        for (what, size) in [("64 KiB", 1u64 << 16), ("1 MiB", 1 << 20), ("16 MiB", 16 << 20), ("148 MiB", 148 << 20)] {
+            let n = (200_000_000 / (size >> RG_SHIFT).max(50)).min(400_000);
+            let run = |before: bool| {
+                let t0 = std::time::Instant::now();
+                for i in 0..n {
+                    let a = std::hint::black_box(base + (i % 512) * 0x5100);
+                    std::hint::black_box(if before { end_before(a, a + size) } else { rg_readable_end(a, a + size) });
+                }
+                t0.elapsed().as_nanos() as f64 / n as f64
+            };
+            run(true);
+            let pairs: Vec<String> = (0..6)
+                .map(|p| {
+                    let (a, b) = if p % 2 == 0 { let a = run(true); (a, run(false)) } else { let b = run(false); (run(true), b) };
+                    format!("{a:.1}>{b:.1}")
+                })
+                .collect();
+            println!("{what}: ns a question, before>now: {}", pairs.join(" "));
+        }
     }
 }
