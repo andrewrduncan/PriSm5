@@ -409,8 +409,8 @@ pub mod tune {
         Tunable { name: "first_feeds", env: "DS_FIRST_FEEDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "whole_arrays", env: "DS_WHOLE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "two_stencils", env: "DS_TWO_STENCILS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "table_memo", env: "DS_TABLE_MEMO", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "depth_looks", env: "DS_DEPTH_LOOKS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "table_memo", env: "DS_TABLE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "depth_looks", env: "DS_DEPTH_LOOKS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
