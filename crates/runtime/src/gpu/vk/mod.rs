@@ -737,6 +737,14 @@ fn init_inner() -> Result<(), String> {
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
         #[cfg(target_os = "linux")]
         let image_export = image_export::device_extensions(&instance, pdev, props.vendor_id, &dev_has, &mut dexts);
+        // (`sysstock::apart`: amdgpu only, the one driver whose lock was measured.)
+        #[cfg(target_os = "linux")]
+        if crate::gpu::tune::stock_apart() && props.vendor_id == 0x1002 && dev_has(ash::khr::external_memory_fd::NAME) {
+            if !dexts.iter().any(|&e| CStr::from_ptr(e) == ash::khr::external_memory_fd::NAME) {
+                dexts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+            }
+            super::sysstock::APART.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // Stencil export for feeding a multisampled stencil from its colour view in one draw
         // (`Exec::feed_stencil`), only with `tune msaa_real`: without it eight draws, one a bit.
         // (Off, the device's extensions and so its pipelines' contract stay as they were.)
@@ -3585,6 +3593,8 @@ impl Ctx {
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
         let ai = if addressed && self.device_addresses { ai.push_next(&mut fl) } else { ai };
+        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let ai = if super::sysstock::marks() { ai.push_next(&mut export) } else { ai };
         let t0 = std::time::Instant::now();
         let r = unsafe { timed_alloc(&self.device, &ai, limit::Class::Frame) };
         note_alloc("system memory for want of video memory", size, t0);

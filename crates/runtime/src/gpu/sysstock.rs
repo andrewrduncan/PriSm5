@@ -113,6 +113,54 @@ fn wanted() -> usize {
     super::tune::system_stock() as usize
 }
 
+/// Whether the thread's requests keep nobody waiting (`tune stock_apart`, where the device has it).
+///
+/// amdgpu makes ordinary memory under one lock of the whole process (its pages share the page
+/// table's reservation), and holds it while the kernel looks for pages: on an RX 9070 XT, 512 MiB
+/// asked for by one thread kept another's 2 MiB waiting for all of its 33 to 73 ms, video memory
+/// too. Memory marked exportable has a lock of its own: 0.5 ms at most (2027-01-01). It costs an
+/// entry in each submission's list, so only pieces and blocks of the stock are marked. (Vulkan
+/// wants images bound to such memory made for export as well; RADV makes no difference, and other
+/// drivers get no mark.)
+pub(super) fn apart() -> bool {
+    APART.load(Relaxed) && super::tune::stock_apart()
+}
+
+/// Whether this thread's next allocation is to be marked so.
+pub(super) fn marks() -> bool {
+    apart() && std::thread::current().name() == Some(THREAD)
+}
+
+/// Set as the device is made with VK_KHR_external_memory_fd, on amdgpu.
+pub(super) static APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pieces of the first filling with `available` bytes free in the system: a part in 32, from `least`
+/// up to 1 GiB. (A change of scene in GTA VI moved up to 2 GiB of images to system memory, half the
+/// starts had 945 MiB there at most: 152 starts.)
+fn first_pieces(available: u64, least: usize) -> usize {
+    ((available / 32 / PIECE) as usize).min((1 << 30) / PIECE as usize).max(least)
+}
+
+/// How many pieces are to be ready with `used` in use: the rest of the first filling, never fewer
+/// than `least`.
+fn ready_wanted(first: usize, used: usize, least: usize) -> usize {
+    first.saturating_sub(used).max(least)
+}
+
+/// `ready_wanted` of this process, by the memory free when it was first asked.
+fn target(g: &State) -> usize {
+    static FIRST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if !apart() || wanted() == 0 {
+        return wanted();
+    }
+    let first = *FIRST.get_or_init(|| {
+        let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let kib = text.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok());
+        first_pieces(kib.unwrap_or(0) << 10, wanted())
+    });
+    ready_wanted(first, g.pieces.iter().flatten().count(), wanted())
+}
+
 /// Room for `size` bytes in the pieces of memory type `ty`, else in a ready one, which is in use
 /// then: (its number, its memory, where).
 fn place(g: &mut State, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64)> {
@@ -192,7 +240,8 @@ pub(super) fn put_off(req: &vk::MemoryRequirements) -> bool {
 /// An image's range of piece `i` is free (its batches are done).
 pub(super) fn give(i: u32, at: u64, size: u64) {
     let mut g = STATE.lock();
-    release(&mut g, i as usize, at, size, wanted());
+    let keep = target(&g);
+    release(&mut g, i as usize, at, size, keep);
     ask(&mut g);
 }
 
@@ -297,7 +346,7 @@ fn short_staging(g: &State) -> bool {
 }
 
 fn short(g: &State) -> bool {
-    g.ty.is_some_and(|ty| g.ready.iter().filter(|r| r.0 == ty).count() < wanted()) && g.denied.is_none_or(|t| t.elapsed() >= COOL)
+    g.ty.is_some_and(|ty| g.ready.iter().filter(|r| r.0 == ty).count() < target(g)) && g.denied.is_none_or(|t| t.elapsed() >= COOL)
 }
 
 fn block_short(g: &State) -> bool {
@@ -332,7 +381,7 @@ fn helper() {
         let bare = [g.bare, g.no_ring].iter().flatten().any(|t| t.elapsed() >= BARE);
         let first = first_fill(COUNTS[2].load(Relaxed), wanted() as u64, staging, super::tune::ring_stock() == 0 || !super::tune::stock_holds(), COUNTS[4].load(Relaxed));
         drop(g);
-        if back.is_empty() && !first && !bare && !large_free() {
+        if back.is_empty() && !first && !bare && !apart() && !large_free() {
             COUNTS[8].fetch_add(1, Relaxed);
             std::thread::sleep(LOOK);
             g = STATE.lock();
@@ -450,6 +499,22 @@ mod tests {
         assert!(first_fill(9, 4, false, true, 0) && !first_fill(9, 4, false, true, 1));
         // Rings from a stock of their own: none made here is no sign of a first filling.
         assert!(!first_fill(4, 4, false, false, 0));
+    }
+
+    #[test]
+    fn the_first_filling_goes_by_free_memory_and_what_is_used_counts() {
+        let gib = 1u64 << 30;
+        assert_eq!([27, 64, 8, 2, 0].map(|a| first_pieces(a * gib, 4)), [27, 32, 8, 4, 4]);
+        assert_eq!([0, 20, 27, 60].map(|used| ready_wanted(27, used, 4)), [27, 7, 4, 4]);
+    }
+
+    /// Only the stock's own thread marks its memory: an image that asks the driver itself does not.
+    #[test]
+    fn no_other_thread_marks_its_memory() {
+        assert!(!marks());
+        let on = |name: &str| std::thread::Builder::new().name(name.into()).spawn(|| (apart(), marks())).unwrap().join().unwrap();
+        let (any, own) = (on("gpu-gfx"), on(THREAD));
+        assert!(!any.1 && own.1 == own.0);
     }
 
     #[test]

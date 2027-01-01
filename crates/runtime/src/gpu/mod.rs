@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 364] = [
+    static ALL: [Tunable; 365] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -424,6 +424,7 @@ pub mod tune {
         // A thread that only asks with waits of zero, over and over, waits this long (us; 0: never).
         Tunable { name: "spin_wait", env: "DS_SPIN_WAIT", default: 200, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_kin", env: "DS_LINEAR_KIN", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "stock_apart", env: "DS_STOCK_APART", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2027,6 +2028,7 @@ pub mod tune {
     const STOCK_HOLDS: usize = 356;
     const ABS_WAIT_CLOCK: usize = 361;
     const SPIN_WAIT: usize = 362;
+    const STOCK_APART: usize = 364;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
     /// for it first. Live.
@@ -2575,6 +2577,7 @@ pub mod tune {
         assert_eq!(ALL[ABS_WAIT_CLOCK].name, "abs_wait_clock");
         assert_eq!(ALL[SPIN_WAIT].name, "spin_wait");
         assert_eq!(ALL[LINEAR_KIN].name, "linear_kin");
+        assert_eq!(ALL[STOCK_APART].name, "stock_apart");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -3675,6 +3678,13 @@ pub mod tune {
     #[inline]
     pub fn abs_wait_clock() -> bool {
         get(ABS_WAIT_CLOCK) != 0
+    }
+
+    /// The stock of system memory (`sysstock`) is asked for apart from the driver's common lock,
+    /// so nobody waits for its thread: it fills up at once, whatever the kernel has, and the first
+    /// filling goes by the memory that is free. 0: as until 2027-01-01.
+    pub fn stock_apart() -> bool {
+        get(STOCK_APART) != 0
     }
 
     /// Microseconds such a worker sleeps before each further look
