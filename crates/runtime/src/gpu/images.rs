@@ -3415,6 +3415,14 @@ impl LayerSet {
         s
     }
 
+    /// Those of its layers in `range`.
+    pub fn within(self, range: std::ops::Range<u32>) -> LayerSet {
+        if range.end > Self::MOST {
+            return self;
+        }
+        LayerSet::of(&range.filter(|&l| self.has(l)).collect::<Vec<_>>())
+    }
+
     /// Every layer but those of `mask` (a bit each, the first 128).
     fn but(mask: u128) -> LayerSet {
         LayerSet([!(mask as u64), !((mask >> 64) as u64), u64::MAX, u64::MAX], true)
@@ -20229,6 +20237,28 @@ impl Images {
         out
     }
 
+    /// The image stores through `feed` go to: a view of an array's first layers is part of the
+    /// image with more of them where there is one, and `feed` itself names none.
+    pub fn stored_image_of(&self, feed: &ImageKey) -> ImageKey {
+        if self.map.contains_key(feed) {
+            return *feed;
+        }
+        let larger = self.by_base.get(&feed.base).into_iter().flatten().filter(|k| k.layers > feed.layers && ImageKey { layers: feed.layers, ..**k } == *feed);
+        larger.max_by_key(|k| k.layers).copied().unwrap_or(*feed)
+    }
+
+    /// The depth surface at the plane `feed` is a view of, of its size and with all its layers: the
+    /// one used last. `depth_copies` says what it has to take.
+    pub fn depth_surface_of(&self, feed: &ImageKey) -> Option<ImageKey> {
+        self.by_base
+            .get(&feed.base)?
+            .iter()
+            .filter_map(|k| self.map.get(k))
+            .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(&i.key) == Some(feed.format) && i.key.width == feed.width && i.key.height == feed.height && i.key.samples == feed.samples && i.key.layers >= feed.layers)
+            .max_by_key(|i| i.block_gen)
+            .map(|i| i.key)
+    }
+
     /// The depth image whose plane color view `feed` (R32 float, R16 unorm) must take before GPU
     /// work uses it as a storage image: one at its address and size that is newer. On the
     /// hardware both are the same memory, so a shader that writes part of the plane leaves the
@@ -27972,6 +28002,97 @@ mod promote_tests {
             assert_eq!(read(&mut exec), [0.2, 0.1, 0.6, 0.75, 0.5, 0.5]);
         }
         assert!(super::super::tune::set("depth_layers", 1));
+    }
+
+    /// A compute queue's store into one layer of a depth array's view: the surface has it right
+    /// behind the dispatch, its other layers stay, and reads of the view take the surface.
+    /// (`tune queue_depth` 0: reads take the view, whose other layers never were the surface's.)
+    #[test]
+    #[ignore = "requires a GPU; run under the GPU lock"]
+    fn a_compute_queues_store_reaches_the_depth_array_behind_the_dispatch() {
+        const W: u32 = 256;
+        const LAYERS: u32 = 4;
+        crate::hle::kernel::time::init();
+        hal::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let n = (W * W) as usize;
+        let (buf, _mem, ptr) = hal::host_buffer((n * 4) as u64, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n) };
+        let region = |aspect_mask, layer| hal::BufferImageCopy {
+            buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask, mip_level: 0, base_array_layer: layer, layer_count: 1 },
+            image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let mut put = |image: hal::Image, aspect, layer: u32, v: f32| {
+            host.fill(v);
+            with(|im| im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                cmd.copy_buffer_to_image(buf, image, hal::Layout::General, &[region(aspect, layer)]);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+            }));
+        };
+        let get = |image: hal::Image, aspect, layer: u32| {
+            with(|im| im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                cmd.copy_image_to_buffer(image, hal::Layout::General, buf, &[region(aspect, layer)]);
+                cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+            }));
+            unsafe { *(ptr as *const f32) }
+        };
+        let mut exec = super::super::exec::Exec::new("gpu-acb-depth-test").unwrap();
+        for on in [0, 1] {
+            assert!(super::super::tune::set("queue_depth", on));
+            let mut t = Tsharp::decode(&[0; 8]);
+            (t.base, t.format, t.ty, t.width, t.height, t.sw_mode, t.dst_sel, t.depth) = (0x1000_0000, 22, 13, W, W, 9, 0xfac, LAYERS);
+            let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+            let base = {
+                let mut m = crate::mem::MEM.lock();
+                let base = m.find_free(crate::mem::MMAP_BASE, len, 2 << 20, crate::mem::TITLE_END).unwrap();
+                m.map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "queue depth test").unwrap();
+                base
+            };
+            t.base = base;
+            let depth = target(&Surface {
+                base, format: hal::Format::D32_SFLOAT, width: W, height: W, layers: LAYERS, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+                planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 1 << 31], samples: 1,
+            }).unwrap();
+            let feed = Images::key_of(&t).unwrap();
+            // An earlier store through the whole view, taken by the surface; then the surface drawn.
+            let view = with(|im| im.view_as(&t, true, 1, None).unwrap().1);
+            (0..LAYERS).for_each(|l| put(view, hal::Aspects::COLOR, l, 0.1));
+            exec.sync_depth_views(&[depth.key]);
+            exec.flush_for("queue depth test");
+            (0..LAYERS).for_each(|l| put(depth.image, hal::Aspects::DEPTH, l, 0.5));
+            assert_eq!(with(|im| im.newer_depth(&feed)), Some(depth.key));
+            // The dispatch stores to layer 2 alone.
+            // (`depth` of an array's T# is its last layer and one.)
+            let one = Tsharp { base_array: 2, depth: 3, ..t };
+            let feed1 = Images::key_of(&one).unwrap();
+            exec.sync_depth_feed(&one, &feed1);
+            let to = with(|im| im.view_as(&one, true, 2, None).unwrap().1);
+            exec.flush_for("queue depth test");
+            if on == 1 {
+                assert_eq!(get(to, hal::Aspects::COLOR, 2), 0.5, "the layer it stores to, as the surface was drawn");
+                assert_eq!(get(to, hal::Aspects::COLOR, 1), 0.1, "no other is copied");
+            }
+            put(to, hal::Aspects::COLOR, 2, 0.9);
+            exec.store_depth_for_test(feed1);
+            exec.flush_for("queue depth test");
+            assert!(!exec.stopped);
+            let taken = with(|im| im.newer_depth(&feed));
+            if on == 0 {
+                assert_eq!(taken, None, "as it was: the view is read, its other layers old");
+                continue;
+            }
+            assert_eq!(taken, Some(depth.key), "reads take the surface");
+            let got: Vec<f32> = (0..LAYERS).map(|l| get(depth.image, hal::Aspects::DEPTH, l)).collect();
+            assert_eq!(got, [0.5, 0.5, 0.9, 0.5], "the stored layer, the others as drawn");
+        }
+        assert!(super::super::tune::set("queue_depth", 1));
     }
 
     /// An image known by its key alone, for the choice of a first feed's source: no device.

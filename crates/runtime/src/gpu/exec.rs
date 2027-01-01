@@ -11472,15 +11472,31 @@ fn imported_overlap(lo: u64, hi: u64) -> Option<(u64, u64)> {
 }
 static SCRATCH: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
 
+/// The layers a store through storage image `t` can reach.
+fn stored_layers(t: &super::desc::Tsharp) -> std::ops::Range<u32> {
+    match t.ty {
+        12 | 13 | 15 => t.base_array..t.depth.max(t.base_array + 1),
+        11 => 0..u32::MAX,
+        _ => 0..1,
+    }
+}
+
 /// Size of the buffer depth-plane copies pass through (`sync_depth_views`;
 /// a 2560x1440 D32 plane is 14 MiB).
 const DEPTH_COPY_BYTES: u64 = 16 << 20;
-static DEPTH_COPY_BUF: std::sync::OnceLock<Option<(hal::Buffer, u64)>> = std::sync::OnceLock::new();
+/// By queue: one queue's copies would overwrite another's between its two halves.
+static DEPTH_COPY_BUFS: Mutex<Vec<(String, Option<(hal::Buffer, u64)>)>> = Mutex::new(Vec::new());
 
-/// The graphics command processor's buffer for depth-plane copies (only it
-/// records them: parallel workers stop for them).
-fn depth_copy_buffer() -> Option<(hal::Buffer, u64)> {
-    *DEPTH_COPY_BUF.get_or_init(|| hal::device_buffer_addressed(DEPTH_COPY_BYTES, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::STORAGE).ok().map(|(b, _, va)| (b, va)))
+/// The buffer for the depth-plane copies of the queue `name` (its command processor alone records
+/// them: parallel workers stop for them).
+fn depth_copy_buffer(name: &str) -> Option<(hal::Buffer, u64)> {
+    let mut g = DEPTH_COPY_BUFS.lock();
+    if let Some(b) = g.iter().find(|b| b.0 == name) {
+        return b.1;
+    }
+    let made = hal::device_buffer_addressed(DEPTH_COPY_BYTES, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::STORAGE).ok().map(|(b, _, va)| (b, va));
+    g.push((name.to_string(), made));
+    made
 }
 
 /// The pipeline of `rdna::kernels::stencil_pick` (`Exec::feed_stencil`).
@@ -21650,6 +21666,8 @@ pub struct Exec {
     bound_pool: Vec<Bound>,
     /// Image keys of the command being recorded (`image_hazards`; reused).
     keys_scratch: Vec<super::images::ImageKey>,
+    /// Views of depth planes the dispatch being recorded stores through (`take_depth_stored`).
+    depth_stored: Vec<super::images::ImageKey>,
     /// Bumped whenever this executor's pending or in-flight writes grow.
     own_gen: u64,
     /// The recording batch's other GPU operations (`ops_line`).
@@ -23711,6 +23729,7 @@ impl Exec {
                 dyncache: Default::default(),
                 bound_pool: Vec::new(),
                 keys_scratch: Vec::new(),
+                depth_stored: Vec::new(),
                 own_gen: 0,
                 ops: [0; OPS],
                 clean_pages: vec![u64::MAX; CLEAN_SLOTS],
@@ -29325,11 +29344,49 @@ impl Exec {
             if self.stopped {
                 return;
             }
+            if self.compute_cp && feed.format == hal::Format::R32_SFLOAT && super::tune::queue_depth() && super::images::with(|im| im.depth_surface_of(&feed).is_some()) {
+                if self.deferred || self.held {
+                    // (The copy behind it comes in program order.)
+                    self.stop("depth copy");
+                    return;
+                }
+                self.depth_stored.push(feed);
+            }
         }
+    }
+
+    /// `take_depth_stored` behind a dispatch that stored through `feed`.
+    #[cfg(test)]
+    pub(crate) fn store_depth_for_test(&mut self, feed: super::images::ImageKey) {
+        if super::tune::queue_depth() {
+            self.depth_stored.push(feed);
+        }
+        self.take_depth_stored();
+    }
+
+    /// The depth surfaces at the views this queue's dispatch just stored through (`depth_stored`)
+    /// take what it stored. Left to the graphics queue's next draw there, whatever read the plane
+    /// before it found the view, whose other layers are old: Street Fighter 6 copies its standing
+    /// shadows into a shadow array on a compute queue, and in every frame whose lighting came
+    /// between, the sun was gone.
+    fn take_depth_stored(&mut self) {
+        let feeds = std::mem::take(&mut self.depth_stored);
+        if feeds.is_empty() || self.stopped {
+            return;
+        }
+        let keys: Vec<super::images::ImageKey> = super::images::with(|im| feeds.iter().filter_map(|f| im.depth_surface_of(f)).collect());
+        self.sync_depth_views(&keys);
     }
 
     /// `sync_depth_feeds` for storage image `t`, the image `feed`.
     pub(crate) fn sync_depth_feed(&mut self, t: &super::desc::Tsharp, feed: &super::images::ImageKey) {
+        let stored;
+        let feed = if self.compute_cp && super::tune::queue_depth() {
+            stored = super::images::with(|im| im.stored_image_of(feed));
+            &stored
+        } else {
+            feed
+        };
         // (An R8 uint view of a stencil plane takes the stencil: `Images::stencil_copy_back`.)
         let back = |im: &mut super::images::Images| if feed.format == hal::Format::R8_UINT { im.stencil_copy_back(feed) } else { im.depth_copy_back(feed) };
         let (first, found) = super::images::with(|im| match im.depth_first_feed(feed) {
@@ -29344,8 +29401,10 @@ impl Exec {
             self.stop("depth copy");
             return;
         }
-        if self.name != "gpu-gfx" {
-            // (`depth_copy_buffer` is the graphics queue's.)
+        let other = self.name != "gpu-gfx";
+        // (A 16-bit plane's conversion binds a pipeline, and a stencil's way back is a draw: the
+        // graphics queue's alone.)
+        if other && !(super::tune::queue_depth() && feed.format == hal::Format::R32_SFLOAT) {
             self.report(format!("images: depth plane {:#x} written by compute on {} without its depth surface's contents", feed.base, self.name));
             return;
         }
@@ -29358,12 +29417,17 @@ impl Exec {
         } else {
             found
         };
-        let Some((copy, clear)) = found else { return };
+        let Some((mut copy, clear)) = found else { return };
         if clear {
             self.resolve_fast_clears(&[copy.key]);
             if self.stopped {
                 return;
             }
+        }
+        if other {
+            // (Only what it stores to: the surface has all of them again right behind the dispatch,
+            // and reads take the surface from there on.)
+            copy.only = copy.only.within(stored_layers(t));
         }
         super::images::with(|im| im.depth_copied_back(&copy, feed));
         self.copy_depth_planes(&[copy], true);
@@ -29424,7 +29488,7 @@ impl Exec {
             return false;
         }
         let Some((src, tb)) = super::images::with(|im| im.take_stencil_feed(&depth.key, samples)) else { return true };
-        let (Some((buf, va)), Ok(pipe), true) = (depth_copy_buffer(), stencil_pick_pipe(), self.name == "gpu-gfx") else {
+        let (Some((buf, va)), Ok(pipe), true) = (depth_copy_buffer(&self.name), stencil_pick_pipe(), self.name == "gpu-gfx") else {
             STENCIL_FEEDS[4].fetch_add(1, Ordering::Relaxed);
             self.report(format!("images: stencil of {:#x} not fed from its colour view on {} (no buffer, kernel or not the graphics queue)", depth.key.base, self.name));
             return true;
@@ -29615,7 +29679,7 @@ impl Exec {
             e.report(format!("images: depth {:#x} keeps stencil plane {:#x} for {:#x} on {}: {why}", w.depth.base, w.from.base, w.to.base, e.name));
             true
         };
-        if self.name != "gpu-gfx" || depth_copy_buffer().is_none() {
+        if self.name != "gpu-gfx" || depth_copy_buffer(&self.name).is_none() {
             return refused(self, "not the graphics queue, or no buffer");
         }
         self.end_rendering();
@@ -29652,7 +29716,7 @@ impl Exec {
     /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`.
     fn copy_depth_planes(&mut self, copies: &[super::images::DepthCopy], back: bool) {
         self.xq_image_work();
-        let Some((buf, va)) = depth_copy_buffer() else {
+        let Some((buf, va)) = depth_copy_buffer(&self.name) else {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| crate::warn!("images: no buffer for depth-plane copies (depth surfaces written by compute keep stale depth)"));
             return;
@@ -36126,13 +36190,19 @@ impl Exec {
     /// `indirect`: the arguments' guest address (the GPU reads the group
     /// counts; `groups` is unused).
     fn dispatch_inner(&mut self, cp: &Cp, groups: [u32; 3], initiator: u32, indirect: Option<u64>) -> Result<(), String> {
-        let r = self.dispatch_prepare(cp, groups, initiator, indirect);
+        self.depth_stored.clear();
+        #[allow(unused_mut)]
+        let mut r = self.dispatch_prepare(cp, groups, initiator, indirect);
         #[cfg(gpu_vulkan)]
         if r.as_ref().is_err_and(|e| e == super::rtimages::PREPARE_LEGACY) {
             // The refusal originates in binding, before vkCmdDispatch and before the
             // dispatch's write notes. No GPU dispatch has been issued to repeat.
             self.bind_reuse = None; self.bind_only = None;
-            return self.dispatch_prepare(cp, groups, initiator, indirect);
+            self.depth_stored.clear();
+            r = self.dispatch_prepare(cp, groups, initiator, indirect);
+        }
+        if r.is_ok() {
+            self.take_depth_stored();
         }
         r
     }
