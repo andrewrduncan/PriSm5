@@ -25,6 +25,9 @@ pub enum Action {
     Options,
     /// Options / Menu (Start): Settings.
     Menu,
+    /// L1 and R1: Settings' tab before and after; elsewhere Left and Right.
+    PrevTab,
+    NextTab,
 }
 
 /// The controller last used, as it is now.
@@ -205,9 +208,11 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
                         None
                     }
                     Event::GamepadButtonDown { button, .. } => match button {
-                        // (L1 and R1 step through the games as Left and Right do.)
-                        Button::DPadLeft | Button::LeftShoulder => Some(Action::Left),
-                        Button::DPadRight | Button::RightShoulder => Some(Action::Right),
+                        // (L1 and R1 change Settings' tab; elsewhere they step as Left and Right do.)
+                        Button::DPadLeft => Some(Action::Left),
+                        Button::DPadRight => Some(Action::Right),
+                        Button::LeftShoulder => Some(Action::PrevTab),
+                        Button::RightShoulder => Some(Action::NextTab),
                         Button::DPadUp => Some(Action::Up),
                         Button::DPadDown => Some(Action::Down),
                         Button::South => Some(Action::Accept),

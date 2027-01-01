@@ -30,8 +30,8 @@ pub enum Live {
     /// The audio device (0: the system's default, k: `audio::output_devices()[k - 1]`; the
     /// choice kept as its endpoint id in local-data/audio-device.txt).
     AudioDevice,
-    /// The display choices (`crate::display`): 0 the monitor, 1 the fullscreen resolution, 2
-    /// the refresh rate (kept in local-data/display.txt).
+    /// The display choices (`crate::display`): 0 the monitor, 2 the refresh rate (kept in
+    /// local-data/display.txt; 1, the fullscreen resolution, is gone).
     Display(u8),
     /// Anti-Aliasing: the menu shows the session list's index of the code kept
     /// (`super::aa_list`); a change keeps the code.
@@ -71,45 +71,60 @@ fn parse(kind: Kind, s: &str) -> Option<u32> {
 /// (HdrOutput: an advanced setting since 2026-12-25, `crate::hdr`, which carried its Off over.)
 const RETIRED: &[&str] = &["Setting_PC_MouseSensitivity", "Setting_PC_InvertMouseY", "Setting_PC_HdrOutput"];
 
+/// Settings no longer offered (2027-01-01: the render size, the upscaler and its mode, gone from
+/// PriSm5 OS and the panel): a value kept for them by an older version is not read, so every game
+/// starts at its own render size and anti-aliasing; nobody is held to a choice they can no longer
+/// see. They are still settings: the control channel (`pcset`) and a title's pack set them.
+pub const SET_ASIDE: &[&str] = &["Setting_PC_RenderScale", "Setting_PC_AntiAliasing", "Setting_PC_UpscaleMode"];
+
 /// Loads the values (`name = value` lines; unknown names and bad values are logged and left
 /// out) for these definitions.
 pub fn init(path: PathBuf, defs: Vec<Def>) {
-    let mut values = HashMap::new();
     let by_name: HashMap<String, (u32, Kind)> = defs.iter().map(|d| (d.name.clone(), (super::setting_hash(&d.name), d.kind))).collect();
+    let values = read_values(&std::fs::read_to_string(&path).unwrap_or_default(), &by_name, &path);
+    let n = values.len();
+    let defs: HashMap<u32, Def> = defs.into_iter().map(|d| (super::setting_hash(&d.name), d)).collect();
+    crate::info!("pc settings: {} settings, {n} set in {}", defs.len(), path.display());
+    *STORE.lock() = Some(Store { path: Some(path), defs, values });
+}
+
+/// The values `text` (pcsettings.txt, at `path`) holds for the settings `by_name`: unknown names,
+/// bad values and the settings set aside (`SET_ASIDE`) left out, renamed ones carried over.
+fn read_values(text: &str, by_name: &HashMap<String, (u32, Kind)>, path: &std::path::Path) -> HashMap<u32, u32> {
+    let mut values = HashMap::new();
     // Renamed settings: their values carried over unless the new name is set too.
     let mut carried: Vec<(u32, u32)> = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-            let Some((k, v)) = line.split_once('=') else { continue };
-            // Sharpening (until 2026-11-14 an amount 0..1): the Sharpness option nearest to it.
-            if k.trim() == "Setting_PC_Sharpening" && by_name.contains_key("Setting_PC_Sharpness") {
-                if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
-                    let i = super::SHARPNESS.iter().enumerate().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |(i, _)| i as u32);
-                    carried.push((super::setting_hash("Setting_PC_Sharpness"), i));
-                    crate::info!("pc settings: Sharpening {x} carried over as Sharpness option {i}");
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        // Sharpening (until 2026-11-14 an amount 0..1): the Sharpness option nearest to it.
+        if k.trim() == "Setting_PC_Sharpening" && by_name.contains_key("Setting_PC_Sharpness") {
+            if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
+                let i = super::SHARPNESS.iter().enumerate().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |(i, _)| i as u32);
+                carried.push((super::setting_hash("Setting_PC_Sharpness"), i));
+                crate::info!("pc settings: Sharpening {x} carried over as Sharpness option {i}");
+            }
+            continue;
+        }
+        if SET_ASIDE.contains(&k.trim()) {
+            crate::info!("pc settings: {}: {} is no longer offered; the value kept for it is not used", path.display(), k.trim());
+            continue;
+        }
+        match by_name.get(k.trim()) {
+            Some(&(h, kind)) => match parse(kind, v.trim()) {
+                Some(bits) => {
+                    values.insert(h, bits);
                 }
-                continue;
-            }
-            match by_name.get(k.trim()) {
-                Some(&(h, kind)) => match parse(kind, v.trim()) {
-                    Some(bits) => {
-                        values.insert(h, bits);
-                    }
-                    None => crate::warn!("pc settings: {}: bad value '{}' for {k}", path.display(), v.trim()),
-                },
-                // (Settings the port no longer has, mouse look's since 2026-12-11: left out.)
-                None if RETIRED.contains(&k.trim()) => crate::info!("pc settings: {}: '{}' is no longer a setting; ignored", path.display(), k.trim()),
-                None => crate::warn!("pc settings: {}: unknown setting '{}'", path.display(), k.trim()),
-            }
+                None => crate::warn!("pc settings: {}: bad value '{}' for {k}", path.display(), v.trim()),
+            },
+            // (Settings the port no longer has, mouse look's since 2026-12-11: left out.)
+            None if RETIRED.contains(&k.trim()) => crate::info!("pc settings: {}: '{}' is no longer a setting; ignored", path.display(), k.trim()),
+            None => crate::warn!("pc settings: {}: unknown setting '{}'", path.display(), k.trim()),
         }
     }
     for (h, v) in carried {
         values.entry(h).or_insert(v);
     }
-    let n = values.len();
-    let defs: HashMap<u32, Def> = defs.into_iter().map(|d| (super::setting_hash(&d.name), d)).collect();
-    crate::info!("pc settings: {} settings, {n} set in {}", defs.len(), path.display());
-    *STORE.lock() = Some(Store { path: Some(path), defs, values });
+    values
 }
 
 /// Safe mode's store (the launcher's, for one start): every setting at its default but those in
@@ -139,7 +154,6 @@ pub fn get(hash: u32) -> Option<u32> {
         Some(Live::Display(k)) => {
             return Some(match k {
                 0 => crate::display::monitor_index(),
-                1 => crate::display::resolution_index(),
                 _ => crate::display::refresh_index(),
             });
         }
@@ -202,7 +216,6 @@ fn set_inner(hash: u32, bits: u32) -> bool {
         drop(g);
         match k {
             0 => crate::display::set_monitor_index(bits),
-            1 => crate::display::set_resolution_index(bits),
             _ => crate::display::set_refresh_index(bits),
         }
         return true;
@@ -235,3 +248,21 @@ pub fn set_by_name(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An older version's render size, upscaler and upscaling mode are not read; the rest is.
+    #[test]
+    fn settings_set_aside_are_not_read() {
+        let names = ["Setting_PC_RenderScale", "Setting_PC_AntiAliasing", "Setting_PC_UpscaleMode", "Setting_PC_Bloom", "Setting_PC_FrameRateLimit"];
+        let by_name: HashMap<String, (u32, Kind)> = names.iter().map(|n| (n.to_string(), (super::super::setting_hash(n), Kind::Int))).collect();
+        let text = "# old\nSetting_PC_RenderScale = 4\nSetting_PC_AntiAliasing = 3\nSetting_PC_UpscaleMode = 3\nSetting_PC_Bloom = 0\nSetting_PC_FrameRateLimit = 2\n";
+        let v = read_values(text, &by_name, std::path::Path::new("pcsettings.txt"));
+        let h = |n: &str| super::super::setting_hash(n);
+        assert_eq!(v.len(), 2);
+        assert_eq!((v.get(&h("Setting_PC_Bloom")), v.get(&h("Setting_PC_FrameRateLimit"))), (Some(&0), Some(&2)));
+        assert!(SET_ASIDE.iter().all(|n| !v.contains_key(&h(n))));
+    }
+}

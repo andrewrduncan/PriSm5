@@ -9,11 +9,14 @@ pub const FILE: &str = "os.txt";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// The folder with the games: `.zar` archives, `.pkg` packages and game folders, one level
-    /// down.
-    pub games: Option<PathBuf>,
+    /// The folders with the games: `.zar` archives, `.pkg` packages and game folders, one level
+    /// down (games may be spread over drives; one not plugged in is passed over).
+    pub games: Vec<PathBuf>,
     /// `--games`: the folder looked in this time, instead of `games`; never written to the file.
     pub games_once: Option<PathBuf>,
+    /// The folders with add-on packages (DLC); none chosen: an `Add-ons` folder in each games
+    /// folder (`dsconfig::addons`).
+    pub addons: Vec<PathBuf>,
     /// A folder for each game's saves and settings (`<saves>/<game>`, PriSm5's portable layout);
     /// None: PriSm5's own folder, shared by every game (what the setup app and launcher use).
     pub saves: Option<PathBuf>,
@@ -22,16 +25,15 @@ pub struct Config {
     pub saves_before: Option<PathBuf>,
     /// The PriSm5 program; None: the one beside this app.
     pub program: Option<PathBuf>,
-    /// Games start fullscreen.
-    pub fullscreen: bool,
+    /// os.txt's old "Start games fullscreen" (before 2027-01-01), read once: the app moves it to
+    /// Window mode (`setup_core::settings::window_mode_for_start_fullscreen`) and never writes it.
+    pub start_fullscreen: Option<bool>,
     /// The controller buttons that open a game's panel (handed to the game it starts).
     pub panel_button: dsconfig::panel_button::PanelButton,
     /// The button combos that open the in-game menu and touch mode (`dsconfig::combo`, handed
     /// to the game it starts); None: the default.
     pub menu_combo: Option<dsconfig::combo::Combo>,
     pub touch_combo: Option<dsconfig::combo::Combo>,
-    /// Settings shows its Advanced section (`dsconfig::advanced`).
-    pub advanced: bool,
     /// The games last played, most recent first (their file names in the games folder).
     pub recent: Vec<String>,
     /// Updates: the channel followed, whether it is checked by itself, and the build the player
@@ -43,7 +45,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { games: None, games_once: None, saves: None, saves_before: None, program: None, fullscreen: true, panel_button: Default::default(), menu_combo: None, touch_combo: None, advanced: false, recent: Vec::new(), update_channel: Default::default(), update_auto: true, update_later: None }
+        Config { games: Vec::new(), games_once: None, addons: Vec::new(), saves: None, saves_before: None, program: None, start_fullscreen: None, panel_button: Default::default(), menu_combo: None, touch_combo: None, recent: Vec::new(), update_channel: Default::default(), update_auto: true, update_later: None }
     }
 }
 
@@ -77,17 +79,19 @@ impl Config {
     fn from_kv(kv: &[(String, String)]) -> Config {
         let get = |k: &str| kv.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty());
         let dir = |k: &str| get(k).map(expand);
+        // (Each folder of a list on a line of its own; a file from before lists had one games line.)
+        let dirs = |k: &str| kv.iter().filter(|(x, v)| x == k && !v.is_empty()).map(|(_, v)| expand(v)).collect::<Vec<_>>();
         Config {
-            games: dir("games"),
+            games: dirs("games"),
             games_once: None,
+            addons: dirs("addons"),
             saves: dir("saves"),
             saves_before: dir("saves_before"),
             program: dir("program"),
-            fullscreen: get("fullscreen") != Some("0"),
+            start_fullscreen: get("fullscreen").map(|v| v != "0"),
             panel_button: get("panel_button").and_then(dsconfig::panel_button::PanelButton::from_key).unwrap_or_default(),
             menu_combo: get("menu_combo").and_then(dsconfig::combo::Combo::parse),
             touch_combo: get("touch_combo").and_then(dsconfig::combo::Combo::parse),
-            advanced: get("advanced") == Some("1"),
             recent: get("recent").map(|v| v.split('|').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default(),
             update_channel: get("update_channel").and_then(crate::update::Channel::from_key).unwrap_or_default(),
             update_auto: get("update_auto") != Some("0"),
@@ -102,26 +106,26 @@ impl Config {
 
     fn text(&self) -> String {
         let p = |d: &Option<PathBuf>| d.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+        let lines = |k: &str, v: &[PathBuf]| if v.is_empty() { format!("{k} =\n") } else { v.iter().map(|d| format!("{k} = {}\n", d.display())).collect() };
         format!(
             "# The PriSm5 app's settings; written by the app (Settings)\n\
-             # games: the folder with the games (.zar archives, .pkg packages or game folders)\n\
+             # games: a folder with games (.zar archives, .pkg packages or game folders); one line each\n\
+             # addons: a folder with add-on packages (DLC), one line each; none: an Add-ons folder in each games folder\n\
              # saves: a folder for each game's saves and settings; empty: PriSm5's own folder\n\
              # saves_before: that folder after \"Stop using per-game folders\"\n\
              # program: the PriSm5 program; empty: the one beside the app\n\
              # panel_button: what opens a game's panel: either (PS / Guide or the button combo), guide or combo (the button combo)\n\
              # menu_combo, touch_combo: the buttons held to open the menu and touch mode (view+menu, view); empty: those\n\
-             # advanced: 1 shows Settings' Advanced section (the choices are in advanced.txt)\n\
              # update_channel: dev (Developer) or stable; update_auto: 1 checks by itself; update_later: the build not offered again\n\
-             games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\npanel_button = {}\nmenu_combo = {}\ntouch_combo = {}\nadvanced = {}\nrecent = {}\nupdate_channel = {}\nupdate_auto = {}\nupdate_later = {}\n",
-            p(&self.games),
+             {}{}saves = {}\nsaves_before = {}\nprogram = {}\npanel_button = {}\nmenu_combo = {}\ntouch_combo = {}\nrecent = {}\nupdate_channel = {}\nupdate_auto = {}\nupdate_later = {}\n",
+            lines("games", &self.games),
+            lines("addons", &self.addons),
             p(&self.saves),
             p(&self.saves_before),
             p(&self.program),
-            self.fullscreen as u8,
             self.panel_button.key(),
             self.menu_combo.map(|c| c.key()).unwrap_or_default(),
             self.touch_combo.map(|c| c.key()).unwrap_or_default(),
-            self.advanced as u8,
             self.recent.join(" | "),
             self.update_channel.key(),
             self.update_auto as u8,
@@ -129,9 +133,35 @@ impl Config {
         )
     }
 
-    /// The folder to look for games in.
-    pub fn games_dir(&self) -> Option<&PathBuf> {
-        self.games_once.as_ref().or(self.games.as_ref())
+    /// The folders to look for games in (this time's, or the chosen ones).
+    pub fn games_dirs(&self) -> Vec<PathBuf> {
+        match &self.games_once {
+            Some(once) => vec![once.clone()],
+            None => self.games.clone(),
+        }
+    }
+
+    /// Whether no games folder is chosen.
+    pub fn no_games_folder(&self) -> bool {
+        self.games_dirs().is_empty()
+    }
+
+    /// The folders to look for add-ons in: the chosen ones, else an `Add-ons` folder in each
+    /// games folder.
+    pub fn addons_dirs(&self) -> Vec<PathBuf> {
+        dsconfig::addons::chosen_dirs(&self.games_dirs(), &self.addons)
+    }
+
+    /// The folders games only read (`DS_READONLY_ROOTS`): the games and add-ons folders.
+    pub fn readonly_dirs(&self) -> Vec<PathBuf> {
+        let mut v = self.games_dirs();
+        v.extend(self.addons_dirs());
+        v
+    }
+
+    /// The read-only folder `saves` would be in (a saves folder there could not be written).
+    pub fn readonly_holding(&self, saves: &Path) -> Option<PathBuf> {
+        self.readonly_dirs().into_iter().find(|d| saves_in_games(saves, d))
     }
 
     /// `name` (a game's file name) moved to the front of the recent games.
@@ -164,10 +194,12 @@ impl Config {
     }
 
     pub fn validate_saves_location(&self, paths: &Paths, entry: &Path) -> Result<(), String> {
-        if let Some(dir) = entry.parent() {
-            if self.saves.clone().or_else(|| paths.chosen_saves()).is_some_and(|s| saves_in_games(&s, dir)) {
-                return Err("The saves folder is inside the games folder, which games cannot write to. Choose another saves folder in Settings.".into());
-            }
+        let Some(saves) = self.saves.clone().or_else(|| paths.chosen_saves()) else { return Ok(()) };
+        if entry.parent().is_some_and(|dir| saves_in_games(&saves, dir)) {
+            return Err("The saves folder is inside the games folder, which games cannot write to. Choose another saves folder in Settings.".into());
+        }
+        if self.addons_dirs().iter().any(|d| saves_in_games(&saves, d)) {
+            return Err("The saves folder is inside the add-ons folder, which games cannot write to. Choose another saves folder in Settings.".into());
         }
         Ok(())
     }
@@ -179,14 +211,14 @@ impl Config {
         let request = setup_core::shaders::Request {
             program: self.program_for(paths),
             home: self.saves_for(stem),
-            readonly_root: entry.parent().map(Path::to_path_buf),
+            readonly_roots: entry.parent().map(Path::to_path_buf).into_iter().chain(self.addons_dirs().into_iter().filter(|d| d.is_dir())).collect(),
             app: game.app.clone(),
             title_id: game.id.clone(),
             threads: options.threads_for(setup_core::pc::threads()),
             tour: options.tour && setup_core::shaders::tour_offered(game),
         };
         let game = self.game_paths(paths, stem);
-        share_advanced(paths, &game).map_err(|e| format!("{}: {e}", game.advanced_file().display()))?;
+        share_settings(paths, &game).map_err(|e| format!("{}: {e}", game.user.display()))?;
         Ok((game, request))
     }
 
@@ -218,6 +250,57 @@ pub fn share_advanced(paths: &Paths, game: &Paths) -> std::io::Result<()> {
         let chosen = s.chosen(paths);
         if s.chosen(game) != chosen {
             s.choose(game, chosen)?;
+        }
+    }
+    Ok(())
+}
+
+/// Every setting is global: the Display and in-game panel settings (pcsettings.txt), the monitor
+/// and screen refresh rate (display.txt) and the advanced settings (`share_advanced`) put where
+/// the game reads them, when that is not the app's folder (a game with folders of its own, or
+/// another PriSm5 program). Only saves and shaders are the game's own. When the app has no file
+/// yet and the game has one (per-game folders from before 2027-01-01), the game's becomes the
+/// shared one.
+pub fn share_settings(paths: &Paths, game: &Paths) -> std::io::Result<()> {
+    share_advanced(paths, game)?;
+    for (app, own) in [(paths.settings_file(), game.settings_file()), (paths.display_file(), game.display_file())] {
+        if app == own {
+            continue;
+        }
+        if app.is_file() {
+            if std::fs::read(&app).ok() != std::fs::read(&own).ok() {
+                if let Some(d) = own.parent() {
+                    std::fs::create_dir_all(d)?;
+                }
+                std::fs::copy(&app, &own)?;
+            }
+        } else if own.is_file() {
+            if let Some(d) = app.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            std::fs::copy(&own, &app)?;
+        }
+    }
+    Ok(())
+}
+
+/// After a game with folders of its own ends: what its in-game panel changed there (its copies
+/// from `share_settings`) becomes the shared setting, so the next game starts with it too.
+pub fn take_back_settings(paths: &Paths, game: &Paths) -> std::io::Result<()> {
+    if game.advanced_file() != paths.advanced_file() {
+        for s in dsconfig::advanced::CATALOGUE {
+            let own = s.chosen(game);
+            if s.chosen(paths) != own {
+                s.choose(paths, own)?;
+            }
+        }
+    }
+    for (app, own) in [(paths.settings_file(), game.settings_file()), (paths.display_file(), game.display_file())] {
+        if app != own && own.is_file() && std::fs::read(&app).ok() != std::fs::read(&own).ok() {
+            if let Some(d) = app.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            std::fs::copy(&own, &app)?;
         }
     }
     Ok(())
@@ -276,9 +359,50 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A game with its own folder gets the shared Display and panel settings, and what its panel
+    /// changed comes back; its saves are not touched. A per-game folder from before, with the
+    /// app's file not made yet, gives its settings to every game.
+    #[test]
+    fn settings_reach_a_game_with_its_own_folder_and_come_back() {
+        use dsconfig::advanced::ADDRESS_RANGE;
+        use dsconfig::paths::Layout;
+        let dir = std::env::temp_dir().join(format!("prism5-os-share-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |d: &str| Paths { layout: Layout::Portable, exe_dir: dir.clone(), user: dir.join(d), cache: dir.join(d), root: None };
+        let (app, game) = (at("app"), at("game"));
+        std::fs::create_dir_all(&game.user).unwrap();
+        std::fs::write(game.settings_file(), "Setting_PC_WindowMode = 2\n").unwrap();
+        std::fs::write(game.user.join("save.dat"), "mine").unwrap();
+        super::share_settings(&app, &game).unwrap();
+        assert_eq!(std::fs::read_to_string(app.settings_file()).unwrap(), "Setting_PC_WindowMode = 2\n", "the old per-game file is adopted");
+        std::fs::write(app.settings_file(), "Setting_PC_WindowMode = 0\n").unwrap();
+        dsconfig::display::write_choice(&app.display_file(), &dsconfig::display::Choice { monitor: String::new(), hz: 120 }).unwrap();
+        super::share_settings(&app, &game).unwrap();
+        assert_eq!(std::fs::read_to_string(game.settings_file()).unwrap(), "Setting_PC_WindowMode = 0\n");
+        assert_eq!(dsconfig::display::read_choice(&game.display_file()).hz, 120);
+        // (The game's panel changes them.)
+        std::fs::write(game.settings_file(), "Setting_PC_WindowMode = 1\n").unwrap();
+        ADDRESS_RANGE.choose(&game, Some("42")).unwrap();
+        super::take_back_settings(&app, &game).unwrap();
+        assert_eq!(std::fs::read_to_string(app.settings_file()).unwrap(), "Setting_PC_WindowMode = 1\n");
+        assert_eq!(ADDRESS_RANGE.chosen(&app), Some("42"));
+        assert_eq!(std::fs::read_to_string(game.user.join("save.dat")).unwrap(), "mine");
+        super::take_back_settings(&app, &app).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The old Start games fullscreen is read, never written again.
+    #[test]
+    fn start_fullscreen_is_read_once() {
+        let kv = vec![("fullscreen".to_string(), "0".to_string())];
+        assert_eq!(Config::from_kv(&kv).start_fullscreen, Some(false));
+        assert_eq!(Config::from_kv(&[]).start_fullscreen, None);
+        assert!(!Config::from_kv(&kv).text().contains("fullscreen"));
+    }
+
     #[test]
     fn round_trip() {
-        let c = Config { games: Some("/g".into()), games_once: None, saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), fullscreen: false, panel_button: dsconfig::panel_button::PanelButton::Combo, menu_combo: Some(dsconfig::combo::Combo::of(&["l3", "r3"])), touch_combo: None, advanced: true, recent: vec!["A.zar".into(), "B".into()], update_channel: crate::update::Channel::Stable, update_auto: false, update_later: Some(812) };
+        let c = Config { games: vec!["/g".into(), "/other drive/g".into()], games_once: None, addons: vec!["/dlc".into()], saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), start_fullscreen: None, panel_button: dsconfig::panel_button::PanelButton::Combo, menu_combo: Some(dsconfig::combo::Combo::of(&["l3", "r3"])), touch_combo: None, recent: vec!["A.zar".into(), "B".into()], update_channel: crate::update::Channel::Stable, update_auto: false, update_later: Some(812) };
         let kv: Vec<(String, String)> = c.text().lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect();
         assert_eq!(Config::from_kv(&kv), c);
     }
@@ -286,8 +410,8 @@ mod tests {
     /// `--games` is for this time: what is written keeps the folder chosen in Settings.
     #[test]
     fn games_for_once_are_not_saved() {
-        let c = Config { games: Some("/g".into()), games_once: Some("/other".into()), ..Config::default() };
-        assert_eq!(c.games_dir(), Some(&PathBuf::from("/other")));
+        let c = Config { games: vec!["/g".into()], games_once: Some("/other".into()), ..Config::default() };
+        assert_eq!(c.games_dirs(), [PathBuf::from("/other")]);
         assert!(c.text().contains("games = /g\n") && !c.text().contains("/other"));
     }
 
@@ -324,11 +448,41 @@ mod tests {
         let home = root.join("saves/Game");
         assert_eq!(request.program, program);
         assert_eq!(request.home.as_ref(), Some(&home));
-        assert_eq!(request.readonly_root.as_deref(), entry.parent());
+        assert_eq!(request.readonly_roots, [entry.parent().unwrap()]);
         assert_eq!(game_paths.user, home);
         assert_eq!(game_paths.cache, home);
         let invalid = Config { saves: Some(root.join("games/saves")), ..cfg };
         assert!(invalid.preparation(&paths, &entry, &game, &setup_core::shaders::Options::default()).is_err());
+    }
+
+    /// A settings file from before the lists (one games line, no addons line) loads, and its
+    /// add-ons are looked for beside its games.
+    #[test]
+    fn settings_from_before_the_lists() {
+        let kv = vec![("games".to_string(), "/g".to_string()), ("saves".to_string(), String::new())];
+        let c = Config::from_kv(&kv);
+        assert_eq!(c.games, [PathBuf::from("/g")]);
+        assert!(c.addons.is_empty());
+        assert_eq!(c.addons_dirs(), [PathBuf::from("/g/Add-ons")]);
+        assert_eq!(Config::from_kv(&[]).games, Vec::<PathBuf>::new());
+    }
+
+    /// Add-ons: an Add-ons folder in each games folder, else the chosen folders; the games folder
+    /// itself may be chosen. Saves are refused inside any of them.
+    #[test]
+    fn addons_folders() {
+        let c = Config { games: vec!["/a/games".into(), "/b/games".into()], ..Config::default() };
+        assert_eq!(c.addons_dirs(), [PathBuf::from("/a/games/Add-ons"), PathBuf::from("/b/games/Add-ons")]);
+        let chosen = Config { addons: vec!["/a/games".into()], ..c.clone() };
+        assert_eq!(chosen.addons_dirs(), [PathBuf::from("/a/games")]);
+        let root = std::env::temp_dir().join(format!("prism5-os-addons-{}", std::process::id()));
+        let paths = Paths { layout: dsconfig::paths::Layout::Portable, exe_dir: root.clone(), user: root.clone(), cache: root.clone(), root: None };
+        let entry = root.join("games/Game.zar");
+        let inside = Config { games: vec![root.join("games")], addons: vec![root.join("dlc")], saves: Some(root.join("dlc/saves")), ..Config::default() };
+        assert!(inside.validate_saves_location(&paths, &entry).unwrap_err().contains("add-ons folder"));
+        let fine = Config { saves: Some(root.join("saves")), ..inside.clone() };
+        assert!(fine.validate_saves_location(&paths, &entry).is_ok());
+        assert_eq!(inside.readonly_holding(&root.join("games/Add-ons/x")), Some(root.join("games")));
     }
 
     #[test]

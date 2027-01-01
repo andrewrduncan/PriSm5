@@ -1,9 +1,10 @@
 //! Monitors and display modes as Windows lists them, and the display choices kept in
-//! display.txt (`paths::Paths::display_file`): shared by the runtime (the PC tab's Monitor,
-//! Resolution and Refresh Rate, exclusive fullscreen) and the launcher (its Display page, before
-//! a start). display.txt: `monitor=<GDI device name>` (empty: the primary monitor),
-//! `resolution=<w>x<h>` (empty: the desktop's) and `refresh=<Hz>` (0: the desktop's rate, or the
-//! highest one at another resolution).
+//! display.txt (`paths::Paths::display_file`): shared by the runtime (the game panel's Monitor and
+//! Refresh Rate, exclusive fullscreen) and PriSm5 OS (its Display page, before a start).
+//! display.txt: `monitor=<GDI device name>` (empty: the primary monitor) and `refresh=<Hz>` (0:
+//! the desktop's rate). A `resolution=` line an older version wrote is never read: every game runs
+//! at the desktop's resolution (the Output resolution setting is gone; whoever chose one could no
+//! longer change it back).
 
 use std::path::Path;
 
@@ -45,8 +46,6 @@ pub use host::*;
 pub struct Choice {
     /// The monitor's GDI device name (empty: the primary).
     pub monitor: String,
-    /// The fullscreen resolution (None: the desktop's).
-    pub res: Option<(u32, u32)>,
     /// The fullscreen refresh rate in Hz (0: automatic).
     pub hz: u32,
 }
@@ -57,7 +56,6 @@ pub fn read_choice(path: &Path) -> Choice {
     for (k, v) in crate::paths::read_kv(path) {
         match k.as_str() {
             "monitor" => c.monitor = v,
-            "resolution" => c.res = v.split_once('x').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?))),
             "refresh" => c.hz = v.parse().unwrap_or(0),
             _ => {}
         }
@@ -67,6 +65,5 @@ pub fn read_choice(path: &Path) -> Choice {
 
 /// Writes display.txt.
 pub fn write_choice(path: &Path, c: &Choice) -> std::io::Result<()> {
-    let res = c.res.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
-    std::fs::write(path, format!("# Display choices (the PC tab's Monitor, Resolution and Refresh Rate); written by the port\nmonitor={}\nresolution={res}\nrefresh={}\n", c.monitor, c.hz))
+    std::fs::write(path, format!("# Display choices (the Monitor and the screen's Refresh Rate); written by PriSm5\nmonitor={}\nrefresh={}\n", c.monitor, c.hz))
 }

@@ -18,9 +18,11 @@
 //! on an action row and applies elsewhere, X applies, Esc closes. The selected
 //! setting's description (the catalog's tooltip) shows under the list.
 //!
-//! Tabs: Quit Game and Settings, L1 / R1 (LB / RB, Tab on the keyboard, or a click on the tab)
-//! between them. The panel opens on Quit Game (the PS button, the button combo, F2), or on Settings
-//! when Settings… opened it. Quit Game asks once more (Cross again quits, Circle goes back), then
+//! Tabs, as PriSm5 OS's Settings groups the same settings: Quit Game, Console (HDR), Display,
+//! Controller (touch mode), System and Advanced; a tab with no setting on this system is left out.
+//! L1 / R1 (LB / RB, Tab on the keyboard, or a click on the tab) move between them. The panel
+//! opens on Quit Game (the PS button, the button combo, F2), or on Display when Settings… opened
+//! it. Quit Game asks once more (Cross again quits, Circle goes back), then
 //! the session ends as when the window is closed (`quit::REQUESTED`: the saves being written are
 //! waited for). Started from PriSm5 OS (`PRISM5_LAUNCHED_BY=prism5-os`), the item reads Quit to
 //! PriSm5 OS: the session's end brings PriSm5 OS back.
@@ -49,10 +51,31 @@ pub enum Values {
 /// A row's key for an HDR display value (`crate::hdr::SETTINGS`): kept in advanced.txt, not in
 /// pcsettings.txt.
 const HDR_KEY: &str = "hdr:";
-/// The keys of the rows of other advanced settings the game reads as it runs (`ADVANCED`).
+/// The keys of the rows of the other advanced settings (advanced.txt, this system's, as PriSm5 OS
+/// lists them: `advanced_settings`).
 const ADV_KEY: &str = "adv:";
-/// Advanced settings (advanced.txt, as PriSm5 OS lists them) shown as panel rows.
-const ADVANCED: [&dsconfig::advanced::Setting; 6] = [&dsconfig::advanced::SHADER_PROGRESS, &dsconfig::advanced::BUILD_SHADERS_FIRST, &dsconfig::advanced::PAUSE_PANEL, &dsconfig::advanced::PAUSE_FOCUS, &dsconfig::advanced::TOUCHPAD_STICKS, &dsconfig::advanced::TOUCHPAD_AUTO];
+/// The advanced settings on PriSm5 OS's System and Controller tabs; the rest but HDR (`hdr_rows`)
+/// are on Advanced.
+const SYSTEM_SETTINGS: [&str; 4] = ["shader_progress", "build_shaders_first", "pause_panel", "pause_focus"];
+const CONTROLLER_SETTINGS: [&str; 2] = ["touchpad_sticks", "touchpad_auto"];
+
+/// This system's advanced settings shown as `adv:` rows (HDR's have rows of their own).
+fn advanced_settings() -> impl Iterator<Item = &'static dsconfig::advanced::Setting> {
+    dsconfig::advanced::here().filter(|s| !crate::hdr::SETTINGS.iter().any(|h| h.id == s.id))
+}
+
+/// The tab a row is on, by its key.
+pub fn tab_of(key: &str) -> Tab {
+    if key.starts_with(HDR_KEY) || key == CALIBRATE_KEY {
+        return Tab::Console;
+    }
+    match key.strip_prefix(ADV_KEY) {
+        Some(id) if SYSTEM_SETTINGS.contains(&id) => Tab::System,
+        Some(id) if CONTROLLER_SETTINGS.contains(&id) => Tab::Controller,
+        Some(_) => Tab::Advanced,
+        None => Tab::Display,
+    }
+}
 /// The row that opens the HDR calibration (`crate::hdr`).
 const CALIBRATE_KEY: &str = "action:hdr-calibrate";
 
@@ -130,20 +153,28 @@ pub enum Nav {
     NextTab,
 }
 
-/// The panel's tabs, left to right.
+/// The panel's tabs, left to right (PriSm5 OS's Settings' but Folders).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Quit,
-    Settings,
+    Console,
+    Display,
+    Controller,
+    System,
+    Advanced,
 }
 
-pub const TABS: [Tab; 2] = [Tab::Quit, Tab::Settings];
+pub const TABS: [Tab; 6] = [Tab::Quit, Tab::Console, Tab::Display, Tab::Controller, Tab::System, Tab::Advanced];
 
 impl Tab {
     pub fn title(self) -> &'static str {
         match self {
             Tab::Quit => "Quit Game",
-            Tab::Settings => "Settings",
+            Tab::Console => "Console",
+            Tab::Display => "Display",
+            Tab::Controller => "Controller",
+            Tab::System => "System",
+            Tab::Advanced => "Advanced",
         }
     }
 }
@@ -199,7 +230,10 @@ pub enum Outcome {
 /// The panel's state: the rows, the selected one and the first in view.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Panel {
+    /// The tab's rows (`all`'s on it, as shown).
     pub rows: Vec<Row>,
+    /// Every tab's rows; a tab's shown rows are kept back here when another is shown.
+    all: Vec<Row>,
     pub sel: usize,
     pub top: usize,
     /// The rows in view at most.
@@ -218,14 +252,43 @@ pub struct Panel {
 pub const VISIBLE: usize = 9;
 
 impl Panel {
+    /// The panel on the first row's tab.
     pub fn new(rows: Vec<Row>) -> Self {
-        Panel { rows, sel: 0, top: 0, visible: VISIBLE, status: String::new(), tab: Tab::Settings, quit_sel: 0, confirm: false }
+        let tab = rows.first().map_or(Tab::Display, |r| tab_of(&r.key));
+        let mut p = Panel { rows: Vec::new(), all: rows, sel: 0, top: 0, visible: VISIBLE, status: String::new(), tab: Tab::Quit, quit_sel: 0, confirm: false };
+        p.show(tab);
+        p
     }
 
-    /// Shows `tab` (a confirmation not given is dropped).
+    /// The tabs shown: Quit Game and those with a row.
+    pub fn tabs(&self) -> Vec<Tab> {
+        TABS.iter().copied().filter(|t| *t == Tab::Quit || self.all.iter().any(|r| tab_of(&r.key) == *t)).collect()
+    }
+
+    /// The shown rows' values kept back in `all`.
+    fn keep_back(&mut self) {
+        for r in &self.rows {
+            if let Some(a) = self.all.iter_mut().find(|a| a.key == r.key) {
+                *a = r.clone();
+            }
+        }
+    }
+
+    /// Every row, the shown ones as shown.
+    fn every_row(&self) -> impl Iterator<Item = &Row> {
+        self.all.iter().map(|a| self.rows.iter().find(|r| r.key == a.key).unwrap_or(a))
+    }
+
+    /// Shows `tab` (a confirmation not given is dropped); its first row chosen when it changes.
     pub fn show(&mut self, tab: Tab) {
+        self.keep_back();
+        if tab != self.tab {
+            self.sel = 0;
+            self.top = 0;
+        }
         self.tab = tab;
         self.confirm = false;
+        self.rows = self.all.iter().filter(|r| tab_of(&r.key) == tab).cloned().collect();
     }
 
     /// The Quit Game tab's step.
@@ -250,9 +313,9 @@ impl Panel {
         }
     }
 
-    /// The rows whose shown value is not applied yet.
+    /// The rows whose shown value is not applied yet, on every tab.
     pub fn pending(&self) -> usize {
-        self.rows.iter().filter(|r| r.pending != r.value).count()
+        self.every_row().filter(|r| r.pending != r.value).count()
     }
 
     /// Selects row `i` and keeps it in view.
@@ -273,9 +336,10 @@ impl Panel {
         let len = self.rows.len();
         match n {
             Nav::PrevTab | Nav::NextTab => {
-                let i = TABS.iter().position(|t| *t == self.tab).unwrap_or(0);
-                let by = if n == Nav::NextTab { 1 } else { TABS.len() - 1 };
-                self.show(TABS[(i + by) % TABS.len()]);
+                let tabs = self.tabs();
+                let i = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
+                let by = if n == Nav::NextTab { 1 } else { tabs.len() - 1 };
+                self.show(tabs[(i + by) % tabs.len()]);
                 Outcome::Moved
             }
             _ if self.tab == Tab::Quit => self.nav_quit(n),
@@ -306,9 +370,9 @@ impl Panel {
                 self.status = format!("Left and right change it; {apply} applies the changes.");
                 Outcome::Moved
             }
+            // (The changes waiting on every tab.)
             Nav::Apply => Outcome::Apply(
-                self.rows
-                    .iter()
+                self.every_row()
                     .filter(|r| r.pending != r.value)
                     .map(|r| Change { key: r.key.clone(), label: r.label.clone(), bits: r.pending, from: r.text(r.value), to: r.text(r.pending) })
                     .collect(),
@@ -319,7 +383,7 @@ impl Panel {
     /// The changes are kept and applied: they are the values in effect now.
     pub fn applied(&mut self, changes: &[Change]) {
         for c in changes {
-            if let Some(r) = self.rows.iter_mut().find(|r| r.key == c.key) {
+            for r in self.rows.iter_mut().chain(self.all.iter_mut()).filter(|r| r.key == c.key) {
                 r.value = c.bits;
                 r.pending = c.bits;
             }
@@ -335,8 +399,9 @@ impl Panel {
     /// window mode, the setup app's, `pcset`) shows; a row changed here and not applied keeps
     /// what it shows.
     pub fn refresh(&mut self, now: impl Fn(&str) -> Option<u32>) -> bool {
+        self.keep_back();
         let mut moved = false;
-        for r in &mut self.rows {
+        for r in self.rows.iter_mut().chain(self.all.iter_mut()) {
             let Some(v) = now(&r.key) else { continue };
             let v = r.fit(v);
             if v != r.value {
@@ -417,7 +482,7 @@ fn hdr_rows() -> Vec<Row> {
 /// range maximum limits the peak and full screen); true when one changed.
 fn hdr_lists(p: &mut Panel) -> bool {
     let mut changed = false;
-    for r in &mut p.rows {
+    for r in p.rows.iter_mut().chain(p.all.iter_mut()) {
         let Some(id) = r.key.strip_prefix(HDR_KEY) else { continue };
         let Some(s) = crate::hdr::SETTINGS.iter().find(|s| s.id == id) else { continue };
         let now = Values::Choice(crate::hdr::labels(s));
@@ -431,21 +496,25 @@ fn hdr_lists(p: &mut Panel) -> bool {
     changed
 }
 
-/// The rows of `ADVANCED`: each setting's choices, the one in force (automatic when none is).
+/// The rows of `advanced_settings`, as PriSm5 OS shows them: Automatic first, then each choice;
+/// the one kept in advanced.txt chosen. (The Advanced tab's are read as a game starts: their
+/// descriptions say so.)
 fn advanced_rows() -> Vec<Row> {
-    ADVANCED
-        .iter()
+    advanced_settings()
         .map(|s| {
             let v = advanced_value(s);
-            Row { key: format!("{ADV_KEY}{}", s.id), label: s.name.into(), tooltip: s.about.into(), values: Values::Choice(s.choices.iter().map(|c| c.label.to_string()).collect()), value: v, pending: v }
+            let key = format!("{ADV_KEY}{}", s.id);
+            let tooltip = if tab_of(&key) == Tab::Advanced { format!("{} {}", s.about, dsconfig::advanced::TAKES_EFFECT) } else { s.about.to_string() };
+            Row { key, label: s.name.into(), tooltip, values: Values::Choice(s.options().into_iter().map(|(_, l)| l).collect()), value: v, pending: v }
         })
         .collect()
 }
 
-/// The place among `s`'s choices of the one in force.
+/// The place among `s`'s options (`Setting::options`: Automatic, then the choices) of the one
+/// kept.
 fn advanced_value(s: &dsconfig::advanced::Setting) -> u32 {
-    let key = crate::hdr::advanced_file().and_then(|f| s.chosen_in(&f).map(str::to_string)).unwrap_or_else(|| s.automatic.to_string());
-    s.choices.iter().position(|c| c.key == key).unwrap_or(0) as u32
+    let chosen = crate::hdr::advanced_file().and_then(|f| s.chosen_in(&f).map(str::to_string));
+    s.options().iter().position(|(k, _)| k.map(str::to_string) == chosen).unwrap_or(0) as u32
 }
 
 /// A row's value in effect now: the PC settings' store, or an HDR value (`hdr_rows`).
@@ -454,7 +523,7 @@ fn value_now(key: &str) -> Option<u32> {
         return crate::hdr::SETTINGS.iter().find(|s| s.id == id).map(|s| crate::hdr::index(s));
     }
     if let Some(id) = key.strip_prefix(ADV_KEY) {
-        return ADVANCED.iter().find(|s| s.id == id).map(|s| advanced_value(s));
+        return advanced_settings().find(|s| s.id == id).map(advanced_value);
     }
     if key == CALIBRATE_KEY {
         return None;
@@ -516,16 +585,17 @@ pub fn toggle(how: &str) {
     if active() { close(how) } else { open(how) }
 }
 
-/// Settings… (the app menu, ⌘,): the panel on its Settings tab; already open, Settings shown.
+/// Settings… (the app menu, ⌘,): the panel on its Display tab; already open on Quit Game,
+/// Display shown.
 pub fn toggle_settings(how: &str) {
     if !active() {
-        return open_on(Tab::Settings, how);
+        return open_on(Tab::Display, how);
     }
     let mut g = PANEL.lock();
     if let Some(p) = g.as_mut()
-        && p.tab != Tab::Settings
+        && p.tab == Tab::Quit
     {
-        p.show(Tab::Settings);
+        p.show(Tab::Display);
         EDITS.fetch_add(1, Relaxed);
         return;
     }
@@ -612,9 +682,9 @@ fn commit(changes: Vec<Change>) {
                         continue;
                     }
                     if let Some(id) = c.key.strip_prefix(ADV_KEY) {
-                        let Some(s) = ADVANCED.iter().find(|s| s.id == id) else { continue };
-                        let Some(choice) = s.choices.get(c.bits as usize) else { continue };
-                        let kept = crate::hdr::advanced_file().ok_or_else(|| "no advanced settings file (safe mode)".to_string()).and_then(|f| s.choose_in(&f, (choice.key != s.automatic).then_some(choice.key)).map_err(|e| e.to_string()));
+                        let Some(s) = advanced_settings().find(|s| s.id == id) else { continue };
+                        let Some((choice, _)) = s.options().get(c.bits as usize).cloned() else { continue };
+                        let kept = crate::hdr::advanced_file().ok_or_else(|| "no advanced settings file (safe mode)".to_string()).and_then(|f| s.choose_in(&f, choice).map_err(|e| e.to_string()));
                         match kept {
                             Ok(()) => {
                                 crate::shaderprog::reload();
@@ -871,9 +941,10 @@ pub fn click(x: i32, y: i32, left: bool) {
         Some(Hit::Tab(t)) => {
             let mut g = PANEL.lock();
             if let Some(p) = g.as_mut()
-                && p.tab != TABS[t]
+                && let Some(&tab) = p.tabs().get(t)
+                && p.tab != tab
             {
-                p.show(TABS[t]);
+                p.show(tab);
                 EDITS.fetch_add(1, Relaxed);
             }
         }
@@ -971,6 +1042,8 @@ pub fn control(arg: &str) -> Result<(), String> {
 pub struct Geometry {
     pub rows: usize,
     pub scroll: bool,
+    /// The tabs in the header (`Panel::tabs`).
+    pub tabs: usize,
 }
 
 pub const W: f32 = 960.0;
@@ -997,15 +1070,18 @@ enum Hit {
     Row(usize, i32),
     Apply,
     Close,
-    /// A tab (its place in `TABS`).
+    /// A tab (its place in `Panel::tabs`).
     Tab(usize),
 }
 
-/// The tabs' places in the header: (x, width), design units.
-fn tab_rect(i: usize) -> (f32, f32, f32, f32) {
-    (SIDE + i as f32 * (TAB_W + 18.0), 16.0, TAB_W, 50.0)
+/// Tab `i` of `n`'s place in the header (x, y, width, height), design units: the header's width
+/// shared out.
+fn tab_rect(i: usize, n: usize) -> (f32, f32, f32, f32) {
+    const GAP: f32 = 8.0;
+    let n = n.max(1);
+    let w = (W - 2.0 * SIDE - (n - 1) as f32 * GAP) / n as f32;
+    (SIDE + i as f32 * (w + GAP), 16.0, w, 50.0)
 }
-const TAB_W: f32 = 200.0;
 
 impl Geometry {
     fn rows_end(&self) -> f32 {
@@ -1029,7 +1105,7 @@ impl Geometry {
     }
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let inside = |r: (f32, f32, f32, f32)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
-        if let Some(t) = (0..TABS.len()).find(|&t| inside(tab_rect(t))) {
+        if let Some(t) = (0..self.tabs).find(|&t| inside(tab_rect(t, self.tabs))) {
             return Some(Hit::Tab(t));
         }
         if inside(self.button(true)) {
@@ -1096,7 +1172,7 @@ fn hints(p: &Panel) -> [String; 2] {
     match (p.tab, p.confirm) {
         (Tab::Quit, true) => [format!("{ok} Quit    {back} Back"), "Keys: Enter quits, Esc goes back".into()],
         (Tab::Quit, false) => [format!("Up/Down Choose    {ok} Select    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter selects, Esc closes, Tab changes tab; {menu} opens and closes")],
-        (Tab::Settings, _) => [format!("Up/Down Choose    Left/Right Change    {x} Apply    {ok} Select    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter or X applies (Enter selects an action), Esc closes, Tab changes tab; {menu} opens and closes")],
+        (_, _) => [format!("Up/Down Choose    Left/Right Change    {x} Apply    {ok} Select    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter or X applies (Enter selects an action), Esc closes, Tab changes tab; {menu} opens and closes")],
     }
 }
 
@@ -1104,7 +1180,7 @@ fn hints(p: &Panel) -> [String; 2] {
 fn rows_shown(p: &Panel) -> usize {
     match p.tab {
         Tab::Quit => QUIT_ITEMS,
-        Tab::Settings => p.rows.len().min(p.visible),
+        _ => p.rows.len().min(p.visible),
     }
 }
 
@@ -1187,27 +1263,24 @@ pub(crate) mod look {
 fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     use crate::platform::text::{Align, Canvas};
     let shown = rows_shown(p);
-    let geo = Geometry { rows: shown, scroll: p.tab == Tab::Settings && p.rows.len() > p.visible };
+    let geo = Geometry { rows: shown, scroll: p.tab != Tab::Quit && p.rows.len() > p.visible, tabs: p.tabs().len() };
     let (w, h) = ((W * s).round() as u32, (geo.height() * s).round() as u32);
     use look::*;
     let mut c = Canvas { pixels: [BACK[2], BACK[1], BACK[0], 255].repeat((w * h) as usize), w: w as usize, h: h as usize, scale: s };
     // PriSm5 OS's look (`dsconfig::theme`): a dark card (its corners rounded where it is placed,
     // `overlay`), the selection in its blue.
     // The tabs: the one shown white and underlined.
-    for (i, t) in TABS.iter().enumerate() {
-        let r = tab_rect(i);
+    let tabs = p.tabs();
+    for (i, t) in tabs.iter().enumerate() {
+        let r = tab_rect(i, tabs.len());
         let on = *t == p.tab;
-        c.label(t.title(), (r.0, r.1, r.2, r.3 - 6.0), 32.0, if on { INK } else { MUTED }, Align::Left);
+        let size = 24.0;
+        c.label(t.title(), (r.0, r.1, r.2, r.3 - 6.0), size, if on { INK } else { MUTED }, Align::Center);
         if on {
-            c.fill_round((r.0, r.1 + r.3 - 4.0, c.label_width(t.title(), 32.0).min(r.2), 3.0), 1.5, INK);
+            let lw = c.label_width(t.title(), size).min(r.2);
+            c.fill_round((r.0 + (r.2 - lw) / 2.0, r.1 + r.3 - 4.0, lw, 3.0), 1.5, INK);
         }
     }
-    let platform = match crate::pcsettings::Platform::this() {
-        crate::pcsettings::Platform::Windows => "Windows",
-        crate::pcsettings::Platform::MacOS => "macOS",
-        crate::pcsettings::Platform::Linux => "Linux",
-    };
-    c.label(&format!("PriSm5 \u{00B7} {platform}"), (W - SIDE - 300.0, 24.0, 300.0, 32.0), 21.0, MUTED, Align::Right);
     c.fill((SIDE, 72.0, W - 2.0 * SIDE, 1.0), LINE);
     if p.tab == Tab::Quit {
         render_quit(p, &mut c, &geo);
@@ -1317,9 +1390,9 @@ fn render_quit(p: &Panel, c: &mut crate::platform::text::Canvas, geo: &Geometry)
 #[cfg(windows)]
 fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     let shown = rows_shown(p);
-    let geo = Geometry { rows: shown, scroll: p.tab == Tab::Settings && p.rows.len() > p.visible };
+    let geo = Geometry { rows: shown, scroll: p.tab != Tab::Quit && p.rows.len() > p.visible, tabs: p.tabs().len() };
     let [pad, keys] = hints(p);
-    let other = TABS.iter().filter(|t| **t != p.tab).map(|t| t.title()).collect::<Vec<_>>().join(", ");
+    let other = p.tabs().iter().filter(|t| **t != p.tab).map(|t| t.title()).collect::<Vec<_>>().join(", ");
     let frame_h = (s * 1080.0).round() as u32;
     if p.tab == Tab::Quit {
         let items = quit_items(launched_by_os());
@@ -1352,7 +1425,7 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     let pending = p.pending();
     let status = if pending > 0 { format!("{pending} not applied") } else { p.status.clone() };
     let content = crate::textbox::Content {
-        title: "Settings".into(),
+        title: p.tab.title().into(),
         text: String::new(),
         placeholder: String::new(),
         max_len: 0,
@@ -1406,18 +1479,25 @@ mod tests {
     fn the_advanced_rows() {
         // (No advanced settings file in tests: the automatic choice.)
         let rows = advanced_rows();
-        assert_eq!(rows.iter().map(|r| (r.key.as_str(), r.label.as_str(), r.text(r.value))).collect::<Vec<_>>(), [
-            ("adv:shader_progress", "Shader progress", "Building only".to_string()),
-            ("adv:build_shaders_first", "Build shaders before playing", "On".to_string()),
-            ("adv:pause_panel", "Pause while this panel is open", "On".to_string()),
-            ("adv:pause_focus", "Pause when another app is in front", "Off".to_string()),
+        let mine: Vec<_> = rows.iter().filter(|r| tab_of(&r.key) != Tab::Advanced).map(|r| (r.key.as_str(), r.label.as_str(), r.text(r.value))).collect();
+        assert_eq!(mine, [
+            ("adv:shader_progress", "Shader progress", "Automatic (Building only)".to_string()),
+            ("adv:build_shaders_first", "Build shaders before playing", "Automatic (On)".to_string()),
+            ("adv:pause_panel", "Pause the game while the in-game menu is open", "Automatic (On)".to_string()),
+            ("adv:pause_focus", "Pause when another app is in front", "Automatic (Off)".to_string()),
             ("adv:touchpad_sticks", "Touch pad with sticks", "Automatic".to_string()),
-            ("adv:touchpad_auto", "Auto touch", "On".to_string()),
+            ("adv:touchpad_auto", "Auto touch", "Automatic (On)".to_string()),
         ]);
         assert_eq!(value_now("adv:shader_progress"), Some(0));
         assert_eq!(value_now("adv:build_shaders_first"), Some(0));
-        assert_eq!((rows[1].text(0), rows[1].text(1)), ("On".into(), "Off".into()));
-        assert_eq!((rows[0].text(1), rows[0].text(2)), ("Loading and building".into(), "Off".into()));
+        let build = rows.iter().find(|r| r.key == "adv:build_shaders_first").unwrap();
+        assert_eq!((build.text(1), build.text(2)), ("On".into(), "Off".into()));
+        // (As PriSm5 OS lists them; the Advanced tab's say they take effect at the next start.)
+        for r in &rows {
+            let s = dsconfig::advanced::here().find(|s| r.key == format!("adv:{}", s.id)).unwrap();
+            assert_eq!(r.values, Values::Choice(s.options().into_iter().map(|(_, l)| l).collect()));
+            assert_eq!(tab_of(&r.key) == Tab::Advanced, r.tooltip.ends_with(dsconfig::advanced::TAKES_EFFECT));
+        }
     }
 
     #[test]
@@ -1533,15 +1613,51 @@ mod tests {
     fn l1_and_r1_change_the_tab_and_wrap() {
         let mut p = sample();
         p.show(Tab::Quit);
+        assert_eq!(p.tabs(), [Tab::Quit, Tab::Display], "a tab with no rows is left out");
         assert_eq!(p.nav(Nav::NextTab), Outcome::Moved);
-        assert_eq!(p.tab, Tab::Settings);
+        assert_eq!(p.tab, Tab::Display);
         assert_eq!(p.nav(Nav::NextTab), Outcome::Moved);
         assert_eq!(p.tab, Tab::Quit);
         assert_eq!(p.nav(Nav::PrevTab), Outcome::Moved);
-        assert_eq!(p.tab, Tab::Settings);
+        assert_eq!(p.tab, Tab::Display);
         // (The settings tab moves as before.)
         assert_eq!(p.nav(Nav::Down), Outcome::Moved);
         assert_eq!(p.sel, 1);
+    }
+
+    /// The settings are on the tabs PriSm5 OS shows them on, and a change waiting on one tab is
+    /// kept, and applied, from another.
+    #[test]
+    fn settings_are_on_the_apps_tabs() {
+        assert_eq!(tab_of("Setting_PC_WindowMode"), Tab::Display);
+        assert_eq!(tab_of("hdr:hdr_peak"), Tab::Console);
+        assert_eq!(tab_of(CALIBRATE_KEY), Tab::Console);
+        assert_eq!(tab_of("adv:build_shaders_first"), Tab::System);
+        assert_eq!(tab_of("adv:pause_panel"), Tab::System);
+        assert_eq!(tab_of("adv:touchpad_auto"), Tab::Controller);
+        assert_eq!(tab_of("adv:address_range"), Tab::Advanced);
+        let mut rows = sample().rows;
+        rows.extend(hdr_rows());
+        rows.extend(advanced_rows());
+        let mut p = Panel::new(rows);
+        assert_eq!(p.tab, Tab::Display);
+        let mut want = vec![Tab::Quit, Tab::Console, Tab::Display, Tab::Controller, Tab::System];
+        if dsconfig::advanced::here().any(|s| s.id == "address_range") {
+            want.push(Tab::Advanced);
+        }
+        assert_eq!(p.tabs(), want);
+        p.nav(Nav::Left);
+        assert_eq!(p.pending(), 1);
+        p.show(Tab::System);
+        assert!(p.rows.iter().all(|r| tab_of(&r.key) == Tab::System));
+        assert_eq!(p.pending(), 1, "kept on another tab");
+        p.nav(Nav::Right);
+        let Outcome::Apply(changes) = p.nav(Nav::Apply) else { panic!() };
+        assert_eq!(changes.len(), 2, "both tabs' changes applied");
+        p.applied(&changes);
+        assert_eq!(p.pending(), 0);
+        p.show(Tab::Display);
+        assert_eq!(p.rows[0].value, p.rows[0].pending);
     }
 
     #[test]
@@ -1585,11 +1701,14 @@ mod tests {
 
     #[test]
     fn clicks_find_the_tabs() {
-        let g = Geometry { rows: 2, scroll: false };
-        let t = tab_rect(1);
-        assert_eq!(g.hit(t.0 + 10.0, t.1 + 10.0), Some(Hit::Tab(1)));
-        let t = tab_rect(0);
-        assert_eq!(g.hit(t.0 + 10.0, t.1 + 10.0), Some(Hit::Tab(0)));
+        let g = Geometry { rows: 2, scroll: false, tabs: 6 };
+        for i in [0, 1, 5] {
+            let t = tab_rect(i, 6);
+            assert_eq!(g.hit(t.0 + 10.0, t.1 + 10.0), Some(Hit::Tab(i)));
+        }
+        // (Six tabs fit the header.)
+        let last = tab_rect(5, 6);
+        assert!(last.0 + last.2 <= W - SIDE + 0.01);
     }
 
     #[test]
@@ -1604,13 +1723,19 @@ mod tests {
     #[test]
     fn platforms_offer_their_own_settings() {
         use crate::pcsettings::{PanelHost, Platform, panel_offers, panel_option_count};
-        let mac = PanelHost { platform: Platform::MacOS, upscaler: true };
-        let linux = PanelHost { platform: Platform::Linux, upscaler: false };
-        let win = PanelHost { platform: Platform::Windows, upscaler: true };
+        let mac = PanelHost { platform: Platform::MacOS };
+        let linux = PanelHost { platform: Platform::Linux };
+        let win = PanelHost { platform: Platform::Windows };
         let offered = |h: PanelHost| crate::pcsettings::PANEL_IDS.iter().filter(|id| panel_offers(id, 3, h)).copied().collect::<Vec<_>>();
-        assert_eq!(offered(mac), ["FrameRateLimit", "RenderScale", "WindowMode", "AntiAliasing", "UpscaleMode", "Sharpness", "TextureMemory"]);
-        assert_eq!(offered(linux), ["FrameRateLimit", "RenderScale", "WindowMode", "AntiAliasing", "Sharpness", "TextureMemory"]);
-        assert_eq!(offered(win), crate::pcsettings::PANEL_IDS);
+        assert_eq!(offered(mac), ["FrameRateLimit", "WindowMode", "Sharpness", "TextureMemory"]);
+        assert_eq!(offered(linux), ["FrameRateLimit", "WindowMode", "Sharpness", "TextureMemory"]);
+        assert_eq!(offered(win), ["FrameRateLimit", "WindowMode", "Monitor", "RefreshRate", "Sharpness", "TextureMemory"]);
+        // (The render size, the upscaler and its mode and the output resolution are gone from
+        // the panel on every system, and the output resolution from the catalog.)
+        for gone in ["RenderScale", "AntiAliasing", "UpscaleMode", "Resolution"] {
+            assert!(!crate::pcsettings::PANEL_IDS.contains(&gone));
+            assert!(crate::pcsettings::panel_items().iter().all(|i| i.id != gone));
+        }
         // (A monitor list of one: no row.)
         assert!(!panel_offers("Monitor", 1, win));
         assert_eq!(panel_option_count("WindowMode", 3, Platform::MacOS), 3);
@@ -1635,7 +1760,7 @@ mod tests {
 
     #[test]
     fn clicks_find_rows_values_and_buttons() {
-        let g = Geometry { rows: 6, scroll: false };
+        let g = Geometry { rows: 6, scroll: false, tabs: 6 };
         assert_eq!(g.hit(100.0, ROW_TOP + 10.0), Some(Hit::Row(0, 0)));
         assert_eq!(g.hit(VALUE_X + 20.0, ROW_TOP + ROW_PITCH + 10.0), Some(Hit::Row(1, -1)));
         assert_eq!(g.hit(VALUE_X + VALUE_W - 20.0, ROW_TOP + 10.0), Some(Hit::Row(0, 1)));
