@@ -1,0 +1,548 @@
+//! Game threads that search for work without ever sleeping (`tune search_rest <us>`, 0: off).
+//!
+//! On the console a title has its cores to itself, and some let their workers look for the next
+//! job in a closed loop. Here such workers take the processors from the threads that feed the
+//! card: Demon's Souls' 13 keep 14 of them busy and the title runs at 35 fps instead of 60 (12b,
+//! 2027-01-01). This finds such threads in any title by what they do, and lets them rest for a
+//! moment each time they are caught searching:
+//!
+//! 1. Every 2 s: which of the title's threads had over 80 % of a processor and not one wait of
+//!    their own? Fewer than `LEAST`: nothing else happens (no signal is ever sent).
+//! 2. Those are looked at for 0.7 s (a signal notes where each one stands). At least `LEAST` must
+//!    stand within the same `PLACE` bytes of the title's code in over half of their own looks.
+//!    Else they are left alone for 30 s.
+//! 3. A thread that passed and is caught in that place rests for `search_rest` us inside the
+//!    signal's handler; `AGAIN` after it went on it is looked at again. Caught anywhere else it
+//!    goes straight on, and the next look comes after twice the pause, up to `SELDOM`: a thread
+//!    that has found work is hardly disturbed. Work that arrives meanwhile waits for the rest's end.
+//!
+//! The handler touches its slot and sleeps: no lock, no allocation. It rests only in the title's
+//! own code, so never while the runtime works for that thread.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Searching threads it takes for anything to happen.
+const LEAST: usize = 4;
+/// The size of the place they search in.
+const PLACE: u64 = 1024;
+/// Looks a thread needs before it is judged.
+const LOOKS: usize = 10;
+const TICK: Duration = Duration::from_secs(2);
+const LEARN: Duration = Duration::from_millis(700);
+const LEARN_EVERY: Duration = Duration::from_millis(2);
+const AGAIN: Duration = Duration::from_micros(10);
+const SELDOM: Duration = Duration::from_millis(1);
+const LEAVE_ALONE: Duration = Duration::from_secs(30);
+
+struct Slot {
+    /// The thread's id (0: free).
+    tid: AtomicI32,
+    /// A signal is on its way, or its handler runs.
+    busy: AtomicBool,
+    /// The thread the last signal went to (a slot given up with a look under way no longer
+    /// names it).
+    sent: AtomicI32,
+    /// Where the last look found the thread.
+    at: AtomicU64,
+    /// It passed: it rests when caught in the place.
+    rests: AtomicBool,
+    rested: AtomicU64,
+}
+
+const SLOTS: usize = 64;
+static SLOT: [Slot; SLOTS] = [const {
+    Slot { tid: AtomicI32::new(0), busy: AtomicBool::new(false), sent: AtomicI32::new(0), at: AtomicU64::new(0), rests: AtomicBool::new(false), rested: AtomicU64::new(0) }
+}; SLOTS];
+/// The place's first byte (0: none).
+static AT: AtomicU64 = AtomicU64::new(0);
+static REST_NS: AtomicU64 = AtomicU64::new(0);
+
+fn signal() -> i32 {
+    crate::platform::sys::rt_signal(9)
+}
+
+/// The looked-at thread: notes where it stands, and rests there if it is to.
+extern "C" fn on_look(_signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    let errno = unsafe { libc::__errno_location() };
+    let saved = unsafe { *errno };
+    let k = unsafe { (*info).si_value().sival_ptr } as usize;
+    let Some(s) = SLOT.get(k) else { return };
+    // (Given up with this look under way: nothing to note. No other thread gets the slot before
+    // `busy` ends below, so it is ended here in every case.)
+    if s.tid.load(Ordering::Acquire) == unsafe { libc::gettid() } {
+        let uc = unsafe { &*(context as *const libc::ucontext_t) };
+        let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
+        s.at.store(rip, Ordering::Relaxed);
+        let place = AT.load(Ordering::Acquire);
+        if place != 0 && rip.wrapping_sub(place) < PLACE && s.rests.load(Ordering::Acquire) {
+            s.rested.fetch_add(1, Ordering::Relaxed);
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: REST_NS.load(Ordering::Relaxed).min(5_000_000) as i64 };
+            while t.tv_nsec > 0 && unsafe { libc::nanosleep(&t, &mut t) } != 0 && unsafe { *errno } == libc::EINTR {}
+        }
+    }
+    s.busy.store(false, Ordering::Release);
+    unsafe { *errno = saved };
+}
+
+/// Once, before the first look.
+fn arm() -> bool {
+    unsafe {
+        let mut a: libc::sigaction = std::mem::zeroed();
+        a.sa_sigaction = on_look as *const () as usize;
+        // (On the thread's signal stack, so the title's own stack stays untouched.)
+        a.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART | libc::SA_ONSTACK;
+        libc::sigemptyset(&mut a.sa_mask);
+        // (A guest exception that comes during a rest waits for its end: its handler needs the
+        // title's own registers, `hle::kernel::guest_exception`.)
+        libc::sigaddset(&mut a.sa_mask, crate::platform::sys::rt_signal(8));
+        libc::sigaction(signal(), &a, std::ptr::null_mut()) == 0
+    }
+}
+
+/// Looks at slot `k`'s thread; false when it is gone.
+fn look(k: usize) -> bool {
+    let s = &SLOT[k];
+    let tid = s.tid.load(Ordering::Relaxed);
+    s.sent.store(tid, Ordering::Relaxed);
+    s.busy.store(true, Ordering::Release);
+    unsafe {
+        let mut i: libc::siginfo_t = std::mem::zeroed();
+        i.si_signo = signal();
+        i.si_code = libc::SI_QUEUE;
+        // (The kernel's layout: three ints and their padding, pid and uid, then the value.)
+        *(&raw mut i).cast::<u64>().add(3) = k as u64;
+        let sent = libc::syscall(libc::SYS_rt_tgsigqueueinfo, libc::getpid(), tid, signal(), &i) == 0;
+        if !sent {
+            s.busy.store(false, Ordering::Release);
+        }
+        sent
+    }
+}
+
+/// Slots whose look will never be answered, as its thread ended first, are free again.
+fn forget_ended() {
+    for s in &SLOT {
+        if s.busy.load(Ordering::Acquire) && !std::path::Path::new(&format!("/proc/self/task/{}", s.sent.load(Ordering::Relaxed))).exists() {
+            s.busy.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// The pause before the next look at a thread that passed: short after one that found it
+/// searching, else twice the last one.
+fn pause_after(last: Duration, caught: bool) -> Duration {
+    if caught { AGAIN } else { (last * 2).clamp(AGAIN, SELDOM) }
+}
+
+/// (Nanoseconds a thread ran, its own waits) so far.
+fn usage(tid: i32, waits: bool) -> Option<(u64, u64)> {
+    let ran = std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).ok()?.split(' ').next()?.parse().ok()?;
+    if !waits {
+        return Some((ran, 0));
+    }
+    let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).ok()?;
+    let n = status.lines().find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))?.trim().parse().ok()?;
+    Some((ran, n))
+}
+
+/// The place of `looks` (slot, address): the `PLACE` bytes of the title's code (`code`: is it?)
+/// holding most of them, or `known`, with the slots that stood there in over half of at least
+/// `LOOKS` looks of their own. None: fewer than `LEAST` of them in a new place.
+fn place_of(looks: &[(usize, u64)], known: u64, code: impl Fn(u64) -> bool) -> Option<(u64, Vec<usize>)> {
+    let place = if known != 0 {
+        known
+    } else {
+        let mut at: Vec<u64> = looks.iter().map(|l| l.1).filter(|&a| code(a)).collect();
+        at.sort_unstable();
+        let held = |&a: &u64| at.partition_point(|&b| b < a + PLACE) - at.partition_point(|&b| b < a);
+        at.iter().copied().max_by_key(held)?
+    };
+    let mut n = [(0usize, 0usize); SLOTS];
+    for &(k, a) in looks {
+        n[k].0 += 1;
+        n[k].1 += (a.wrapping_sub(place) < PLACE && code(a)) as usize;
+    }
+    let who: Vec<usize> = (0..SLOTS).filter(|&k| n[k].0 >= LOOKS && 2 * n[k].1 > n[k].0).collect();
+    (who.len() >= if known != 0 { 1 } else { LEAST }).then_some((place, who))
+}
+
+/// The thread that watches and looks (`tune search_rest`).
+struct Watch {
+    /// (Ran, waited) at the last tick.
+    last: HashMap<i32, (u64, u64)>,
+    /// Threads judged and left alone, until when.
+    alone: HashMap<i32, Instant>,
+    /// When each slot is looked at next (None: a look is under way).
+    due: [Option<Instant>; SLOTS],
+    /// The pause before the last look at each, and its rests by then.
+    pause: [(Duration, u64); SLOTS],
+    learning: Option<Instant>,
+    looks: Vec<(usize, u64)>,
+    rested: u64,
+    quiet: u32,
+}
+
+impl Watch {
+    fn new() -> Watch {
+        Watch { last: HashMap::new(), alone: HashMap::new(), due: [None; SLOTS], pause: [(AGAIN, 0); SLOTS], learning: None, looks: Vec::new(), rested: 0, quiet: 0 }
+    }
+
+    fn free(&mut self, k: usize) {
+        SLOT[k].rests.store(false, Ordering::Release);
+        SLOT[k].tid.store(0, Ordering::Release);
+        self.due[k] = None;
+    }
+
+    fn stop(&mut self) {
+        AT.store(0, Ordering::Release);
+        for k in 0..SLOTS {
+            self.free(k);
+        }
+        self.learning = None;
+        self.looks.clear();
+    }
+
+    /// The title's threads over 80 % of a processor without a wait of their own since the last
+    /// tick `over` ago, that are not in a slot.
+    fn suspects(&mut self, tids: &[i32], over: Duration, now: Instant) -> Vec<i32> {
+        let mut next = HashMap::new();
+        let mut found = Vec::new();
+        for &tid in tids {
+            let Some((ran, _)) = usage(tid, false) else { continue };
+            let old = self.last.get(&tid).copied();
+            let busy = old.is_some_and(|o| (ran.saturating_sub(o.0)) as u128 * 10 > over.as_nanos() * 8);
+            // (The waits are read only of a busy thread; the first time there is nothing to
+            // compare them with.)
+            let waits = if busy { usage(tid, true).map_or(u64::MAX, |u| u.1) } else { u64::MAX };
+            if busy && old.is_some_and(|o| o.1 == waits) && waits != u64::MAX {
+                let slotted = SLOT.iter().any(|s| s.tid.load(Ordering::Relaxed) == tid);
+                if !slotted && self.alone.get(&tid).is_none_or(|&t| now >= t) {
+                    found.push(tid);
+                }
+            }
+            next.insert(tid, (ran, waits));
+        }
+        self.last = next;
+        found
+    }
+
+    fn tick(&mut self, over: Duration) {
+        let now = Instant::now();
+        let tids: Vec<i32> = crate::thread::THREADS.lock().iter().map(|t| t.host_tid.load(Ordering::Relaxed) as i32).filter(|&t| t != 0).collect();
+        forget_ended();
+        self.alone.retain(|_, t| now < *t);
+        let found = self.suspects(&tids, over, now);
+        for k in 0..SLOTS {
+            let tid = SLOT[k].tid.load(Ordering::Relaxed);
+            if tid != 0 && !tids.contains(&tid) {
+                self.free(k);
+            }
+        }
+        let place = AT.load(Ordering::Relaxed);
+        if place != 0 {
+            // (Nobody searches there any more: as if never found.)
+            let rested = SLOT.iter().map(|s| s.rested.load(Ordering::Relaxed)).sum::<u64>();
+            self.quiet = if rested - self.rested < 20 { self.quiet + 1 } else { 0 };
+            self.rested = rested;
+            if self.quiet >= 5 {
+                crate::info!("searching threads: none at {} for 10 s, {rested} rests so far; watching again", crate::loader::describe_addr(place));
+                self.stop();
+                return;
+            }
+        }
+        if self.learning.is_none() && found.len() >= if place != 0 { 1 } else { LEAST } {
+            let mut free = (0..SLOTS).filter(|&k| SLOT[k].tid.load(Ordering::Relaxed) == 0 && !SLOT[k].busy.load(Ordering::Acquire)).collect::<Vec<_>>().into_iter();
+            for (tid, k) in found.into_iter().zip(&mut free) {
+                SLOT[k].at.store(0, Ordering::Relaxed);
+                SLOT[k].tid.store(tid, Ordering::Release);
+                self.due[k] = Some(now);
+            }
+            self.looks.clear();
+            self.learning = Some(now + LEARN);
+        }
+    }
+
+    /// The looks are in: who rests, and where.
+    fn judge(&mut self) {
+        self.learning = None;
+        let known = AT.load(Ordering::Relaxed);
+        let found = place_of(&self.looks, known, |a| crate::loader::module_at(a).is_some());
+        let who = found.as_ref().map_or(&[][..], |f| &f.1);
+        for k in 0..SLOTS {
+            let s = &SLOT[k];
+            let tid = s.tid.load(Ordering::Relaxed);
+            if tid == 0 || s.rests.load(Ordering::Relaxed) {
+                continue;
+            }
+            if who.contains(&k) {
+                s.rests.store(true, Ordering::Release);
+            } else {
+                self.alone.insert(tid, Instant::now() + LEAVE_ALONE);
+                self.free(k);
+            }
+        }
+        if let Some((place, who)) = found {
+            crate::info!("searching threads: {} more rest at {} (`tune search_rest` {} us)", who.len(), crate::loader::describe_addr(place), REST_NS.load(Ordering::Relaxed) / 1000);
+            self.quiet = 0;
+            AT.store(place, Ordering::Release);
+        } else {
+            crate::info!("searching threads: {} looks, no common place: left alone", self.looks.len());
+        }
+        self.looks.clear();
+    }
+
+    /// One round over the slots; whether any thread is being looked at.
+    fn round(&mut self) -> bool {
+        let mut any = false;
+        for k in 0..SLOTS {
+            let s = &SLOT[k];
+            if s.tid.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            any = true;
+            if s.busy.load(Ordering::Acquire) {
+                continue;
+            }
+            let now = Instant::now();
+            let rests = s.rests.load(Ordering::Relaxed);
+            match self.due[k] {
+                None => {
+                    if !rests {
+                        self.looks.push((k, s.at.load(Ordering::Relaxed)));
+                    }
+                    let rested = s.rested.load(Ordering::Relaxed);
+                    let (last, before) = self.pause[k];
+                    self.pause[k] = (pause_after(last, rested != before), rested);
+                    self.due[k] = Some(now + if rests { self.pause[k].0 } else { LEARN_EVERY });
+                }
+                Some(t) if now >= t => {
+                    self.due[k] = None;
+                    if !look(k) {
+                        self.free(k);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        any
+    }
+}
+
+/// Starts the watching thread (`linux_main`). Off, it wakes every 2 s and looks at the switch.
+pub fn start() {
+    let run = || {
+        let mut w = Watch::new();
+        let (mut armed, mut ticked) = (false, Instant::now());
+        // (Its short sleeps end when they should, not 50 us later.)
+        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1usize, 0, 0, 0) };
+        loop {
+            let rest = crate::gpu::tune::search_rest();
+            if rest == 0 || (!armed && !arm()) {
+                if armed {
+                    w.stop();
+                }
+                w.last.clear();
+                std::thread::sleep(TICK);
+                ticked = Instant::now();
+                continue;
+            }
+            armed = true;
+            REST_NS.store(rest * 1000, Ordering::Relaxed);
+            let over = ticked.elapsed();
+            if over >= TICK {
+                ticked = Instant::now();
+                w.tick(over);
+            }
+            if w.learning.is_some_and(|t| Instant::now() >= t) {
+                w.judge();
+            }
+            let any = w.round();
+            std::thread::sleep(if !any {
+                TICK.saturating_sub(ticked.elapsed())
+            } else if AT.load(Ordering::Relaxed) == 0 {
+                Duration::from_micros(200)
+            } else {
+                Duration::from_micros(3)
+            });
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("search-watch".into()).spawn(run) {
+        crate::warn!("searching threads: no thread to watch them: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CODE: u64 = 0x80_0000;
+    fn code(a: u64) -> bool {
+        (CODE..CODE + 0x10_0000).contains(&a)
+    }
+    /// 20 looks at thread `k`, `there` of them in the place at `at`, the others far apart.
+    fn thread(k: usize, at: u64, there: usize) -> Vec<(usize, u64)> {
+        (0..20).map(|i| (k, if i < there { at + 37 * i as u64 } else { CODE + 0x8000 + (k * 20 + i) as u64 * 0x900 })).collect()
+    }
+
+    #[test]
+    fn four_threads_in_one_place_are_found_and_no_others() {
+        let at = CODE + 0x3b85;
+        let mut looks: Vec<_> = (0..5).flat_map(|k| thread(k, at, 15)).collect();
+        looks.extend(thread(7, at, 8));
+        // (Few looks, all there: not judged.)
+        looks.extend((0..9).map(|_| (9, at)));
+        let (place, who) = place_of(&looks, 0, code).unwrap();
+        assert!(place >= at - PLACE && place <= at, "{place:#x}");
+        assert_eq!(who, [0, 1, 2, 3, 4]);
+        assert!(place_of(&looks[..60], 0, code).is_none(), "three are too few");
+        assert_eq!(place_of(&looks[..20], at, code).unwrap().1, [0], "one more joins a known place");
+    }
+
+    #[test]
+    fn work_in_many_places_and_host_code_are_left_alone() {
+        let spread: Vec<_> = (0..8).flat_map(|k| thread(k, CODE, 3)).collect();
+        assert!(place_of(&spread, 0, code).is_none());
+        // (All of them in one loop of each its own.)
+        let own: Vec<_> = (0..8).flat_map(|k| thread(k, CODE + 0x10_00 * k as u64, 20)).collect();
+        assert!(place_of(&own, 0, code).is_none());
+        let host: Vec<_> = (0..8).flat_map(|k| thread(k, 0x7f00_0000_0000, 20)).collect();
+        assert!(place_of(&host, 0, code).is_none());
+        assert!(place_of(&[], 0, code).is_none());
+    }
+
+    #[test]
+    fn a_thread_at_work_is_looked_at_seldom() {
+        let mut p = AGAIN;
+        let all: Duration = (0..1000).map(|_| { p = pause_after(p, false); p }).sum();
+        assert!(p == SELDOM && all > Duration::from_millis(990), "{all:?}");
+        assert_eq!(pause_after(p, true), AGAIN);
+    }
+
+    /// What honest work pays for being looked at: `cargo test -- --ignored race_looks --nocapture`.
+    #[test]
+    #[ignore]
+    fn race_looks_at_a_working_thread() {
+        assert!(arm());
+        static RUN: AtomicBool = AtomicBool::new(true);
+        static TID: AtomicI32 = AtomicI32::new(0);
+        static DONE: AtomicU64 = AtomicU64::new(0);
+        let t = std::thread::spawn(|| {
+            let _stack = crate::platform::signals::SignalStack::new().unwrap();
+            TID.store(unsafe { libc::gettid() }, Ordering::SeqCst);
+            let mut x = 1u64;
+            while RUN.load(Ordering::Relaxed) {
+                for _ in 0..1000 {
+                    x = std::hint::black_box(x.wrapping_mul(31));
+                }
+                DONE.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        while TID.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1usize, 0, 0, 0) };
+        let (k, s) = (SLOTS - 2, &SLOT[SLOTS - 2]);
+        s.tid.store(TID.load(Ordering::SeqCst), Ordering::SeqCst);
+        let mut turn = |grows: Option<bool>| {
+            let (t0, d0, mut looks, mut pause) = (Instant::now(), DONE.load(Ordering::Relaxed), 0, AGAIN);
+            while t0.elapsed() < Duration::from_millis(500) {
+                let Some(grows) = grows else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                assert!(look(k));
+                looks += 1;
+                while s.busy.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                pause = if grows { pause_after(pause, false) } else { AGAIN };
+                std::thread::sleep(pause);
+            }
+            ((DONE.load(Ordering::Relaxed) - d0) as f64 / t0.elapsed().as_secs_f64() / 1000.0, looks)
+        };
+        for i in 0..8 {
+            let order = [[None, Some(false), Some(true)], [Some(true), None, Some(false)]][i % 2];
+            let mut r = [(0.0, 0); 3];
+            for o in order {
+                r[match o { None => 0, Some(false) => 1, Some(true) => 2 }] = turn(o);
+            }
+            eprintln!("looks race {i}: none {:.1}; every 10 us {:.1} ({:+.1} %, {} looks); growing {:.1} ({:+.1} %, {} looks)", r[0].0, r[1].0, (r[1].0 / r[0].0 - 1.0) * 100.0, r[1].1, r[2].0, (r[2].0 / r[0].0 - 1.0) * 100.0, r[2].1);
+        }
+        s.tid.store(0, Ordering::SeqCst);
+        RUN.store(false, Ordering::SeqCst);
+        t.join().unwrap();
+    }
+
+    /// The signal finds its slot, notes the place and rests only a thread that may.
+    #[test]
+    fn a_look_rests_only_who_passed() {
+        assert!(arm());
+        static RUN: AtomicBool = AtomicBool::new(true);
+        static TID: AtomicI32 = AtomicI32::new(0);
+        let t = std::thread::spawn(|| {
+            let _stack = crate::platform::signals::SignalStack::new().unwrap();
+            TID.store(unsafe { libc::gettid() }, Ordering::SeqCst);
+            let mut x = 1u64;
+            while RUN.load(Ordering::Relaxed) {
+                x = std::hint::black_box(x.wrapping_mul(31));
+            }
+        });
+        while TID.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let k = SLOTS - 1;
+        let s = &SLOT[k];
+        let once = || {
+            assert!(look(k));
+            let t0 = Instant::now();
+            while s.busy.load(Ordering::Acquire) {
+                assert!(t0.elapsed() < Duration::from_secs(5), "no answer");
+                std::hint::spin_loop();
+            }
+            t0.elapsed()
+        };
+        REST_NS.store(2_000_000, Ordering::SeqCst);
+        s.tid.store(TID.load(Ordering::SeqCst), Ordering::SeqCst);
+        once();
+        let at = s.at.load(Ordering::SeqCst);
+        assert!(at != 0 && s.rested.load(Ordering::SeqCst) == 0);
+        AT.store(at - PLACE / 2, Ordering::SeqCst);
+        once();
+        assert_eq!(s.rested.load(Ordering::SeqCst), 0, "in the place, but it did not pass");
+        s.rests.store(true, Ordering::SeqCst);
+        let took = once();
+        assert_eq!(s.rested.load(Ordering::SeqCst), 1);
+        assert!(took >= Duration::from_millis(2), "{took:?}");
+        AT.store(0, Ordering::SeqCst);
+        once();
+        assert_eq!(s.rested.load(Ordering::SeqCst), 1, "no place: no rest");
+        // Slots given up with a look under way are free again once it ended (as `Watch::stop`).
+        for _ in 0..500 {
+            s.tid.store(TID.load(Ordering::SeqCst), Ordering::SeqCst);
+            assert!(look(k));
+            s.tid.store(0, Ordering::SeqCst);
+            let t0 = Instant::now();
+            while s.busy.load(Ordering::Acquire) {
+                assert!(t0.elapsed() < Duration::from_secs(5), "the slot is lost");
+                std::hint::spin_loop();
+            }
+        }
+        s.tid.store(TID.load(Ordering::SeqCst), Ordering::SeqCst);
+        RUN.store(false, Ordering::SeqCst);
+        t.join().unwrap();
+        assert!(!look(k), "a thread that ended is told apart");
+        // (It ended with a look under way: nobody else ends that one.)
+        s.busy.store(true, Ordering::SeqCst);
+        forget_ended();
+        assert!(!s.busy.load(Ordering::SeqCst), "the slot of an ended thread is lost");
+        s.sent.store(unsafe { libc::gettid() }, Ordering::SeqCst);
+        s.busy.store(true, Ordering::SeqCst);
+        forget_ended();
+        assert!(s.busy.load(Ordering::SeqCst), "a living thread still answers");
+        s.busy.store(false, Ordering::SeqCst);
+        s.rests.store(false, Ordering::SeqCst);
+        s.tid.store(0, Ordering::SeqCst);
+    }
+}

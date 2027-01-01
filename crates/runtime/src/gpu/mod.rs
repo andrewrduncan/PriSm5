@@ -416,6 +416,7 @@ pub mod tune {
         Tunable { name: "sync_census", env: "DS_SYNC_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stock_holds", env: "DS_STOCK_HOLDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "unbind_words", env: "DS_UNBIND_WORDS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "search_rest", env: "DS_SEARCH_REST", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2000,6 +2001,8 @@ pub mod tune {
         get(TEXTURE_FACTS) != 0
     }
     const STOCK_HOLDS: usize = 356;
+    #[cfg(target_os = "linux")]
+    const SEARCH_REST: usize = 358;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
     /// for it first. Live.
@@ -2522,6 +2525,8 @@ pub mod tune {
         assert_eq!(ALL[351].name, "table_memo");
         assert_eq!(ALL[352].name, "depth_looks");
         assert_eq!(ALL[UNBIND_WORDS].name, "unbind_words");
+        #[cfg(target_os = "linux")]
+        assert_eq!(ALL[SEARCH_REST].name, "search_rest");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -3606,6 +3611,14 @@ pub mod tune {
     #[inline]
     pub fn job_idle() -> u64 {
         get(JOB_IDLE)
+    }
+
+    /// Microseconds a thread of the title that searches for work without ever sleeping rests
+    /// each time it is caught at it, in any title (`searchers`; 0: off).
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub fn search_rest() -> u64 {
+        get(SEARCH_REST)
     }
 
     /// Microseconds such a worker sleeps before each further look

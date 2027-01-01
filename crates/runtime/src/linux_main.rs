@@ -683,6 +683,8 @@ fn run() -> Result<(), String> {
     let mut control_file = control_file.map(|p| (p, 0u64));
     if let Some((p, _)) = &control_file { info!("control file: {}", p.display()); }
     if prepare_stage.is_some() { prepplay::start(); }
+    #[cfg(target_os = "linux")]
+    searchers::start();
     if relay { prepplay::start_relay(relay_continue)?; }
     if !headless {
         heapsites::start_trim();
