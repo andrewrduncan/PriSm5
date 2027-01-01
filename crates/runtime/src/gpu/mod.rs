@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 372] = [
+    static ALL: [Tunable; 373] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -439,6 +439,7 @@ pub mod tune {
         // (Off: nothing for it to do in most titles, and a little slower in GTA VI by turns,
         // +0.33 ms a frame (+-0.22), 2027-01-01. For the packs that need it.)
         Tunable { name: "alias_clears", env: "DS_ALIAS_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "rewind_marks", env: "DS_REWIND_MARKS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2074,6 +2075,7 @@ pub mod tune {
     #[cfg(any(target_os = "linux", windows))]
     const SEARCH_PLACE: usize = 366;
     const FILL_KIN: usize = 369;
+    const REWIND_MARKS: usize = 372;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
     /// for it first. Live.
@@ -2228,6 +2230,14 @@ pub mod tune {
     #[inline]
     pub fn cond_narrow() -> bool {
         get(COND_NARROW) != 0
+    }
+
+    /// 1: a REWIND the title had marked valid before the synchronization epoch now began ends no
+    /// other one (`rewinds`), on every queue, and at one not marked yet the epoch ends after the wait
+    /// for it; 0: each REWIND of the graphics queue ends one, those of compute queues none. Off until measured.
+    #[inline]
+    pub fn rewind_marks() -> bool {
+        get(REWIND_MARKS) != 0
     }
 
     /// A DMA_DATA copy between dword addresses whose length is no whole number of dwords may be
@@ -2650,6 +2660,7 @@ pub mod tune {
         assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
+        assert_eq!(ALL[REWIND_MARKS].name, "rewind_marks");
         assert_eq!(ALL[TR_SET].name, "tr_set");
         assert_eq!(ALL[FEED_BY].name, "feed_by");
         assert_eq!(ALL[CHAIN_NUMBERS].name, "chain_numbers");
@@ -4760,6 +4771,7 @@ pub mod native_gfx;
 pub mod itemcensus;
 pub mod particles;
 pub mod forward;
+mod rewinds;
 pub mod hscensus;
 pub mod par;
 mod parstale;
@@ -6285,6 +6297,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&exec::pool_chain_line());
     s.push_str(&pagetable::status());
     s.push_str(&pagetable::look_age_line());
+    s.push_str(&rewinds::line());
     s.push_str(&dmempool::line());
     // (Start values: their pushes, with the bases and heads alone, `exec::push_translated`;
     // scalar reads by program, `rdna::translate::scalar_reads_line`.)

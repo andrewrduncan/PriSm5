@@ -523,6 +523,10 @@ pub struct Cp {
     /// for queue 0x50's label. (After a rewind the region starts at the place gone back to:
     /// regions are told apart by their ends.)
     region: (u64, u64),
+    /// The end of the command buffer the packet being run is in (`rewinds::Marks::look`).
+    packet_end: u64,
+    /// The REWINDs ahead seen marked before the epoch now began (`tune rewind_marks`).
+    marks: super::rewinds::Marks,
 }
 
 /// The recording cost of a parallel run's commands as its workers measured
@@ -4002,6 +4006,8 @@ impl Cp {
             queued_bufs: None,
             next_in_submission: false,
             region: (0, 0),
+            packet_end: 0,
+            marks: Default::default(),
             ahead: std::collections::VecDeque::new(),
             cur_ahead: std::cell::RefCell::new([None, None]),
             scan_regs: std::cell::RefCell::new((Vec::new(), Vec::new())),
@@ -4273,6 +4279,8 @@ impl Cp {
     }
 
     pub fn chunk_start(&mut self) {
+        // (Marks seen in an earlier run: its buffers may have been written again.)
+        self.marks = super::rewinds::Marks::of_a_worker();
         if let Some(e) = self.exec.as_mut() {
             e.stopped = false;
             e.stop_why = "";
@@ -4789,6 +4797,13 @@ impl Cp {
         }
     }
 
+    /// An epoch ends at the REWIND at `at`, whose mark is new: the marks ahead are read first.
+    fn end_scope_at_rewind(&mut self, at: u64) {
+        self.marks.look(at + 8, self.packet_end, |a| valid(a, 4).then(|| unsafe { rd32(a) }));
+        super::precache::end_scope(2);
+        self.fe2_sync(None);
+    }
+
     /// A title submission starts (its command buffers follow): CPU writes
     /// come between submissions, so shared batch-start copies of the
     /// graphics queue are dropped (`gpu::precache`).
@@ -4798,6 +4813,8 @@ impl Cp {
             super::precache::end_scope(0);
             self.fe2_sync(None);
         }
+        // (Its buffers may lie where earlier ones did.)
+        self.marks.clear();
     }
 
     /// Front end 2 (compute queues, `fe2::views_on`): this queue
@@ -8936,6 +8953,7 @@ impl Cp {
                 }
             };
             let opcode = header.opcode();
+            self.packet_end = end;
             let next = cur + 4 * (n + 1);
             if next > end + 4 * 0x4000 || !valid(cur, 4 * (n + 1)) {
                 crate::error!("gpu[{}]: packet {opcode:#x} at {cur:#x} overruns its buffer", self.name);
@@ -10085,6 +10103,7 @@ impl Cp {
                 return flow;
             }
             Op::Control(Control::Conditional { address: a, words: skip }) => {
+                super::rewinds::note_read(super::rewinds::Read::Conditional, self.compute);
                 // `tune cond_narrow`: the console's command processor reads the word when it
                 // reaches the packet and waits for no shader; what must be in memory here is
                 // what the stream wrote there before: this queue's CP writes, performed by the
@@ -10120,7 +10139,10 @@ impl Cp {
                     return Flow::Skip(skip);
                 }
             }
-            Op::Control(Control::Branch { arguments }) => return self.branch(at, ir::Branch::decode(arguments, &p)),
+            Op::Control(Control::Branch { arguments }) => {
+                super::rewinds::note_read(super::rewinds::Read::Branch, self.compute);
+                return self.branch(at, ir::Branch::decode(arguments, &p));
+            }
             Op::Control(Control::Buffer { address: a, words: size, chain }) => {
                 if chain {
                     return Flow::Chain(a, size);
@@ -10128,7 +10150,20 @@ impl Cp {
                 self.run(a, size);
             }
             Op::Control(Control::Rewind { valid }) => {
-                if !self.compute {
+                let marked = || valid || unsafe { rd32(at + 4) } & (1 << 31) != 0;
+                // (Marked before the epoch now began: its checks see what the CPU wrote before. So for
+                // compute queues too: a label of theirs hands the title's writes on to the graphics
+                // queue, whose wait for it ends no epoch.)
+                let by_marks = super::tune::rewind_marks();
+                super::rewinds::note_read(super::rewinds::Read::Rewind, self.compute);
+                if by_marks && marked() {
+                    if !self.marks.pass(at) {
+                        self.end_scope_at_rewind(at);
+                    }
+                    return Flow::Next;
+                }
+                if !self.compute && !by_marks {
+                    self.marks.clear();
                     super::precache::end_scope(2);
                     self.fe2_sync(None);
                 }
@@ -10140,7 +10175,14 @@ impl Cp {
                     if self.held.is_none() {
                         self.submit_gpu("rewind");
                     }
-                    return self.poll_until(at, &format!("REWIND at {at:#x} (waiting for the valid bit)"), || unsafe { rd32(at + 4) } & (1 << 31) != 0);
+                    let flow = self.poll_until(at, &format!("REWIND at {at:#x} (waiting for the valid bit)"), || unsafe { rd32(at + 4) } & (1 << 31) != 0);
+                    // (Behind the wait: the CPU writes until it marks it, and another thread may check
+                    // a page for an epoch begun before.)
+                    if by_marks {
+                        self.marks.pass(at);
+                        self.end_scope_at_rewind(at);
+                    }
+                    return flow;
                 }
             }
             Op::Unknown { private: Some(other) } => crate::warn!("gpu[{}]: unknown private packet op {other} at {at:#x}", self.name),
