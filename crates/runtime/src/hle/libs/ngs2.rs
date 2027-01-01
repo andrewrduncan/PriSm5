@@ -525,7 +525,7 @@ sysv! {
         if SAID[w.is_some() as usize].fetch_add(1, Ordering::Relaxed) < 8 {
             match &w {
                 Some(w) => crate::info!("ngs2: waveform of {size} bytes: type {:#x}, {} channel(s), {} Hz, {} sample(s), {} block(s)", w[0], w[1], w[2], w[10], w[17]),
-                None => crate::warn!("ngs2: waveform of {size} bytes at {data:p} not understood, its sound is missing; it begins with {:02x?}", &file[..file.len().min(32)]),
+                None => crate::warn!("ngs2: waveform of {size} bytes at {data:p} not understood, its sound is missing; VAG (version, rate, highest predictor) {:x?}; it begins with {:02x?}", super::ngs2_wave::vag(file), &file[..file.len().min(32)]),
             }
         }
         let answer = w.unwrap_or([0; super::ngs2_wave::WORDS]);

@@ -107,6 +107,19 @@ fn block(w: &mut [u32; WORDS], k: usize, at: u32, size: u32, repeats: u32, skip:
     w[BLOCKS + 10 * k..][..8].copy_from_slice(&[at, 0, size, 0, repeats, skip, samples, 0]);
 }
 
+/// For a `VAGp` file (big-endian words: version at 4, rate at 16; 16-byte units of samples from 48
+/// on): its version, rate, and the highest predictor its units name. Above 4 it is not the kind
+/// with five predictors. None: another kind of file.
+pub fn vag(d: &[u8]) -> Option<(u32, u32, u8)> {
+    let word = |o: usize| Some(u32::from_be_bytes(d.get(o..o + 4)?.try_into().ok()?));
+    if d.get(..4)? != b"VAGp" {
+        return None;
+    }
+    // (The predictor: the high half of byte 0, and above it that of byte 1, whose low half is the unit's flags.)
+    let high = d.get(48..)?.chunks_exact(16).map(|u| u[0] >> 4 | u[1] & 0xF0).max().unwrap_or(0);
+    Some((word(4)?, word(16)?, high))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +185,12 @@ mod tests {
             assert!(w.is_none_or(|w| w[10] as usize <= 9 && (w[6] + w[7]) as usize <= n), "{n}");
         }
         assert!(parse(b"VAGp\0\0\0\0WAVE").is_none());
+        assert!(vag(b"VAGp\0\0\0\0WAVE").is_none() && vag(&d).is_none());
+        let mut v = [b"VAGp".to_vec(), vec![0; 76]].concat();
+        v[4..8].copy_from_slice(&[0, 2, 0, 1]);
+        v[16..20].copy_from_slice(&48_000u32.to_be_bytes());
+        (v[48], v[64], v[65]) = (0x4C, 0x3A, 0x17);
+        assert_eq!(vag(&v), Some((0x0002_0001, 48_000, 0x13)));
         assert!(parse(&wave(&[(b"fmt ", fmt(1, 2, 8_000, 3, 16)), (b"data", vec![0; 9])])).is_none(), "the frame does not fit the channels");
         assert!(parse(&wave(&[(b"fmt ", fmt(0x11, 1, 8_000, 1, 4)), (b"data", vec![0; 9])])).is_none(), "ADPCM");
     }
