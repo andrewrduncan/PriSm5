@@ -4506,6 +4506,11 @@ impl Exec {
         let tri_mesh = !fused && matches!(prim, 4..=6) && shaders::culls_primitives(vs_addr);
         let mesh_draw = hal::caps().mesh_shader && (tri_mesh || mesh_draws(prim, fused, a.index.is_some(), a.gpu.is_some()));
         let merged_lines = merged_lines_for_draw(merged_lines, mesh_draw);
+        // (A mesh stage takes one record.)
+        let bundle = self.bundle.filter(|b| a.gpu == Some(b.0));
+        if bundle.is_some() && (mesh_draw || fg_composite) {
+            return Err(NEEDS_CPU_ARGS.into());
+        }
         let buffer_source = if let Some(at) = a.gpu.filter(|&at| self.buffer_args_for(at)) {
             if mesh_draw || fg_composite { return Err(NEEDS_CPU_ARGS.into()); }
             Some(self.buffer_args_source(at).ok_or(NEEDS_CPU_ARGS)?)
@@ -4598,7 +4603,7 @@ impl Exec {
                 }
             }
         }
-        if buffer_source.is_some() && vs.tr.spec.ngg_mesh {
+        if (buffer_source.is_some() || bundle.is_some()) && vs.tr.spec.ngg_mesh {
             return Err(NEEDS_CPU_ARGS.into());
         }
         if vs.tr.spec.ngg_mesh {
@@ -5512,6 +5517,11 @@ impl Exec {
             // (With the draw's record: `draw_triangle_subgroups`.)
             Some(_) if tri_mesh => None,
             Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, cp.args_flags(), mesh_group, 0, (0, 0), None)?),
+            Some(at) if bundle.is_some() => {
+                let (_, n, stride) = bundle.unwrap();
+                let (kind, indices) = if a.index.is_some() { (rdna::kernels::ARGS_INDEXED, a.count) } else { (rdna::kernels::ARGS_PLAIN, 0) };
+                Some(self.args_records(at, n, stride, kind, cp.args_flags(), indices)?)
+            }
             Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, cp.args_flags(), 0, a.count, (0, 0), buffer_source)?),
             Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, cp.args_flags(), 0, 0, (0, 0), buffer_source)?),
             None => None,
@@ -6182,7 +6192,7 @@ impl Exec {
                     let ty = if size == 4 { hal::IndexType::U32 } else { hal::IndexType::U16 };
                     hal::Cmd::raw(cmd).bind_index_buffer(sbuf, soff + sbias, ty);
                     match gpu_args {
-                        Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indexed_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
+                        Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indexed_indirect(buf, at, bundle.map_or(1, |b| b.1), 4 * rdna::kernels::ARGS_RECORD),
                         None => hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance),
                     }
                 }
@@ -6198,12 +6208,12 @@ impl Exec {
                     }
                     hal::Cmd::raw(cmd).bind_index_buffer(buffer, addr - start, ty);
                     match gpu_args {
-                        Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indexed_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
+                        Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indexed_indirect(buf, at, bundle.map_or(1, |b| b.1), 4 * rdna::kernels::ARGS_RECORD),
                         None => hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance),
                     }
                 }
                 None => match gpu_args {
-                    Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
+                    Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indirect(buf, at, bundle.map_or(1, |b| b.1), 4 * rdna::kernels::ARGS_RECORD),
                     None => hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance),
                 },
             }

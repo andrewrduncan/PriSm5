@@ -2946,6 +2946,22 @@ pub static EPOCH_GPU_WAITS: AtomicU64 = AtomicU64::new(0);
 /// a counter's value, gone past].
 pub static QUIET_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
+/// The most draws of a packet drawn as one command (`Cp::draw_bundle`): a record each in the
+/// batch's prologue.
+const BUNDLE_MOST: u32 = 256;
+/// Multi-draw packets with a fixed count (`tune bundle_draws`), by what became of them: drawn as one
+/// command, and why not: a register for the first vertex, for the draw number, for the start
+/// instance, a tessellated or joined stage, shared among workers, sizes, nothing writes the records
+/// any more, the stage asked for the CPU's; then the draws in those drawn.
+pub static BUNDLES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+pub fn bundles_line() -> String {
+    let b = BUNDLES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if b.iter().all(|&n| n == 0) {
+        return String::new();
+    }
+    format!("    multi-draw packets with a fixed count (`tune bundle_draws`): {} drawn as one command ({} draws); not: first vertex in a register {}, draw number in a register {}, start instance needed by the CPU {}, tessellated or joined {}, shared among workers {}, count or indices {}, records not awaited or out of reach {}, the stage asked {}\n", b[0], b[9], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8])
+}
 /// Stops at a multi-draw packet (`Cp::note_multi_stop`): [all, after some of its draws were
 /// recorded (not drawn again), those draws, of the stops and of the draws with blending].
 pub static MDI_STOPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -4299,6 +4315,61 @@ impl Cp {
         }
     }
 
+    /// A multi-draw packet with a fixed count as one indirect command, its records taken by the GPU
+    /// (`tune bundle_draws`): the processor neither waits for them nor records draw after draw. The
+    /// start instance reaches the vertex stage as gl_BaseInstance, each draw's own. None: drawn one
+    /// by one, with the records read here.
+    fn draw_bundle(&mut self, indexed: bool, first: u64, locations: ir::Locations, inst_loc: u32, draw_index: ir::DrawIndex, count: u32, stride: u64) -> Option<String> {
+        let way = super::tune::bundle_draws();
+        if way == 0 || count == 0 {
+            return None;
+        }
+        let not = |k: usize| {
+            BUNDLES[k].fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        if locations.base_vertex != 0 || self.base_register() != 0 {
+            return not(1);
+        }
+        if draw_index.register(0).is_some() {
+            return not(2);
+        }
+        if inst_loc != 0 && !self.cpu_args_base_ok(0, inst_loc) {
+            return not(3);
+        }
+        if self.args_refused(ir::Locations { start_instance: 0, ..locations }, inst_loc) != 0 {
+            return not(4);
+        }
+        if self.multi_draw_at(self.cur_packet) != 0 || self.multi_to < count {
+            return not(5);
+        }
+        let size = if indexed {
+            self.index_size().filter(|_| self.index_count != 0).and_then(|sz| Some((sz, super::exec::index_room(self.index_base, sz, self.index_count)?)))
+        } else {
+            Some((0, 3))
+        };
+        let Some((sz, most)) = size.filter(|_| count <= BUNDLE_MOST && stride % 4 == 0) else { return not(6) };
+        let bytes = (count as u64 - 1) * stride + Draw::record_bytes(indexed);
+        if way == 1 || !self.exec.as_mut().is_some_and(|e| e.bundle_reach(first, bytes, way > 2)) {
+            return not(7);
+        }
+        self.repeat_ok = false;
+        if let Some(e) = self.exec.as_mut() {
+            e.bundle = Some((first, count, stride));
+        }
+        let base_inst = (inst_loc != 0).then(|| (inst_loc - 0x8C) as u16);
+        self.draw(super::exec::DrawArgs { count: most, instances: 1, index: indexed.then_some((self.index_base, sz)), base_vertex: Some(0), first_instance: 0, base_inst, gpu: Some(first) });
+        if let Some(e) = self.exec.as_mut() {
+            e.bundle = None;
+        }
+        if self.last_draw == super::exec::NEEDS_CPU_ARGS {
+            return not(8);
+        }
+        BUNDLES[0].fetch_add(1, Ordering::Relaxed);
+        BUNDLES[9].fetch_add(count as u64, Ordering::Relaxed);
+        Some(format!("{count} draws as one command ({})", std::mem::take(&mut self.last_draw)))
+    }
+
     /// The first draw not executed yet of the multi-draw packet at `packet`.
     fn multi_draw_at(&self, packet: u64) -> u32 {
         if self.multi_first.0 == packet { self.multi_first.1 } else { 0 }
@@ -5145,6 +5216,7 @@ impl Cp {
         let mut args: Kept<(u64, u64)> = Kept::new();
         // (A count or a dispatch among them: the CPU reads those.)
         let mut cpu_args = false;
+        let bundles = super::tune::bundle_draws() > 1;
         let (mut draw_base, mut disp_base) = (self.draw_indirect_base, self.dispatch_indirect_base);
         let mut c = from;
         let mut why = 0x130usize;
@@ -5228,7 +5300,8 @@ impl Cp {
                 ats.push(at);
                 progs.push(if matches!(node.op, Op::Dispatch(_)) { prog[2] as u64 } else { (prog[0] as u64 | (prog[1] as u64) << 32) & !LARGE });
                 draws.push(match node.op {
-                    Op::Draw(Draw::IndirectMulti { max_count, count_address: None, .. }) => max_count.clamp(1, 1 << 16),
+                    // (One command where its records stay on the GPU, `draw_bundle`.)
+                    Op::Draw(Draw::IndirectMulti { max_count, count_address: None, .. }) if !bundles || max_count > BUNDLE_MOST => max_count.clamp(1, 1 << 16),
                     _ => 1,
                 });
                 if large_own && large_packet(draws[draws.len() - 1], super::tune::multi_share() as u32) {
@@ -5238,7 +5311,7 @@ impl Cp {
                 match node.op {
                     Op::Draw(Draw::Indirect { indexed, offset, .. }) => args.push((draw_base + offset as u64, Draw::record_bytes(indexed))),
                     Op::Draw(Draw::IndirectMulti { indexed, offset, max_count, count_address, stride, .. }) => {
-                        cpu_args = true;
+                        cpu_args |= !bundles || count_address.is_some() || max_count > BUNDLE_MOST;
                         // Its count (from memory) and its records at their
                         // largest count.
                         if let Some(ca) = count_address {
@@ -8574,6 +8647,12 @@ impl Cp {
             if ta != 0 && first & !0xFFF == ta & !0xFFF {
                 let w: Vec<u32> = (0..(count.min(4) as u64 * stride / 4).max(5)).map(|k| first + 4 * k).filter(|&x| valid(x, 4)).map(|x| unsafe { rd32(x) }).collect();
                 crate::info!("trace args {first:#x} [{}] for flip {}: multi ({count_src}, stride {stride}) {w:?} vs {:#x}", self.name, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, super::shaders::ngg_addr(self));
+            }
+        }
+        if count_address.is_none() {
+            let first = self.draw_indirect_base + offset as u64;
+            if let Some(done) = self.draw_bundle(indexed, first, locations, inst_loc, draw_index, count, stride) {
+                return done;
             }
         }
         // So may the arguments.

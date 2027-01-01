@@ -38,6 +38,10 @@ fn programs() -> ((u64, u64), u64, u64) {
         v.vop2("v_mul_f32", r, L(2f32.to_bits()), r);
         v.vop2("v_add_f32", r, L((-1f32).to_bits()), r);
     }
+    // (The start instance, in the first user word: four screens down for each.)
+    v.vop1("v_cvt_f32_u32", 4, S(8));
+    v.vop2("v_mul_f32", 4, L(4f32.to_bits()), 4);
+    v.vop2("v_add_f32", 1, V(4), 1);
     v.vop1("v_mov_b32", 2, L(0.5f32.to_bits()));
     v.vop1("v_mov_b32", 3, L(1f32.to_bits()));
     export(&mut v, 12, false);
@@ -63,7 +67,7 @@ fn programs() -> ((u64, u64), u64, u64) {
     c.mubuf("buffer_atomic_add", 0, 0, 0, I(0), 4, false, false);
     // (Behind the plain record, unread by its draw: the rest of two indexed ones, 20 bytes each,
     // whose first is the plain one with a zero more.)
-    for (at, r) in [(16, 1), (20, 4), (28, 1), (32, 1), (36, 1)] {
+    for (at, r) in [(16, 1), (20, 4), (28, 1), (32, 1)] {
         c.vop1("v_mov_b32", 4, I(3));
         c.mubuf("buffer_store_dword", r, 0, 0, I(0), at, false, false);
     }
@@ -71,6 +75,9 @@ fn programs() -> ((u64, u64), u64, u64) {
     c.sopp("s_waitcnt", 0);
     c.vop1("v_mov_b32", 5, S(4));
     c.mubuf("buffer_atomic_add", 5, 0, 0, I(0), 24, false, false);
+    // (The second indexed record's start instance.)
+    c.vop1("v_mov_b32", 6, S(5));
+    c.mubuf("buffer_store_dword", 6, 0, 0, I(0), 36, false, false);
     c.end();
     let mut b = Asm::new();
     b.vop1("v_mov_b32", 0, I(1));
@@ -81,7 +88,12 @@ fn programs() -> ((u64, u64), u64, u64) {
 /// `indexed`: two indexed records behind the plain one's place, both from the same dispatch (each
 /// `instances`; the second draw finds its producer handed over by the first, and still running:
 /// `busy` counts long after the records are written, in the same batch).
-fn draw((writer, busy): (u64, u64), vs: u64, ps: u64, args: u64, instances: u32, indexed: bool) -> Vec<u32> {
+fn draw(programs: (u64, u64), vs: u64, ps: u64, args: u64, instances: u32, indexed: bool) -> Vec<u32> {
+    draw_as(programs, vs, ps, args, instances, indexed, None)
+}
+/// `bundle`: the two indexed records by one multi-draw packet: (the second's start instance, which
+/// the vertex program reads, the indices the bound buffer holds).
+fn draw_as((writer, busy): (u64, u64), vs: u64, ps: u64, args: u64, instances: u32, indexed: bool, bundle: Option<(u32, u32)>) -> Vec<u32> {
     put(args, &[0xdead_beef; 10]);
     let indices = copy(&[0, 1, 2, 0], "indirect fixture indices");
     let out = copy(&vec![0; SIDE * SIDE], "indirect fixture pixel counts");
@@ -92,9 +104,10 @@ fn draw((writer, busy): (u64, u64), vs: u64, ps: u64, args: u64, instances: u32,
     let mut make = Vec::new();
     sh(&mut make, 0x207, &[1, 1, 1]);
     sh(&mut make, 0x20c, &[(writer >> 8) as u32, (writer >> 40) as u32]);
-    sh(&mut make, 0x212, &[rundispatch::RSRC1_TITLE, 5 << 1]);
+    sh(&mut make, 0x212, &[rundispatch::RSRC1_TITLE, 6 << 1]);
     let mut user = rdna::conformance::raw_buffer(args, 40).to_vec();
     user.push(instances);
+    user.push(bundle.map_or(0, |b| b.0));
     sh(&mut make, 0x240, &user);
     packet(&mut make, 0x15, &[1, 1, 1, 0x41]);
     let count = copy(&[0], "indirect fixture count");
@@ -126,7 +139,8 @@ fn draw((writer, busy): (u64, u64), vs: u64, ps: u64, args: u64, instances: u32,
         (0x282d0, 0), (0x282d4, 1f32.to_bits()),
     ] { packet(&mut cb, 0x69, &[(at - 0x28000) / 4, value]); }
     sh(&mut cb, 0xc8, &[(vs >> 8) as u32, (vs >> 40) as u32]);
-    sh(&mut cb, 0x88, &[0, 0, rundispatch::RSRC1_TITLE, 0]);
+    sh(&mut cb, 0x88, &[0, 0, rundispatch::RSRC1_TITLE, 1 << 1]);
+    sh(&mut cb, 0x8c, &[0]);
     sh(&mut cb, 0x08, &[(ps >> 8) as u32, (ps >> 40) as u32, rundispatch::RSRC1_TITLE, 4 << 1]);
     sh(&mut cb, 0x0c, &rdna::conformance::raw_buffer(out, (SIDE * SIDE * 4) as u32));
     packet(&mut cb, 0x79, &[0x242, 4]);
@@ -141,9 +155,13 @@ fn draw((writer, busy): (u64, u64), vs: u64, ps: u64, args: u64, instances: u32,
     if indexed {
         packet(&mut cb, 0x79, &[0x243, 1]);
         packet(&mut cb, 0x26, &[indices as u32, (indices >> 32) as u32]);
-        packet(&mut cb, 0x13, &[3]);
-        packet(&mut cb, 0x25, &[0, 0, 0, 0]);
-        packet(&mut cb, 0x25, &[20, 0, 0, 0]);
+        packet(&mut cb, 0x13, &[bundle.map_or(3, |b| b.1)]);
+        if bundle.is_some() {
+            packet(&mut cb, 0x38, &[0, 0, 0x8c, 0, 2, 0, 0, 20, 0]);
+        } else {
+            packet(&mut cb, 0x25, &[0, 0, 0, 0]);
+            packet(&mut cb, 0x25, &[20, 0, 0, 0]);
+        }
     } else {
         packet(&mut cb, 0x24, &[0, 0, 0, 2]);
     }
@@ -213,4 +231,33 @@ fn a_plain_record_outside_the_mirror_draws_the_producers_output() {
         assert_eq!(taken, [0, 0, 2], "both records from the producer's buffer with 2 alone, instances {instances}");
         eprintln!("INDEXED_OUTPUT_EQUAL instances={instances}");
     }
+}
+
+/// A multi-draw packet with a fixed count: the same pixels with its records read by the processor,
+/// draw after draw, and taken by the GPU as one command: with no instances in them, with a start
+/// instance of its own for the second draw, and with more indices than the bound buffer holds.
+#[test]
+#[ignore = "requires Vulkan, DS_SECTIONS=1 and DS_TRACK=1; run alone under the GPU turn"]
+fn a_bundle_of_draws_taken_by_the_gpu_draws_what_single_ones_do() {
+    unsafe { for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1"), ("DS_GPU_CHECKPOINTS", "1"), ("DS_FEED_GPU", "0")] { std::env::set_var(k, v); } }
+    mem::reserve_guest_range().unwrap();
+    assert!(crate::sections::on());
+    assert!(tune::set("par", 0));
+    assert!(tune::set("draw_args_gpu", 1));
+    let args = rundispatch::guest(4096, "bundle fixture records").unwrap();
+    assert!(fe2::in_span(args, 40));
+    let (writer, vs, ps) = programs();
+    let counts = || cp::BUNDLES.each_ref().map(|c| c.load(Relaxed));
+    for (instances, start, indices, pixels) in [(1, 0, 3, 3), (0, 0, 3, 1), (3, 0, 3, 7), (3, 1, 3, 4), (1, 0, 2, 1)] {
+        for way in 0..4 {
+            assert!(tune::set("bundle_draws", way));
+            let before = counts();
+            let got = draw_as(writer, vs, ps, args, instances, true, Some((start, indices)));
+            let after = counts();
+            assert_eq!(got, vec![pixels; SIDE * SIDE], "instances {instances}, start {start}, {indices} indices, way {way}; {:?}", cp::bundles_line());
+            assert_eq!((after[0] - before[0], after[9] - before[9]), if way > 1 { (1, 2) } else { (0, 0) }, "one command, way {way}: {}", cp::bundles_line());
+            eprintln!("BUNDLE_OUTPUT_EQUAL instances={instances} start={start} indices={indices} way={way}");
+        }
+    }
+    assert!(tune::set("bundle_draws", 0));
 }

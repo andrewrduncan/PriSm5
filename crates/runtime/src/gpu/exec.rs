@@ -22115,6 +22115,9 @@ pub struct Exec {
     /// A producer-owned import candidate, rechecked inside the draw's OpenGen work scope.
     /// (Address, bytes, `SPAN_GEN`.)
     buffer_args: Option<(u64, u64, u64)>,
+    /// The next draw's records beside its first (`DrawArgs::gpu`): (the first's address, how many
+    /// in all, bytes from one to the next; `Cp::draw_bundle`).
+    pub(super) bundle: Option<(u64, u32, u64)>,
     /// The shadows of this queue's batches handed over and still running, by batch: what
     /// `args_pending` asks of a producer that is no longer open.
     shadows_left: Vec<(u64, Shadow)>,
@@ -23913,6 +23916,7 @@ impl Exec {
                 await_next: false,
                 args_buf: None,
                 buffer_args: None,
+                bundle: None,
                 shadows_left: Vec::new(),
                 args_next: 0,
                 mm_cp: Vec::new(),
@@ -29969,6 +29973,14 @@ impl Exec {
         true
     }
 
+    /// Whether the GPU can take the records at [a, a + n) itself: GPU work still writes them
+    /// (`args_pending`) or, with `any`, nothing does.
+    pub fn bundle_reach(&mut self, a: u64, n: u64, any: bool) -> bool {
+        self.args_pending(a, n)
+            || any && !self.held && !self.past_grow && !self.batch_c && args_on_gpu() && args_reach(a, n)
+                && !self.pending.overlaps_any(&[(a, n)]) && !self.args_from_cpu(a, n)
+    }
+
     pub(super) fn buffer_args_for(&self, a: u64) -> bool {
         self.buffer_args.is_some_and(|(at, ..)| a == at)
     }
@@ -29984,6 +29996,20 @@ impl Exec {
         }
         let source = existing_args_import(a, n)?;
         (generation == SPAN_GEN.load(Ordering::SeqCst)).then_some(source)
+    }
+
+    /// `args_record` for a bundle's `n` records, `stride` bytes apart, one behind the other.
+    pub(super) fn args_records(&mut self, a: u64, n: u32, stride: u64, kind: u32, flags: u32, indices: u32) -> Result<(hal::Buffer, u64, u64), String> {
+        debug_assert!(n > 0 && (n as u64) < ARGS_SLOTS);
+        let left = ARGS_SLOTS - self.args_next % ARGS_SLOTS;
+        if left < n as u64 {
+            self.args_next += left;
+        }
+        let first = self.args_record(a, kind, flags, 0, indices, (0, 0), None)?;
+        for i in 1..n as u64 {
+            self.args_record(a + i * stride, kind, flags, 0, indices, (0, 0), None)?;
+        }
+        Ok(first)
     }
 
     /// A record `rdna::kernels::draw_args` makes, in this batch's prologue, of the indirect

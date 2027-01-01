@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 373] = [
+    static ALL: [Tunable; 374] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -440,6 +440,7 @@ pub mod tune {
         // +0.33 ms a frame (+-0.22), 2027-01-01. For the packs that need it.)
         Tunable { name: "alias_clears", env: "DS_ALIAS_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "rewind_marks", env: "DS_REWIND_MARKS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "bundle_draws", env: "DS_BUNDLE_DRAWS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -510,6 +511,15 @@ pub mod tune {
     /// close-ups, 2026-12-31).
     pub fn index_room() -> bool {
         get(295) != 0
+    }
+
+    const BUNDLE_DRAWS: usize = 373;
+
+    /// Multi-draw packets whose count stands in the packet, as one indirect command that takes all
+    /// its records on the GPU (`Cp::draw_bundle`): 0 off; 1 only counted, by what stands in the
+    /// way; 2 where GPU work still writes the records; 3 wherever the GPU can read them.
+    pub fn bundle_draws() -> u64 {
+        get(BUNDLE_DRAWS)
     }
 
     /// Indirect records outside the mirror are read from their producer's published buffer
@@ -2727,6 +2737,7 @@ pub mod tune {
         assert_eq!(ALL[SEAM_NOTE].name, "seam_note");
         assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
         assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
+        assert_eq!(ALL[BUNDLE_DRAWS].name, "bundle_draws");
         assert_eq!(ALL[HTILE_BLOCK].name, "htile_block");
         assert_eq!(ALL[SINGLE_TARGETS].name, "single_targets");
         assert_eq!(ALL[OWN_IN_PLACE].name, "own_in_place");
@@ -6350,7 +6361,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     if capped != 0 {
         s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
-    s.push_str(&exec::own_narrow_line()); s.push_str(&exec::labels_open_line()); s.push_str(&exec::draw_args_line()); s.push_str(&exec::draw::strips_line());
+    s.push_str(&exec::own_narrow_line()); s.push_str(&exec::labels_open_line()); s.push_str(&exec::draw_args_line()); s.push_str(&cp::bundles_line()); s.push_str(&exec::draw::strips_line());
     s.push_str(&cp::cond_narrow_line());
     s.push_str(&cp::pred_line());
     s.push_str(&shaders::r128_line());
