@@ -1260,6 +1260,7 @@ mod timed_wait_desk_tests {
             return;
         }
         use super::super::time::{self, Stop};
+        time::init();
         let _ = time::clock_value(0).unwrap();
         time::stop_clock(Stop::User);
         std::thread::sleep(Duration::from_millis(120));
