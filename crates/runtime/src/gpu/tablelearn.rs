@@ -176,7 +176,7 @@ pub fn list(id: (u64, u32), base: u64, room: u64, near: Option<u32>, of: (u64, i
     let keep = super::tune::list_memo();
     if keep {
         let known = KEPT_LISTS.with_borrow(|m| {
-            m.get(&id).filter(|k| (k.base, k.room, k.near) == (base, room, near) && k.stamp.load(Ordering::Acquire) == k.seen).map(|k| (k.number, k.at.clone(), k.growth))
+            m.get(&id).filter(|k| (k.base, k.room, k.near) == (base, room, near) && k.stamp.load(Ordering::Acquire) == k.seen).map(|k| (k.number, super::shaders::pool::picks_of(&k.at), k.growth))
         });
         if let Some(k) = known {
             return k;
@@ -286,7 +286,11 @@ const TOGETHER_WHOLE: u32 = TOGETHER / 2;
 /// learned (`list`).
 pub fn whole(entries: u64, tables: impl FnOnce() -> u32, room: u64, width: u32, at: impl Fn(u64) -> Option<u32>) -> Option<Vec<u32>> {
     let fits = entries <= WHOLE && tables() * Learn::Tables(1).len() <= TOGETHER_WHOLE;
-    fits.then(|| (0..entries).filter_map(at).filter(|&o| o as u64 + width as u64 <= room).collect())
+    fits.then(|| {
+        let mut p = super::shaders::pool::picks(entries as usize);
+        p.extend((0..entries).filter_map(at).filter(|&o| o as u64 + width as u64 <= room));
+        p
+    })
 }
 
 /// Learned tables a program has.

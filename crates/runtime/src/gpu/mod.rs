@@ -128,7 +128,7 @@ pub mod tune {
         Tunable { name: "wait_ahead", env: "DS_WAIT_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "marks_unlocked", env: "DS_MARKS_UNLOCKED", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lock_relief", env: "DS_LOCK_RELIEF", default: 3, value: AtomicU64::new(UNSET) },
-        Tunable { name: "prep_pool", env: "DS_PREP_POOL", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "prep_pool", env: "DS_PREP_POOL", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "ww_probe", env: "DS_WW_PROBE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cmdbuf_merge", env: "DS_CMDBUF_MERGE", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_spins", env: "DS_PAR_SPINS", default: 512, value: AtomicU64::new(UNSET) },
@@ -3164,10 +3164,11 @@ pub mod tune {
     }
 
     /// Stage preparations take their vectors from a per-thread pool that
-    /// finished preparations refill (`shaders::pool`; 0: allocate each).
+    /// finished preparations refill (`shaders::pool`; 0: allocate each, 1: all but the lists of
+    /// image tables).
     #[inline]
-    pub fn prep_pool() -> bool {
-        get(PREP_POOL) != 0
+    pub fn prep_pool() -> u64 {
+        get(PREP_POOL)
     }
 
 

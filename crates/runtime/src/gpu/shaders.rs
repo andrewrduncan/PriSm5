@@ -1934,7 +1934,7 @@ impl<'a> Reader<'a> {
                     reads.extend_from_slice(&m.reads);
                     words.extend_from_slice(&m.words);
                 }
-                Some(m.picks.clone())
+                Some(pool::picks_of(&m.picks))
             });
             if let Some(p) = known {
                 PICK_STATS[1].fetch_add(1, Relaxed);
@@ -3024,14 +3024,18 @@ impl Drop for Found {
 /// The vectors of finished preparations, kept per thread for the next ones
 /// (`Found` and `Prepared` give theirs back when dropped): a preparation
 /// made ~10 allocations, ~5% of the recording workers' busy samples in
-/// `mi_malloc_aligned` (2026-10-15).
-mod pool {
-    use super::{DataLoad, Resolved};
+/// `mi_malloc_aligned` (2026-10-15). From `tune prep_pool` 2 on also the lists inside image tables
+/// and those of their picked entries: about 5,500 of the 34,100 blocks a frame that GTA VI's recording
+/// thread asked for (2027-01-01).
+pub(super) mod pool {
+    use super::{DataLoad, Resolved, Tsharp};
     use std::cell::RefCell;
 
     /// Vectors kept per kind at most, and the largest capacity kept.
     const MAX: usize = 64;
     const CAP_MAX: usize = 1 << 16;
+    /// The same of a table's lists, which are short: what a thread keeps of them stays below a few MiB.
+    const TABLE_MAX: usize = 1 << 9;
 
     #[derive(Default)]
     struct Pool {
@@ -3040,6 +3044,10 @@ mod pool {
         resolved: Vec<Vec<Resolved>>,
         addrs: Vec<Vec<Option<u64>>>,
         loads: Vec<Vec<DataLoad>>,
+        entries: Vec<Vec<Option<Tsharp>>>,
+        picks: Vec<Vec<u32>>,
+        picked: Vec<Vec<(usize, Vec<u32>)>>,
+        learned: Vec<Vec<(usize, Vec<u32>, u32)>>,
     }
 
     thread_local! {
@@ -3048,9 +3056,12 @@ mod pool {
 
     macro_rules! kind {
         ($take:ident, $put:ident, $field:ident, $t:ty) => {
+            kind!($take, $put, $field, $t, 1, CAP_MAX);
+        };
+        ($take:ident, $put:ident, $field:ident, $t:ty, $from:literal, $most:ident) => {
             /// An empty vector with room for `cap` (from the pool if one is left).
             pub fn $take(cap: usize) -> Vec<$t> {
-                if !crate::gpu::tune::prep_pool() {
+                if crate::gpu::tune::prep_pool() < $from {
                     return Vec::with_capacity(cap);
                 }
                 let v = POOL.try_with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.$field.pop())).ok().flatten();
@@ -3065,7 +3076,7 @@ mod pool {
 
             /// Gives `v` back (emptied) for a later preparation.
             pub fn $put(mut v: Vec<$t>) {
-                if v.capacity() == 0 || v.capacity() > CAP_MAX || !crate::gpu::tune::prep_pool() {
+                if v.capacity() == 0 || v.capacity() > $most || crate::gpu::tune::prep_pool() < $from {
                     return;
                 }
                 v.clear();
@@ -3082,9 +3093,38 @@ mod pool {
 
     kind!(pairs, put_pairs, pairs, (u64, u64));
     kind!(words, put_words, words, u32);
-    kind!(resolved, put_resolved, resolved, Resolved);
+    kind!(resolved, put_resolved_list, resolved, Resolved);
     kind!(addrs, put_addrs, addrs, Option<u64>);
     kind!(loads, put_loads, loads, DataLoad);
+    kind!(entries, put_entries, entries, Option<Tsharp>, 2, TABLE_MAX);
+    kind!(picks, put_picks, picks, u32, 2, TABLE_MAX);
+    kind!(picked, put_picked_list, picked, (usize, Vec<u32>), 2, TABLE_MAX);
+    kind!(learned, put_learned_list, learned, (usize, Vec<u32>, u32), 2, TABLE_MAX);
+
+    /// Gives a stage's resources back, its image tables' entries each as a list of their own.
+    pub fn put_resolved(mut v: Vec<Resolved>) {
+        for r in &mut v {
+            if let Resolved::ImageTable(e) = r {
+                put_entries(std::mem::take(e));
+            }
+        }
+        put_resolved_list(v);
+    }
+
+    /// A copy of the list `of`.
+    pub fn picks_of(of: &[u32]) -> Vec<u32> {
+        let mut v = picks(of.len());
+        v.extend_from_slice(of);
+        v
+    }
+
+    /// Gives back a stage's lists of picked entries and of learned ones.
+    pub fn put_table_lists(mut picked: Vec<(usize, Vec<u32>)>, mut learned: Vec<(usize, Vec<u32>, u32)>) {
+        picked.drain(..).for_each(|(_, p)| put_picks(p));
+        learned.drain(..).for_each(|(_, p, _)| put_picks(p));
+        put_picked_list(picked);
+        put_learned_list(learned);
+    }
 }
 
 impl Found {
@@ -12089,7 +12129,7 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
     }
     #[cfg(test)]
     let table_read_part = lean::resource_part(11);
-    let mut read = Vec::with_capacity(n as usize);
+    let mut read = pool::entries(n as usize);
     let mut null = true;
     // (Keyed by its instructions where they address it only as 2D or only as a 2D
     // array, `table_keyed`: 2D textures and 2D arrays both serve, in the keyed view.)
@@ -12628,9 +12668,13 @@ impl<'a> StageTables<'a> {
             && pick.is_some_and(|l| had.map_or_else(|| rd.record_count(l, user), |t| t.records) > RECORDS);
         let read_from = rd.reads.len();
         let picked = pick.filter(|_| !pool).map(|l| match whole {
-            true => (0..n).filter_map(offset).collect(),
+            true => {
+                let mut p = pool::picks(n as usize);
+                p.extend((0..n).filter_map(offset));
+                p
+            }
             false => match had {
-                Some(t) if super::tune::group_picks() < 2 => t.picks.clone(),
+                Some(t) if super::tune::group_picks() < 2 => pool::picks_of(&t.picks),
                 _ => {
                     let p = rd.record_picks((self.plan_key, load), if res.layout.r128 { 16 } else { 32 }, l, user);
                     if had.is_some_and(|t| t.picks != p) {
@@ -12718,12 +12762,32 @@ impl<'a> StageTables<'a> {
             number = super::tablelearn::watch((self.plan_key, i as u32), self.addr);
         }
         match picked {
-            Some(p) if learn || pool => self.learned.push((i, p, number)),
-            Some(p) => self.picks.push((i, p)),
+            Some(p) if learn || pool => self.learn_list(i, p, number),
+            Some(p) => self.pick_list(i, p),
             None if learn => self.bound_whole.push(i),
             None => {}
         }
         Ok((entries, dim, class))
+    }
+
+    /// The offsets that table `i` binds (`picks`).
+    pub(super) fn pick_list(&mut self, i: usize, p: Vec<u32>) {
+        if self.picks.capacity() == 0 {
+            self.picks = pool::picked(8);
+        }
+        self.picks.push((i, p));
+    }
+
+    fn learn_list(&mut self, i: usize, p: Vec<u32>, number: u32) {
+        if self.learned.capacity() == 0 {
+            self.learned = pool::learned(8);
+        }
+        self.learned.push((i, p, number));
+    }
+
+    /// Its lists are written: back to where they came from.
+    pub(super) fn give_back(&mut self) {
+        pool::put_table_lists(std::mem::take(&mut self.picks), std::mem::take(&mut self.learned));
     }
 
     /// After the last table.
@@ -12731,8 +12795,12 @@ impl<'a> StageTables<'a> {
         // (One length for all of a program's: that of its longest.)
         self.learn = self.learn.grown(self.growth);
         if self.learn != translate::Learn::No {
-            for (i, p) in self.picks.iter().filter(|(i, _)| translate::learned_table(self.plan, *i, self.learn)) {
-                self.learned.push((*i, p.clone(), 0));
+            for k in 0..self.picks.len() {
+                let (i, p) = &self.picks[k];
+                if translate::learned_table(self.plan, *i, self.learn) {
+                    let (i, p) = (*i, pool::picks_of(p));
+                    self.learn_list(i, p, 0);
+                }
             }
             for i in std::mem::take(&mut self.bound_whole) {
                 let l = &self.plan.resources[i].layout;
@@ -12740,8 +12808,10 @@ impl<'a> StageTables<'a> {
                 // (Entries before the first that a load can reach have no offset.)
                 let at = |k: usize| l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64;
                 let from = (0..e.len()).find(|&k| at(k) >= 0).unwrap_or(e.len());
-                self.learned.push((i, (from..e.len()).map(|k| at(k) as u32).collect(), 0));
+                let mut p = pool::picks(e.len() - from);
+                p.extend((from..e.len()).map(|k| at(k) as u32));
                 e.drain(..from);
+                self.learn_list(i, p, 0);
             }
         }
         if let (Some(Some((key, hash))), Some(walked), false) = (self.group_key.take(), rd.walked.take(), self.group_new.is_empty()) {
@@ -13169,7 +13239,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 drop(seen);
                 spec.resources.push(ResSpec::Image { dim, class: num_class(t0.format), depth: false, order: super::images::shader_order(t0.format, t0.dst_sel) });
                 resources.push(Resolved::ImageTable(entries));
-                tables.picks.push((i, at));
+                tables.pick_list(i, at);
             }
             ResKind::ImageTable if res.table.is_some_and(|pc| plan.table_choices.contains_key(&pc)) => {
                 let at = &plan.table_choices[&res.table.unwrap()];
@@ -13187,7 +13257,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let (entries, dim, class, order) = descriptor_choices(raw, res.dim, facts)?;
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order });
                 resources.push(Resolved::ImageTable(entries));
-                tables.picks.push((i, at.clone()));
+                tables.pick_list(i, at.clone());
             }
             ResKind::ImageTable => {
                 let tl0 = if prep_laps_on() { crate::hostarch::cycles() } else { 0 };
@@ -13438,6 +13508,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         }
     }
     tables.write_lists(&mut sgpr_data, &tr.plan);
+    tables.give_back();
     // (The V#s bound for those the program picks.)
     for (k, r) in resources.iter().enumerate() {
         if let (Some(at), Resolved::Buffer(v)) = (translate::picked_info_offset(&tr.plan, k), r) {
@@ -13910,6 +13981,99 @@ fn a_guess_takes_the_learned_lists_its_tables_need() {
 #[test]
 fn a_header_without_a_dispatch_modifier_leaves_the_wave_size_open() {
     assert_eq!((object_wave64(0), object_wave64(0x8001), object_wave64(0x0001)), (None, Some(false), Some(true)));
+}
+
+/// The lists of image tables come back to the thread that gives them back (`pool`, `tune prep_pool`
+/// 2), emptied, and a long one is not kept.
+#[test]
+fn a_tables_lists_are_used_again() {
+    std::thread::spawn(|| {
+        let p = pool::picks_of(&[3, 5, 8]);
+        let (at, mut e) = (p.as_ptr(), pool::entries(40));
+        e.resize(40, None);
+        let entries = e.as_ptr();
+        pool::put_table_lists(vec![(1, p)], vec![(2, Vec::with_capacity(4096), 7)]);
+        pool::put_resolved(vec![Resolved::Sampler([0; 4]), Resolved::ImageTable(e)]);
+        let (p, e) = (pool::picks_of(&[9, 9]), pool::entries(40));
+        assert_eq!((p.as_ptr(), &p[..], e.as_ptr(), e.len()), (at, &[9, 9][..], entries, 0));
+        assert!(pool::picks(0).capacity() < 4096);
+    })
+    .join()
+    .unwrap();
+}
+
+/// Race of the image tables' lists alone (`tune prep_pool` 2 against 1): 8 threads prepare stages of
+/// 4 tables (12, 30, 64 and 5 T#s, the offsets of each as a copied list) and drop them 24 stages
+/// later, as a recorder whose commands are bound does. Both must answer the same.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "a race; run alone"]
+fn race_table_lists() {
+    use rdna::analysis::{Prov, Resource};
+    crate::hle::kernel::time::init();
+    crate::mem::reserve_guest_range().unwrap();
+    const ALL: u64 = 1 << 12;
+    let base = crate::mem::GUEST_BASE + 0x1000_0000;
+    let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ;
+    crate::mem::MEM.lock().map(base, ALL * 32, crate::mem::VmaKind::Internal, prot, 0, 0, "textures").unwrap();
+    for i in 0..ALL {
+        let at = ::platform::guestspace::host(base + i * 32) as *mut [u32; 8];
+        unsafe { at.write_volatile([0x1_0000 + i as u32, 56 << 20, 0, 9 << 28 | 0xFAC, 0, 0, 0, 0]) };
+    }
+    let res = Resource { kind: ResKind::ImageTable, dwords: vec![Prov::Const(0); 4], written: false, read: true, formatted: false, atomic: false, table: None,
+        extent: None, layout: Default::default(), dim: 1, runtime: false, open: false, picked: false };
+    let facts = ImageFacts { keyed: Some(ImageDim::D2), sampled: true, dim: ImageDim::D2, mixed: false };
+    let lists: Vec<Vec<u32>> = (0..256u32).map(|k| (0..[12, 30, 64, 5][k as usize % 4]).map(|j| (k * 37 + j * 5) % ALL as u32 * 32).collect()).collect();
+    let race = |kept: u64| -> (f64, u64) {
+        super::tune::set("prep_pool", kept);
+        let all = parking_lot::Mutex::new((0.0, 0u64));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let (all, res, lists) = (&all, &res, &lists);
+                s.spawn(move || {
+                    const STAGES: usize = 20_000;
+                    let (mut held, mut sum) = (std::collections::VecDeque::new(), 0u64);
+                    let t = std::time::Instant::now();
+                    for r in 0..STAGES {
+                        let mut rd = Reader::new(0);
+                        let (mut resources, mut picked) = (pool::resolved(4), pool::picked(8));
+                        for k in 0..4 {
+                            let p = pool::picks_of(&lists[(r * 4 + k) % lists.len()]);
+                            let (e, ..) = table_entries(&mut rd, res, 0, base, 32, p.len() as u64, false, true, Some(&p), facts, 0, Stage::Fragment).unwrap();
+                            sum = e.iter().flatten().fold(sum, |s, t| s.wrapping_mul(31).wrapping_add(t.raw[0] as u64));
+                            resources.push(Resolved::ImageTable(e));
+                            picked.push((k, p));
+                        }
+                        pool::put_table_lists(picked, Vec::new());
+                        held.push_back(resources);
+                        if held.len() > 24 {
+                            pool::put_resolved(held.pop_front().unwrap());
+                        }
+                    }
+                    let ns = t.elapsed().as_nanos() as f64 / STAGES as f64;
+                    let mut a = all.lock();
+                    *a = (a.0 + ns / 8.0, a.1.wrapping_add(sum));
+                });
+            }
+        });
+        all.into_inner()
+    };
+    let (mut won, mut times) = (0, [Vec::new(), Vec::new()]);
+    for p in 0..13 {
+        let mut r = [(0.0, 0); 2];
+        for kept in if p % 2 == 0 { [0, 1] } else { [1, 0] } {
+            r[kept] = race(1 + kept as u64);
+        }
+        assert_eq!(r[0].1, r[1].1, "the same textures");
+        // (The first pair warms up.)
+        if p > 0 {
+            won += (r[1].0 < r[0].0) as u32;
+            (0..2).for_each(|k| times[k].push(r[k].0));
+        }
+    }
+    super::tune::set("prep_pool", 2);
+    let show = |v: &[f64]| v.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join(" ");
+    println!("RACE table lists, ns a stage of 4 tables: asked for anew {} | kept {} | {won} of 12", show(&times[0]), show(&times[1]));
 }
 
 /// Race of `tune table_ahead` alone: 8 threads make tables of 12 T#s picked from textures of three

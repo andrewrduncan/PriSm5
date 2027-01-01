@@ -1503,7 +1503,11 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 }
                 let l = &res.layout;
                 let offset = |k: u64| u32::try_from(l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64).ok();
-                let picked: Option<Vec<u32>> = listed.then(|| (0..sh.n).filter_map(offset).collect());
+                let picked: Option<Vec<u32>> = listed.then(|| {
+                    let mut p = pool::picks(sh.n as usize);
+                    p.extend((0..sh.n).filter_map(offset));
+                    p
+                });
                 let n = picked.as_ref().map_or(sh.n, |p| p.len() as u64);
                 let tbase = if picked.is_some() { Vsharp::decode(&w).base } else { sh.tbase + l.start as u64 };
                 match super::table_entries(&mut rd, res, i, tbase, l.stride as u64, n, sh.stop, sh.cut, picked.as_deref(), facts, addr, stage) {
@@ -1511,7 +1515,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                         specs.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                         resources.push(Resolved::ImageTable(entries));
                         if let Some(p) = picked {
-                            tables.picks.push((i, p));
+                            tables.pick_list(i, p);
                         }
                     }
                     Err(_) => {
@@ -1619,6 +1623,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         list[..p.len()].copy_from_slice(p);
     }
     tables.write_lists(&mut sgpr_data, &te.tr.plan);
+    tables.give_back();
     for (k, r) in resources.iter().enumerate() {
         match r {
             Resolved::Image(t) => {
