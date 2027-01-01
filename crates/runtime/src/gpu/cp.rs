@@ -1063,6 +1063,8 @@ struct PlanScan {
     progs: Kept<u64>,
     /// `args` has counts or dispatch arguments, which the CPU reads.
     cpu_args: bool,
+    /// Some multi-draw packet of it is drawn as one command (`tune bundle_draws`).
+    bundled: bool,
     args: Kept<(u64, u64)>,
     passed: Vec<(u64, u64, bool)>,
     /// The run's timestamps (`RUN_PASS_TS`): addresses.
@@ -5217,6 +5219,8 @@ impl Cp {
         // (A count or a dispatch among them: the CPU reads those.)
         let mut cpu_args = false;
         let bundles = super::tune::bundle_draws() > 1;
+        // (Some packet of the run is one of those.)
+        let mut bundled = false;
         let (mut draw_base, mut disp_base) = (self.draw_indirect_base, self.dispatch_indirect_base);
         let mut c = from;
         let mut why = 0x130usize;
@@ -5311,7 +5315,9 @@ impl Cp {
                 match node.op {
                     Op::Draw(Draw::Indirect { indexed, offset, .. }) => args.push((draw_base + offset as u64, Draw::record_bytes(indexed))),
                     Op::Draw(Draw::IndirectMulti { indexed, offset, max_count, count_address, stride, .. }) => {
-                        cpu_args |= !bundles || count_address.is_some() || max_count > BUNDLE_MOST;
+                        let whole = bundles && count_address.is_none() && max_count <= BUNDLE_MOST;
+                        bundled |= whole;
+                        cpu_args |= !whole;
                         // Its count (from memory) and its records at their
                         // largest count.
                         if let Some(ca) = count_address {
@@ -5403,7 +5409,7 @@ impl Cp {
             HS_STATS[0].fetch_add(own_waits.len() as u64, Ordering::Relaxed);
             HS_STATS[3].fetch_add(hs_events, Ordering::Relaxed);
         }
-        PlanScan { ends, ats, draws, progs, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
+        PlanScan { ends, ats, draws, progs, args, cpu_args, bundled, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
     }
 
     /// The costs of the run `sig` of `n` commands, planned now; one seen for the first time begins
@@ -5706,7 +5712,7 @@ impl Cp {
             }
         }
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
-        let PlanScan { ends, ats, draws, progs, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
+        let PlanScan { ends, ats, draws, progs, mut args, cpu_args, bundled, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
@@ -5820,7 +5826,7 @@ impl Cp {
                     _ => merged.push((a, n)),
                 }
             }
-            if cpu_args || !self.args_submitted(&merged) {
+            if cpu_args || !self.args_submitted(&merged, bundled) {
                 self.sync_reads(&merged);
             }
         } else if !args.is_empty() {
@@ -5848,7 +5854,7 @@ impl Cp {
                     _ => merged.push((a, e - a)),
                 }
             }
-            if cpu_args || !self.args_submitted(&merged) {
+            if cpu_args || !self.args_submitted(&merged, bundled) {
                 self.sync_reads(&merged);
             }
         }
@@ -7687,8 +7693,8 @@ impl Cp {
     /// Indirect draws' arguments (`reads`) that GPU work is still to write, for a parallel run
     /// whose draws take them on the GPU (`Exec::args_pending`): that work is submitted and not
     /// waited for. False: the caller waits (`sync_reads`).
-    fn args_submitted(&mut self, reads: &[(u64, u64)]) -> bool {
-        self.past_wait.is_none() && self.held.is_none() && !super::capture::capturing() && self.exec.as_mut().is_some_and(|e| e.submit_args(reads))
+    fn args_submitted(&mut self, reads: &[(u64, u64)], bundled: bool) -> bool {
+        self.past_wait.is_none() && self.held.is_none() && !super::capture::capturing() && self.exec.as_mut().is_some_and(|e| e.submit_args(reads, bundled))
     }
 
     /// Makes memory the CP reads now current: completes this queue's GPU
@@ -12450,7 +12456,7 @@ mod whole_run_tests {
     }
     #[test]
     fn whole_run_excludes_each_ordering_hazard() {
-        let mut s = PlanScan { ends: Kept(vec![4, 8]), ats: Kept(vec![0, 4]), draws: Kept(vec![1, 1]), progs: Kept(vec![0, 0]), args: Kept(vec![]), cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
+        let mut s = PlanScan { ends: Kept(vec![4, 8]), ats: Kept(vec![0, 4]), draws: Kept(vec![1, 1]), progs: Kept(vec![0, 0]), args: Kept(vec![]), cpu_args: false, bundled: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
         assert!(s.pure_direct());
         s.args.push((1, 4)); assert!(!s.pure_direct()); s.args.clear();
         s.passed.push((1, 2, false)); assert!(!s.pure_direct()); s.passed.clear();

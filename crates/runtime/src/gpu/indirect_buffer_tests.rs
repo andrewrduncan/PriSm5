@@ -244,11 +244,19 @@ fn a_bundle_of_draws_taken_by_the_gpu_draws_what_single_ones_do() {
     assert!(crate::sections::on());
     assert!(tune::set("par", 0));
     assert!(tune::set("draw_args_gpu", 1));
-    let args = rundispatch::guest(4096, "bundle fixture records").unwrap();
-    assert!(fe2::in_span(args, 40));
+    // (Records in the mirror, and above it, where the GPU reads them from their producer's buffer.)
+    let places = {
+        let within = rundispatch::title_memory(mem::PAGE, "bundle fixture records").unwrap();
+        let mut m = mem::MEM.lock();
+        let above = m.find_free(resident::MIRROR_END + mem::PAGE, mem::PAGE, mem::PAGE, rdna::translate::PT_SPACE).unwrap();
+        let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
+        m.map(above, mem::PAGE, mem::VmaKind::Internal, prot, 0, 0, "bundle fixture records above").unwrap();
+        [within, above]
+    };
+    assert_eq!(places.map(|a| fe2::in_span(a, 40)), [true, false]);
     let (writer, vs, ps) = programs();
     let counts = || cp::BUNDLES.each_ref().map(|c| c.load(Relaxed));
-    for (instances, start, indices, pixels) in [(1, 0, 3, 3), (0, 0, 3, 1), (3, 0, 3, 7), (3, 1, 3, 4), (1, 0, 2, 1)] {
+    for (args, (instances, start, indices, pixels)) in places.into_iter().flat_map(|a| [(1, 0, 3, 3), (0, 0, 3, 1), (3, 0, 3, 7), (3, 1, 3, 4), (1, 0, 2, 1)].map(|c| (a, c))) {
         for way in 0..4 {
             assert!(tune::set("bundle_draws", way));
             let before = counts();
@@ -256,7 +264,7 @@ fn a_bundle_of_draws_taken_by_the_gpu_draws_what_single_ones_do() {
             let after = counts();
             assert_eq!(got, vec![pixels; SIDE * SIDE], "instances {instances}, start {start}, {indices} indices, way {way}; {:?}", cp::bundles_line());
             assert_eq!((after[0] - before[0], after[9] - before[9]), if way > 1 { (1, 2) } else { (0, 0) }, "one command, way {way}: {}", cp::bundles_line());
-            eprintln!("BUNDLE_OUTPUT_EQUAL instances={instances} start={start} indices={indices} way={way}");
+            eprintln!("BUNDLE_OUTPUT_EQUAL records {args:#x} instances={instances} start={start} indices={indices} way={way}");
         }
     }
     assert!(tune::set("bundle_draws", 0));

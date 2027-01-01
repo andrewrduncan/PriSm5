@@ -13406,6 +13406,12 @@ fn buffer_args_range(a: u64, n: u64, indexed: bool) -> bool {
         && a.checked_add(n).is_some_and(|end| end <= super::resident::MIRROR_BASE || a >= super::resident::MIRROR_END)
 }
 
+/// `buffer_args_range` for a bundle's records, one behind the other (`tune bundle_draws`).
+fn bundle_args_range(a: u64, n: u64) -> bool {
+    n >= 16 && n % 4 == 0 && n <= 1 << 20 && buffer_args_range(a, 16, false) && buffer_args_range(a + n - 16, 16, false)
+        && (a >= super::resident::MIRROR_END || a + n <= super::resident::MIRROR_BASE)
+}
+
 /// No import is created here: the producer must already have bound this exact range. The
 /// caller either only compares it, or holds OpenGen until its consumer batch has submitted.
 fn existing_args_import(a: u64, n: u64) -> Option<(hal::Buffer, u64)> {
@@ -29869,14 +29875,17 @@ impl Exec {
 
     /// Whether the GPU can take indirect draws' arguments at `reads` itself (`args_record`): what
     /// `flush_if_writes` would wait for is submitted, not waited for.
-    pub fn submit_args(&mut self, reads: &[(u64, u64)]) -> bool {
-        if self.deferred || self.held || self.past_grow || !args_on_gpu() || reads.iter().any(|&(a, n)| !args_reach(a, n)) {
+    /// `bundled`: a run with multi-draw packets taken whole (`tune bundle_draws`): also records outside
+    /// the mirror; a draw that cannot take its own waits for it then.
+    pub fn submit_args(&mut self, reads: &[(u64, u64)], bundled: bool) -> bool {
+        let reach = |a, n| args_reach(a, n) || bundled && bundle_args_range(a, n) && !super::homes::overlaps(a, n);
+        if self.deferred || self.held || self.past_grow || !args_on_gpu() || reads.iter().any(|&(a, n)| !reach(a, n)) {
             return false;
         }
         if self.pending.overlaps_any(reads) {
             self.submit_for("draw arguments");
         }
-        !reads.iter().any(|&(a, n)| self.args_from_cpu(a, n))
+        !reads.iter().any(|&(a, n)| self.args_from_cpu(a, n) || bundled && !args_reach(a, n) && self.cpu_write_to_come_at(a, n).0)
     }
 
     /// Whether a write of ours that the CPU has still to make reaches the draw arguments at
@@ -29895,7 +29904,7 @@ impl Exec {
         // batch finds it: the last work in flight that writes the record has to be this queue's.)
         let wide = super::tune::draw_args_buffer() > 1;
         if cfg!(gpu_vulkan) && super::tune::draw_args_buffer() != 0 && args_on_gpu()
-            && buffer_args_range(a, n, wide) && !self.held && !self.past_grow && !self.batch_c && !self.deferred
+            && (buffer_args_range(a, n, wide) || wide && super::tune::bundle_draws() > 1 && bundle_args_range(a, n)) && !self.held && !self.past_grow && !self.batch_c && !self.deferred
         {
             let r = [(a, n)];
             let open = self.pending.overlaps_any(&r);
@@ -29999,15 +30008,16 @@ impl Exec {
     }
 
     /// `args_record` for a bundle's `n` records, `stride` bytes apart, one behind the other.
-    pub(super) fn args_records(&mut self, a: u64, n: u32, stride: u64, kind: u32, flags: u32, indices: u32) -> Result<(hal::Buffer, u64, u64), String> {
+    pub(super) fn args_records(&mut self, a: u64, n: u32, stride: u64, kind: u32, flags: u32, indices: u32, source: Option<(hal::Buffer, u64)>) -> Result<(hal::Buffer, u64, u64), String> {
         debug_assert!(n > 0 && (n as u64) < ARGS_SLOTS);
         let left = ARGS_SLOTS - self.args_next % ARGS_SLOTS;
         if left < n as u64 {
             self.args_next += left;
         }
-        let first = self.args_record(a, kind, flags, 0, indices, (0, 0), None)?;
+        let at = |i: u64| source.map(|(buf, off)| (buf, off + i * stride));
+        let first = self.args_record(a, kind, flags, 0, indices, (0, 0), at(0))?;
         for i in 1..n as u64 {
-            self.args_record(a + i * stride, kind, flags, 0, indices, (0, 0), None)?;
+            self.args_record(a + i * stride, kind, flags, 0, indices, (0, 0), at(i))?;
         }
         Ok(first)
     }
@@ -38567,6 +38577,12 @@ mod buffer_args_tests {
         assert!(buffer_args_range(start - 16, 16, false));
         assert!(buffer_args_range(end, 20, true) && buffer_args_range(start - 20, 20, true) && buffer_args_range(end, 16, true));
         assert!(!buffer_args_range(start - 16, 20, true) && !buffer_args_range(end, 24, true), "indexed records whole too");
+        for n in [16, 36, 40, 20 * 48] {
+            assert!(bundle_args_range(end, n) && bundle_args_range(start - n, n), "a bundle of {n} bytes");
+            assert!(!bundle_args_range(start - n + 4, n) && !bundle_args_range(end - 4, n) && !bundle_args_range(start, n) && !bundle_args_range(end + 1, n), "{n}");
+        }
+        assert!(!bundle_args_range(start - 16, end - start + 32), "a range around the whole mirror");
+        assert!(!bundle_args_range(end, 0) && !bundle_args_range(end, 38));
         for (a, n) in [(0, 16), (end + 1, 16), (end, 0), (end, 12), (end, 20), (u64::MAX - 15, 16), (start - 4, 16), (start, 16), (end - 4, 16)] {
             assert!(!buffer_args_range(a, n, false), "{a:#x}+{n}");
         }

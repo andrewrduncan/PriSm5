@@ -5520,7 +5520,7 @@ impl Exec {
             Some(at) if bundle.is_some() => {
                 let (_, n, stride) = bundle.unwrap();
                 let (kind, indices) = if a.index.is_some() { (rdna::kernels::ARGS_INDEXED, a.count) } else { (rdna::kernels::ARGS_PLAIN, 0) };
-                Some(self.args_records(at, n, stride, kind, cp.args_flags(), indices)?)
+                Some(self.args_records(at, n, stride, kind, cp.args_flags(), indices, buffer_source)?)
             }
             Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, cp.args_flags(), 0, a.count, (0, 0), buffer_source)?),
             Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, cp.args_flags(), 0, 0, (0, 0), buffer_source)?),
