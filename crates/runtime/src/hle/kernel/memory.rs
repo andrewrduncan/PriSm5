@@ -101,7 +101,7 @@ fn fixed_move() -> bool {
 /// asks before it commits memory at an address of its own choosing, and leaves out what is
 /// mapped: STAR WARS: Galactic Racer wrote to memory it had never mapped.)
 fn queried(st: &MemState, addr: u64, next: bool, free: bool) -> Option<&mem::Vma> {
-    let shown = |v: &&mem::Vma| !(free && v.host_hole());
+    let shown = |v: &&mem::Vma| !(free && v.host_hole()) && !v.borrowed();
     st.find(addr).filter(shown).or_else(|| if next { st.vmas.range(addr..).map(|(_, v)| v).find(shown) } else { None })
 }
 
@@ -129,7 +129,7 @@ fn mirrored_place(st: &MemState, hint: u64, len: u64, align: u64) -> Option<u64>
         return None;
     }
     // (The mirror's last GiB stays free: its self-tests use its last pages.)
-    st.find_free(0x12_0000_0000, mem::align_up(len, PAGE), align.max(2 << 20), MIRROR_END - (1 << 30))
+    st.find_free(0x12_0000_0000, mem::align_up(len, PAGE), align.max(2 << 20), crate::gpu::resident::TESTS_FROM)
 }
 
 /// The name of the ranges sceKernelReserveVirtualRange reserves.
@@ -164,6 +164,8 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
         },
     );
     let addr = match chosen {
+        // (Places of the mirror a window borrowed: the title's own mapping goes first.)
+        Ok(a) if !crate::gpu::borrowed::give_way(a, len) => return sce(ENOMEM),
         Ok(a) => {
             // (Relocated windows the map still holds as the host's: the mapping's range now
             // the title's.)
@@ -387,6 +389,9 @@ sysv! {
         if len >= 1 << 30 {
             crate::info!("memory: the title reserves {len:#x} bytes (hint {asked:#x}, flags {flags:#x}, alignment {align:#x}): {r:#x}, at {:#x}", if addr.is_null() { 0 } else { *addr });
         }
+        if r == 0 {
+            crate::gpu::borrowed::made_for(*addr, mem::align_up(len, PAGE));
+        }
         r
     }
     /// Names a range for the console's memory tools; only logged here.
@@ -524,6 +529,36 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Places a window borrowed: a search goes round them, a query is told nothing is there, and
+    /// the title may still name them.
+    #[test]
+    fn borrowed_places_are_given_only_when_named() {
+        let (at, size) = (0x6D0_0000_0000u64, 0x400_0000u64);
+        let mut st = MEM.lock();
+        let held = mem::Vma { start: at, size, kind: VmaKind::Reserved, prot: 0, phys: 0, mtype: 0, name: ::platform::guestmem::BORROWED_NAME.into(), slots: 0, off: 0, born: 0 };
+        st.vmas.insert(at, held);
+        for (k, kind) in [VmaKind::Reserved, VmaKind::Flexible, VmaKind::Direct].into_iter().enumerate() {
+            // (Whatever the title unmaps: wholly over them, then a part.)
+            match k {
+                1 => st.unmap_range(at - PAGE, at + size + PAGE),
+                2 => st.unmap_range(at + PAGE, at + 3 * PAGE),
+                _ => {}
+            }
+            let a = choose_addr(&st, at + PAGE, 4 * PAGE, 0, 0, kind).unwrap();
+            assert!(a + 4 * PAGE <= at || a >= at + size, "{kind:?} -> {a:#x}");
+            assert_eq!(choose_addr(&st, at + PAGE, 4 * PAGE, 0, MAP_FIXED, kind), Ok(at + PAGE));
+        }
+        assert!(queried(&st, at + PAGE, false, false).is_none());
+        assert!(st.map(at + PAGE, PAGE, VmaKind::Flexible, 3, 0, 0, "test").is_ok());
+        assert_eq!(queried(&st, at, true, false).unwrap().start, at + PAGE, "the title's own");
+        st.unmap_range(at, at + size);
+        let keys: Vec<u64> = st.vmas.range(at..at + size).filter(|(_, v)| v.borrowed()).map(|(k, _)| *k).collect();
+        for k in keys {
+            st.vmas.remove(&k);
+        }
+        assert!(!st.vmas_over(at, at + size).any(|_| true));
+    }
 
     /// A window the host kept is never handed out: not by a search, not at a hint, not at a fixed
     /// address, and not after the title unmapped the range around it.

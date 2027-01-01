@@ -13307,6 +13307,9 @@ fn a_draw_binds_the_indices_that_are_mapped() {
 fn buffer_args_range(a: u64, n: u64, indexed: bool) -> bool {
     (n == 16 || indexed && n == 20) && a >= 1 << 16 && a % 4 == 0
         && a.checked_add(n).is_some_and(|end| end <= super::resident::MIRROR_BASE || a >= super::resident::MIRROR_END)
+        // (A window's memory is read in the mirror, like the span's: what a program wrote of it in
+        // this batch is only there.)
+        && !super::resident::holds(a) && !super::resident::holds(a + n - 1)
 }
 
 /// No import is created here: the producer must already have bound this exact range. The
@@ -38244,6 +38247,18 @@ mod buffer_args_tests {
         assert!(buffer_args_range(start - 16, 16, false));
         assert!(buffer_args_range(end, 20, true) && buffer_args_range(start - 20, 20, true) && buffer_args_range(end, 16, true));
         assert!(!buffer_args_range(start - 16, 20, true) && !buffer_args_range(end, 24, true), "indexed records whole too");
+        if !rdna::translate::block_packed() {
+            use crate::gpu::borrowed::{Window, test_set};
+            let chunk = 1u64 << super::super::resident::SLOT_SHIFT;
+            let lo = end + 200 * chunk;
+            let w: &'static Window = Box::leak(Box::new(Window::new(lo, lo + 2 * chunk, &[]).unwrap()));
+            test_set(Some(w));
+            assert!(buffer_args_range(lo, 16, false), "a window's chunk not opened");
+            assert!(w.open(lo, chunk));
+            assert!(!buffer_args_range(lo, 16, false) && !buffer_args_range(lo - 8, 16, false) && !buffer_args_range(lo + chunk - 8, 16, false), "opened: in the mirror, in part too");
+            assert!(buffer_args_range(lo + chunk, 16, false));
+            test_set(None);
+        }
         for (a, n) in [(0, 16), (end + 1, 16), (end, 0), (end, 12), (end, 20), (u64::MAX - 15, 16), (start - 4, 16), (start, 16), (end - 4, 16)] {
             assert!(!buffer_args_range(a, n, false), "{a:#x}+{n}");
         }

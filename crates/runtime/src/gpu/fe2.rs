@@ -1066,14 +1066,14 @@ pub const RUN_CHUNKS: u32 = 254;
 /// left to that claim; the others are claimed and pushed onto `out` as runs,
 /// for copies into this batch's prologue. One atomic step per page: the
 /// workers that followed one take wake together, and looked up before any of
-/// them had claimed, each would copy every page. Pages outside the span are
-/// pushed as they are.
+/// them had claimed, each would copy every page. Pages outside the span and
+/// an opened window are pushed as they are.
 pub fn run_claim(a: u64, b: u64, run: u64, chunk_part: u32, out: &mut Vec<(u64, u64)>) {
     let mut push = |x: u64, y: u64| match out.last_mut() {
         Some(l) if l.1 == x => l.1 = y,
         _ => out.push((x, y)),
     };
-    if a < MIRROR_BASE || b > MIRROR_END {
+    if !in_span(a, b - a) {
         push(a, b);
         return;
     }
@@ -1446,6 +1446,12 @@ fn chunk(addr: u64, create: bool) -> Option<&'static Chunk> {
         return None;
     }
     Some(make_chunk(slot))
+}
+
+/// Whether nothing was ever known of the mirror's chunks that hold span addresses [lo, hi): no
+/// page of them placed, marked, armed or hashed (`chunk` makes one at the first of these).
+pub fn never_known(lo: u64, hi: u64) -> bool {
+    (lo..hi).step_by(1 << CHUNK_SHIFT).all(|a| chunk_no(a) != NO_CHUNK && chunk(a, false).is_none())
 }
 
 /// A new chunk in `slot` (or the one another thread put there first); out
@@ -3207,6 +3213,9 @@ pub static LOOSE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// `mirror_pages`' checks made one thread at a time: pages a thread came to check and found checked
 /// by the one before it, the calls that found all of theirs so, microseconds waiting for it.
 pub static SHARED_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The part of `mirror_pages`' checks that is of a window (`borrowed`), whose pages all count as read
+/// by address: ranges, pages, pages the CPU had written, microseconds.
+pub static WINDOW_CHECKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// What `mirror_pages` found in a chunk: the chunk's changes and the host's events it reflects, and
 /// whether some page depends on the view it was asked for.
@@ -3379,8 +3388,14 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
     for &(a, b) in &runs {
         written.clear();
         let _taking = Taking::new(a, b, ep);
+        let window = (a >= MIRROR_END).then(std::time::Instant::now);
         if super::precache::take_written_for(a, b - a, &mut written, None, crate::mem::WW_WHO_FE2).is_none() {
             invalidate(a, b - a);
+        }
+        if let Some(t) = window {
+            for (n, v) in WINDOW_CHECKS.iter().zip([1, (b - a) / PAGE, written.len() as u64, t.elapsed().as_micros() as u64]) {
+                n.fetch_add(v, Ordering::Relaxed);
+            }
         }
         if super::exec::profiling() {
             let mut x = a;
@@ -4979,7 +4994,8 @@ pub fn invalidate(base: u64, len: u64) {
     super::resident::unmarked_write(base, len, std::panic::Location::caller());
     // (Slots on: the whole range, slots outside the span too, chunk table step 3; else the span's
     // part.)
-    let (lo, hi) = if super::resident::slots_on() {
+    // (A window's pages lie outside it as well, slots or none.)
+    let (lo, hi) = if super::resident::slots_on() || super::borrowed::get().is_some() {
         (base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE).min(rdna::translate::PT_SPACE))
     } else {
         super::resident::span_part(base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE))
@@ -5223,12 +5239,11 @@ pub fn hash_clear_range(base: u64, len: u64) {
     if HASHES.get().is_none() || len == 0 {
         return;
     }
-    let lo = base.max(MIRROR_BASE) & !(PAGE - 1);
-    let hi = base.saturating_add(len).min(MIRROR_END).next_multiple_of(PAGE);
-    if lo < hi {
+    let parts = super::resident::numbered_parts(base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE));
+    if !parts.is_empty() {
         let mut q = HASH_CLEAR_RANGES.lock();
         for l in q.iter_mut() {
-            l.push((lo, hi));
+            l.extend_from_slice(&parts);
         }
     }
 }
@@ -7053,7 +7068,7 @@ pub fn c4_on() -> bool {
 
 /// C4 is wanted (front end 2's own state apart: its write-back is made
 /// before it turns on, and the first callers may come before that).
-fn c4_wanted() -> bool {
+pub(super) fn c4_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_C4").ok().as_deref() != Some("0") && !wb_buckets() && wb_same_mode() != 2 && std::env::var("DS_FE2_HOLD").ok().as_deref() != Some("1")) && (hosted_c4() || SPECS_AS_HOSTED.load(Ordering::Acquire))
 }
@@ -8382,10 +8397,12 @@ impl Drop for Fallback {
 pub fn record_fallback(cmd: hal::CmdBuffer, on_c: bool, ranges: &[(u64, u64, u64)]) -> Option<Fallback> {
     let mut pages: Vec<(u64, u64)> = Vec::new();
     for &(lo, hi, since) in ranges {
-        let (mut p, e) = super::resident::span_part(lo & !(PAGE - 1), hi);
-        while p < e {
-            pages.push((p, since));
-            p += PAGE;
+        // (A window's pages too: their words are in the mirror alone until this stores them.)
+        for (mut p, e) in super::resident::numbered_parts(lo & !(PAGE - 1), hi) {
+            while p < e {
+                pages.push((p, since));
+                p += PAGE;
+            }
         }
     }
     // (A page in two ranges takes the later placement's sequence: GPU writes after a remap are
@@ -8439,11 +8456,13 @@ pub fn record_fallback(cmd: hal::CmdBuffer, on_c: bool, ranges: &[(u64, u64, u64
         let mut k = 0;
         while k < pages.len() {
             let mut n = 1;
-            while k + n < pages.len() && pages[k + n].0 == pages[k].0 + n as u64 * PAGE {
+            let no = super::resident::page_no(pages[k].0);
+            // (One piece of the masks as well: a window's first page may follow the span's last.)
+            while k + n < pages.len() && pages[k + n].0 == pages[k].0 + n as u64 * PAGE && super::resident::page_no(pages[k + n].0) == no + n as u64 {
                 n += 1;
             }
             let p = pages[k].0;
-            hal::Cmd::raw(cmd).fill_buffer(marks, super::resident::page_no(p) * 128, n as u64 * 128, 0);
+            hal::Cmd::raw(cmd).fill_buffer(marks, no * 128, n as u64 * 128, 0);
             super::zk::clear(cmd, p, n as u64 * PAGE);
             k += n;
         }

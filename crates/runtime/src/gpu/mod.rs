@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 357] = [
+    static ALL: [Tunable; 358] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -415,6 +415,7 @@ pub mod tune {
         Tunable { name: "texture_facts", env: "DS_TEXTURE_FACTS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "sync_census", env: "DS_SYNC_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stock_holds", env: "DS_STOCK_HOLDS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "borrow_places", env: "DS_BORROW_PLACES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2057,6 +2058,23 @@ pub mod tune {
         get(TABLE_MEMO)
     }
 
+    const BORROW_PLACES: usize = 357;
+
+    /// A large block the title reserves past the mirror's span borrows places of the span
+    /// (`borrowed::made_for`). 0: it has none, what the card writes there goes to guest memory.
+    /// Read at the reservation: from the start on, not by turns.
+    #[inline]
+    pub fn borrow_places() -> bool {
+        get(BORROW_PLACES) != 0
+    }
+
+    /// 2: all of the window is open from the reservation on, before anything is mapped or used
+    /// there, so that no work under way changes from one way to the other. 3: so the chunks of
+    /// `DS_BORROW_CHUNKS` alone. 1: made, none open.
+    pub fn borrow_open() -> u64 {
+        get(BORROW_PLACES)
+    }
+
     /// A stencil write of a draw, clear or copy expires what lookups remember of the colour view of
     /// its plane, and a write to that view what they remember of the stencil
     /// (`Images::watch_stencil_sides`). 0: a remembered view stays until some other image changes,
@@ -2509,6 +2527,7 @@ pub mod tune {
         assert_eq!(ALL[STOCK_HOLDS].name, "stock_holds");
         assert_eq!(ALL[351].name, "table_memo");
         assert_eq!(ALL[352].name, "depth_looks");
+        assert_eq!(ALL[BORROW_PLACES].name, "borrow_places");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -4620,6 +4639,9 @@ pub mod pstats;
 pub mod ranges;
 pub mod homes;
 pub mod resident;
+// (Made at a title's reservation, `tune borrow_places`: 1 with no chunk open, 2 open as a whole, 3 the chunks `DS_BORROW_CHUNKS` names.)
+#[allow(dead_code)]
+pub mod borrowed;
 #[cfg(gpu_vulkan)]
 pub mod slab;
 #[cfg(gpu_vulkan)]
@@ -6186,6 +6208,8 @@ pub mod framegen;
 
 #[cfg(all(test, gpu_vulkan))]
 mod indirect_buffer_tests;
+#[cfg(all(test, gpu_vulkan))]
+mod borrowed_card_tests;
 #[cfg(all(test, gpu_vulkan))]
 mod write_order_tests;
 
