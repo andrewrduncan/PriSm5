@@ -1265,7 +1265,51 @@ pub fn end_scope(why: usize) {
     if why != 1 {
         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
-    EPOCH.fetch_add(1, Ordering::AcqRel);
+    let now = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    if look_age_on() {
+        BEGAN[now as usize % BEGAN.len()].store(began_word(now, run_us()), Ordering::Release);
+    }
+}
+
+/// `DS_LOOK_AGE=1` (diagnosis, off): how old the view is that the looks for the CPU's writes ask
+/// for (`pagetable::point_at_mirror`), by the time since its epoch began. A check made ahead by
+/// another thread could have had that long.
+pub fn look_age_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LOOK_AGE").ok().as_deref() == Some("1"))
+}
+
+/// When the last epochs began, by their number: its low 24 bits above, microseconds of the run below.
+static BEGAN: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+
+fn began_word(epoch: u64, us: u64) -> u64 {
+    epoch << 40 | us & ((1 << 40) - 1)
+}
+
+/// Microseconds since this was first asked.
+fn run_us() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// The microseconds at `now` since `epoch` began, by its word; None when the word is another epoch's.
+fn age_by(word: u64, epoch: u32, now: u64) -> Option<u64> {
+    (word != 0 && word >> 40 == epoch as u64 & 0xFF_FFFF).then(|| now.saturating_sub(word & ((1 << 40) - 1)))
+}
+
+/// Microseconds since epoch `epoch` began; None for one long past, or not noted yet.
+pub fn epoch_age_us(epoch: u32) -> Option<u64> {
+    age_by(BEGAN[epoch as usize % BEGAN.len()].load(Ordering::Acquire), epoch, run_us())
+}
+
+#[cfg(test)]
+#[test]
+fn an_epochs_age_is_told_from_its_own_word_only() {
+    let w = began_word(0x1_0000_0005, 700);
+    assert_eq!(age_by(w, 5, 1000), Some(300));
+    assert_eq!(age_by(w, 5 + 4096, 1000), None, "a later epoch in the same place");
+    assert_eq!(age_by(0, 0, 1000), None, "nothing noted");
+    assert_eq!(age_by(w, 5, 600), Some(0), "noted a moment after the look's clock");
 }
 
 /// One status line ("" before any use).

@@ -6284,6 +6284,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     backend::active().status(&mut s);
     s.push_str(&exec::pool_chain_line());
     s.push_str(&pagetable::status());
+    s.push_str(&pagetable::look_age_line());
     s.push_str(&dmempool::line());
     // (Start values: their pushes, with the bases and heads alone, `exec::push_translated`;
     // scalar reads by program, `rdna::translate::scalar_reads_line`.)

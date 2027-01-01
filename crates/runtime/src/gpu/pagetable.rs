@@ -1439,6 +1439,7 @@ pub fn point_at_mirror(want: u32, ep: u32) {
         return;
     }
     let t0 = std::time::Instant::now();
+    let age = super::precache::look_age_on().then(|| super::precache::epoch_age_us(want));
     let first_of = |at: u64| (at - PT_BASE) >> PT_PAGE_SHIFT;
     // (Chunks whose pages changed, with their bits: looked up without the locks, which the takes
     // would hold for long.)
@@ -1450,6 +1451,9 @@ pub fn point_at_mirror(want: u32, ep: u32) {
     }
     // (After the flags are queued: who finds this needs them in its batch.)
     LOOKED.store(looked(stamp, holds), Ordering::Release);
+    if let Some(age) = age {
+        note_look_age(age, want == ep, takes, checked.as_micros() as u64);
+    }
     if super::exec::profiling() {
         let name = std::thread::current().name().unwrap_or("?").to_string();
         let mut m = BY_THREAD.lock();
@@ -1512,6 +1516,47 @@ static BY_THREAD: Mutex<std::collections::BTreeMap<String, (u64, u64)>> = Mutex:
 /// `point_at_mirror`: calls, runs and pages changed, microseconds; takes of its
 /// checks (`fe2::mirror_pages`), pages taken, microseconds; calls with nothing changed since the
 /// last look (not among the first).
+/// The looks by their view's age (`DS_LOOK_AGE`): [the graphics recorder itself, other threads] x
+/// [the epochs of `AGE_STEPS`, older, not known] x [looks, those for the newest epoch, looks with
+/// queries, microseconds].
+static LOOK_AGES: [[[AtomicU64; 4]; AGE_STEPS.len() + 2]; 2] = [const { [const { [const { AtomicU64::new(0) }; 4] }; AGE_STEPS.len() + 2] }; 2];
+const AGE_STEPS: [u64; 7] = [50, 200, 1000, 5000, 20_000, 50_000, 100_000];
+
+fn age_step(age: Option<u64>) -> usize {
+    age.map_or(AGE_STEPS.len() + 1, |a| AGE_STEPS.iter().position(|&s| a < s).unwrap_or(AGE_STEPS.len()))
+}
+
+fn note_look_age(age: Option<u64>, newest: bool, takes: u64, us: u64) {
+    let main = std::thread::current().name() == Some("gpu-gfx");
+    let c = &LOOK_AGES[!main as usize][age_step(age)];
+    for (k, v) in [1, newest as u64, (takes != 0) as u64, us].into_iter().enumerate() {
+        c[k].fetch_add(v, Ordering::Relaxed);
+    }
+}
+
+/// One status line (empty without `DS_LOOK_AGE`).
+pub fn look_age_line() -> String {
+    if !super::precache::look_age_on() {
+        return String::new();
+    }
+    let mut s = String::from("\n    looks for CPU writes by the age of their view's epoch (`DS_LOOK_AGE`; looks, for the newest epoch, with queries, ms):");
+    for (who, by) in ["gpu-gfx", "other threads"].iter().zip(&LOOK_AGES) {
+        s += &format!(" {who}:");
+        for (k, c) in by.iter().enumerate() {
+            let v: [u64; 4] = std::array::from_fn(|i| c[i].load(Ordering::Relaxed));
+            let name = AGE_STEPS.get(k).map_or_else(|| if k == AGE_STEPS.len() { "older".into() } else { "not known".to_string() }, |s| format!("under {s} us"));
+            s += &format!(" {name} {} {} {} {},", v[0], v[1], v[2], v[3] / 1000);
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+#[test]
+fn a_look_is_counted_by_its_views_age() {
+    assert_eq!([Some(0), Some(49), Some(50), Some(99_999), Some(100_000), None].map(age_step), [0, 0, 1, 6, 7, 8]);
+}
+
 static MIRROR_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// `DS_PT_RIDE=0`: every update is a submission of its own.
 fn ride() -> bool {
