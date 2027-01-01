@@ -10324,7 +10324,9 @@ fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
         return;
     };
     let root = std::env::temp_dir().join(format!("prism-preparation-retention-{}", std::process::id()));
-    if mode != "disabled" { super::trcache::set_dir(root.clone()); }
+    // Exercise the real store and writer without startup maintenance: its background
+    // stale-.tmp sweep can otherwise remove the seed while write_entry renames it.
+    if mode != "disabled" { super::trcache::open_prebuild(root.clone()).unwrap(); }
     let code = [0xbf81_0000];
     let hash = hash_words(&code);
     let spec = Spec::compute([1, 1, 1]);
@@ -10367,6 +10369,8 @@ fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
         let dir = std::fs::read_dir(&root).unwrap().filter_map(Result::ok).find(|e| e.path().is_dir()).unwrap().path();
         // Get the exact device-selector suffix by first writing a valid result.
         keep_prepared_translation(&reference);
+        assert_eq!(PREPARATION_NOT_KEPT[1].load(std::sync::atomic::Ordering::Relaxed), 0, "the seed must be written before inducing a failure");
+        assert!(prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()), "the seed must be readable");
         let file = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).find(|e| e.path().extension().is_some_and(|x| x == "tr")).unwrap().path();
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();

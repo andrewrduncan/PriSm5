@@ -1278,6 +1278,20 @@ mod tests {
         let end = bytes.len() as u64;
         bytes[2..6].copy_from_slice(&(end as u32 - 6).to_le_bytes());
         bytes.push(0xc3);
+        // iced-x86 1.21 calculates an instruction's length by subtracting pointers
+        // truncated to u32 (decoder.rs:1421). In debug that panics if the host
+        // allocation crosses 4 GiB, independently of the guest branches tested here.
+        // Keep every byte and guest address, moving only the fixture's allocation.
+        let fits = |b: &Vec<u8>| {
+            let start = b.as_ptr() as u64;
+            start >> 32 == (start + b.len() as u64) >> 32
+        };
+        for _ in 0..4 {
+            if fits(&bytes) { break; }
+            // Allocate the replacement while the old allocation is still live.
+            bytes = bytes.clone();
+        }
+        assert!(fits(&bytes), "fixture must not cross the decoder's truncated-pointer boundary");
         let len = bytes.len() as u64;
         let img = Image { bytes, code: (0, len), entry: 0, eh_frame_hdr: None, writable: Vec::new(), relocs: Vec::new(), symbols: Vec::new(), init: Vec::new(), function_list: Some(vec![(0, len)]) };
         let t = translate(&img).unwrap();

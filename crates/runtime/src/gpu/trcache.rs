@@ -553,8 +553,8 @@ fn prune_others(base: &std::path::Path, own: &std::path::Path, budget: u64) -> (
     (kept, removed)
 }
 
-/// An offline fill uses the ordinary store namespace without warming or pruning it.
-#[cfg(unix)]
+/// An offline fill or isolated storage test uses the ordinary namespace without warming or pruning it.
+#[cfg(any(unix, test))]
 pub(super) fn open_prebuild(base: PathBuf) -> Result<(), String> {
     let dir = store_dir(&base)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
