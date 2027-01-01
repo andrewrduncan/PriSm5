@@ -20,6 +20,8 @@
 //! (`titlefix`): `take_hook` at the end of a take's pass over one queue (the
 //! last queue's end is a failed take), `wait_hook` where the wait's scan
 //! found nothing, `run_hook` where the worker runs a job (it is busy again).
+//! On Linux and Windows a rule for any title rests these workers since 2027-01-01 (`searchers`),
+//! and the hooks go in only in a session started with `DS_SEARCH_REST=0`; macOS keeps them.
 //! Native arm64: the title's translation patches (`recomp::patches`, its
 //! `spin-idle` and `spin-work`) call [`idle`] and [`work`] at those points.
 

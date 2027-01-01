@@ -55,6 +55,9 @@ static RUNS: [AtomicU64; FIXES.len()] = [const { AtomicU64::new(0) }; FIXES.len(
 /// Which fixes were applied.
 static APPLIED: [std::sync::atomic::AtomicBool; FIXES.len()] = [const { std::sync::atomic::AtomicBool::new(false) }; FIXES.len()];
 
+/// The kind of the idle job workers' three hooks.
+const WORKERS: &str = "shared-PC adaptation, `tune job_idle`";
+
 /// The stand-in used until 2026-10-11 (a byte patch) kept static meshes off
 /// the GPU-driven batches (eboot+0xa21e77 `jne` -> `nop; jmp`), which drew
 /// nothing here: the title's batch culling stores compare ballots, which the
@@ -88,7 +91,7 @@ const FIXES: &[Fix] = &[
         offset: 0x83b6fd,
         from: (10, 0x6404c4c949f860c6),
         change: Change::Hook { at: 0, handler: crate::jobidle::wait_hook },
-        kind: "shared-PC adaptation, `tune job_idle`",
+        kind: WORKERS,
         why: "the title's 13 job workers poll for work on 13 logical CPUs at all times",
         only_with: None,
         tool_only: false,
@@ -100,7 +103,7 @@ const FIXES: &[Fix] = &[
         offset: 0x83bf17,
         from: (7, 0x71e3819aac9c152e),
         change: Change::Hook { at: 0, handler: crate::jobidle::take_hook },
-        kind: "shared-PC adaptation, `tune job_idle`",
+        kind: WORKERS,
         why: "jobs whose conditions do not hold yet are taken and put back by every worker without pause",
         only_with: None,
         tool_only: false,
@@ -112,7 +115,7 @@ const FIXES: &[Fix] = &[
         offset: 0x83b570,
         from: (6, 0xe2b7f7c3f95da47a),
         change: Change::Hook { at: 0, handler: crate::jobidle::run_hook },
-        kind: "shared-PC adaptation, `tune job_idle`",
+        kind: WORKERS,
         why: "a worker that runs a job is busy again",
         only_with: None,
         tool_only: false,
@@ -690,6 +693,22 @@ fn cmesh_unload_code(counter: u64) -> Vec<u8> {
     c
 }
 
+/// What the general rule for searching threads rests them for (`searchers`), 0 where it is off or,
+/// on macOS, not there.
+fn general_rest() -> u64 {
+    #[cfg(any(target_os = "linux", windows))]
+    return crate::gpu::tune::search_rest();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    0
+}
+
+/// Whether the general rule takes this fix's place: the idle job workers' three hooks, which give
+/// the same threads their rests. (Read once, at the start: `tune search_rest 0` in a running
+/// session leaves the workers without either.)
+fn replaced(f: &Fix, general_rest: u64) -> bool {
+    general_rest != 0 && f.kind == WORKERS
+}
+
 /// Applies the fixes to the main executable (`ranges`: its functions, for
 /// inserted code).
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
@@ -713,6 +732,10 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         // (`DS_TITLEFIX_OFF=<name part>,...` (diagnosis): the fixes whose names hold one left out.)
         if std::env::var("DS_TITLEFIX_OFF").is_ok_and(|v| v.split(',').any(|x| !x.is_empty() && f.name.contains(x))) {
             crate::info!("title fix '{}': left out (DS_TITLEFIX_OFF)", f.name);
+            continue;
+        }
+        if replaced(f, general_rest()) {
+            crate::info!("title fix '{}': not needed, searching threads rest in any title (`tune search_rest`)", f.name);
             continue;
         }
         if p.image.get(f.offset..f.offset + f.from.0).map(fnv1a) != Some(f.from.1) {
@@ -767,6 +790,15 @@ pub extern "sysv64" fn cmesh_unload_hook(regs: *const u64, _arg: u32) {
 mod tests {
     use super::*;
     use crate::session::Purpose;
+
+    #[test]
+    fn the_general_rule_takes_the_place_of_the_workers_hooks_alone() {
+        let with = |rest| FIXES.iter().filter(|f| replaced(f, rest)).map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(with(1000), ["idle job workers sleep (wait)", "idle job workers sleep (take)", "idle job workers sleep (run)"]);
+        assert!(with(0).is_empty(), "the rule off: the hooks are back");
+        #[cfg(target_os = "macos")]
+        assert_eq!(general_rest(), 0);
+    }
 
     #[test]
     fn hook_purpose_keeps_tools_out_even_with_every_diagnosis_variable() {

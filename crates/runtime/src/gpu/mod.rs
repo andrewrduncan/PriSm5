@@ -427,7 +427,7 @@ pub mod tune {
         Tunable { name: "stock_apart", env: "DS_STOCK_APART", default: 1, value: AtomicU64::new(UNSET) },
         // Microseconds a thread rests that is caught searching for work (`searchers`; 0: off), and the
         // bytes of the place such threads stand in (0: its own size).
-        Tunable { name: "search_rest", env: "DS_SEARCH_REST", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "search_rest", env: "DS_SEARCH_REST", default: 1000, value: AtomicU64::new(UNSET) },
         Tunable { name: "search_place", env: "DS_SEARCH_PLACE", default: 0, value: AtomicU64::new(UNSET) },
         // (0: with 512 a placement was refused while the mappings were held, and read as zeros: a ray
         // tree program of Galactic Racer looped until the watchdog, 36 instead of 47 fps, 2027-01-01.)
@@ -2656,6 +2656,8 @@ pub mod tune {
         assert_eq!(ALL[STOCK_APART].name, "stock_apart");
         #[cfg(any(target_os = "linux", windows))]
         assert_eq!((ALL[SEARCH_REST].name, ALL[SEARCH_PLACE].name), ("search_rest", "search_place"));
+        #[cfg(any(target_os = "linux", windows))]
+        assert_ne!(ALL[SEARCH_REST].default, 0, "Demon's Souls' workers have no other rest (`titlefix::general_rest`)");
         assert_eq!(ALL[LINEAR_GIVEBACK].name, "linear_giveback");
         assert_eq!(ALL[FILL_KIN].name, "fill_kin");
         assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
@@ -3751,7 +3753,9 @@ pub mod tune {
     }
 
     /// Microseconds a thread of the title that searches for work without ever sleeping rests
-    /// each time it is caught at it, in any title (`searchers`; 0: off).
+    /// each time it is caught at it, in any title (`searchers`; 0: off). On since 2027-01-01, in
+    /// place of Demon's Souls' own three hooks (`titlefix`), which go in again where a session
+    /// starts with 0. 500 and less rest too short.
     #[cfg(any(target_os = "linux", windows))]
     #[inline]
     pub fn search_rest() -> u64 {
