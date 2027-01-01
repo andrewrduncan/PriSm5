@@ -40,6 +40,8 @@ pub mod missing;
 pub mod ngs2;
 #[path = "libs/ngs2_mix.rs"]
 pub mod ngs2_mix;
+#[path = "libs/ngs2_wave.rs"]
+pub mod ngs2_wave;
 #[path = "libs/online.rs"]
 pub mod online;
 #[path = "libs/ps5svc.rs"]

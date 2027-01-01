@@ -23,8 +23,12 @@ pub struct Trophy {
     /// P, G, S or B.
     pub grade: char,
     pub hidden: bool,
+    /// Whether its gain comes with a reward (the set's `hasReward`).
+    pub reward: bool,
+    /// Whether it counts up to its target where the player sees it (`progressive`).
+    pub progressive: bool,
     /// (statistic, comparator, target).
-    cond: Option<(u32, String, i64)>,
+    pub(crate) cond: Option<(u32, String, i64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,7 +102,7 @@ pub fn init(src: &dsconfig::zar::Source, keep: PathBuf, lang: &str) {
             let id = num(&tr["id"]).ok_or("trophy without id")? as u32;
             let cond = tr.get("unlockCondition").and_then(|c| Some((num(&c["udsStatId"])? as u32, c["comparator"].as_str()?.to_string(), num(&c["targetValue"])?)));
             let (name, detail) = text.get(&id).cloned().unwrap_or_default();
-            trophies.push(Trophy { id, name, detail, grade: tr["grade"].as_str().and_then(|g| g.chars().next()).unwrap_or('B'), hidden: tr["hidden"].as_bool().unwrap_or(false), cond });
+            trophies.push(Trophy { id, name, detail, grade: tr["grade"].as_str().and_then(|g| g.chars().next()).unwrap_or('B'), hidden: tr["hidden"].as_bool().unwrap_or(false), reward: tr["hasReward"].as_bool().unwrap_or(false), progressive: tr["unlockCondition"]["progressive"].as_bool().unwrap_or(false), cond });
         }
         let u = src.read("sce_sys/uds/uds00.ucp").ok().and_then(|d| archive(&d)).ok_or("no UDS definitions")?;
         let stats = json(&u, "stats_definition.json").ok_or("no stats_definition.json")?;
@@ -254,6 +258,13 @@ pub fn list() -> Vec<(Trophy, Option<u64>)> {
     let g = STATE.lock();
     let Some(s) = g.as_ref() else { return Vec::new() };
     s.trophies.iter().map(|t| (t.clone(), s.unlocked.get(&t.id).copied())).collect()
+}
+
+/// One trophy, and whether it is unlocked.
+pub fn get(id: u32) -> Option<(Trophy, bool)> {
+    let g = STATE.lock();
+    let s = g.as_ref()?;
+    s.trophies.iter().find(|t| t.id == id).map(|t| (t.clone(), s.unlocked.contains_key(&id)))
 }
 
 /// Whether a trophy is unlocked.

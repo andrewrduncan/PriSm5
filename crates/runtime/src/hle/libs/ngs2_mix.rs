@@ -108,6 +108,8 @@ unsafe fn pcm_sample(ty: u32, p: *const u8) -> f32 {
         b[..n].reverse();
     }
     match ty & !1 {
+        // (One byte has no order: 0x11 is the unsigned kind, as WAVE files have it.)
+        0x10 if ty == 0x11 => (b[0] as f32 - 128.0) / 128.0,
         0x10 => (b[0] as i8) as f32 / 128.0,
         0x12 => i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0,
         0x14 => (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0,

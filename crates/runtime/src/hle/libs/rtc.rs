@@ -5,6 +5,8 @@ use crate::hle::Registry;
 use crate::{reg, sysv};
 
 const UNIX_EPOCH_TICK: u64 = 62_135_596_800_000_000;
+/// 1601-01-01, where Windows file times begin.
+const WIN32_EPOCH_TICK: u64 = 50_491_123_200_000_000;
 const ERR_INVALID: i32 = 0x8010_0002u32 as i32;
 
 #[repr(C)]
@@ -183,6 +185,16 @@ sysv! {
         if dt.is_null() || t.is_null() { return ERR_INVALID; }
         match dt_to_tick(&*dt) { Some(k) => { *t = (k as i64 - UNIX_EPOCH_TICK as i64).div_euclid(1_000_000); 0 } None => ERR_INVALID }
     }
+    /// A Windows file time: 100 ns steps since 1601-01-01; an error before that.
+    fn sceRtcGetWin32FileTime(dt: *const DateTime, t: *mut u64) -> i32 {
+        if dt.is_null() || t.is_null() { return ERR_INVALID; }
+        match dt_to_tick(&*dt).and_then(|k| k.checked_sub(WIN32_EPOCH_TICK)) { Some(k) => { *t = k * 10; 0 } None => ERR_INVALID }
+    }
+    fn sceRtcSetWin32FileTime(dt: *mut DateTime, t: u64) -> i32 {
+        if dt.is_null() { return ERR_INVALID; }
+        *dt = tick_to_dt(WIN32_EPOCH_TICK + t / 10);
+        0
+    }
     /// As the console: a tick is a microsecond; an error for a null address.
     fn sceRtcTickAddTicks(out: *mut u64, tick: *const u64, add: i64) -> i32 {
         if out.is_null() || tick.is_null() { return ERR_INVALID; }
@@ -213,7 +225,7 @@ pub fn register(r: &mut Registry) {
         sceRtcFormatRFC3339, sceRtcParseRFC3339,
         sceRtcGetTickResolution, sceRtcGetCurrentNetworkTick, sceRtcGetCurrentTick, sceRtcGetCurrentClock, sceRtcGetCurrentClockLocalTime,
         sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUtc, sceRtcGetTick, sceRtcSetTick, sceRtcSetTime_t, sceRtcGetTime_t, sceRtcTickAddTicks, sceRtcTickAddSeconds, sceRtcIsLeapYear,
-        sceRtcGetDayOfWeek, sceRtcFormatRFC2822LocalTime,
+        sceRtcGetDayOfWeek, sceRtcFormatRFC2822LocalTime, sceRtcGetWin32FileTime, sceRtcSetWin32FileTime,
     ]);
 }
 
@@ -230,6 +242,24 @@ mod tests {
         assert_eq!(dt_to_tick(&epoch), Some(UNIX_EPOCH_TICK));
         let first = DateTime { year: 1, month: 1, day: 1, ..Default::default() };
         assert_eq!(dt_to_tick(&first), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod win32_tests {
+    use super::*;
+    #[test]
+    fn file_times_count_from_1601() {
+        let (mut dt, mut t) = (DateTime::default(), 0u64);
+        unsafe {
+            // 1970-01-01 is the well-known 116444736000000000.
+            assert_eq!(sceRtcSetWin32FileTime(&mut dt, 116_444_736_000_000_019), 0);
+            assert_eq!((dt.year, dt.month, dt.day, dt.hour, dt.microsecond), (1970, 1, 1, 0, 1));
+            assert_eq!(sceRtcGetWin32FileTime(&dt, &mut t), 0);
+            assert_eq!(t, 116_444_736_000_000_010, "a microsecond is the clock's step");
+            let old = DateTime { year: 1600, month: 12, day: 31, ..Default::default() };
+            assert_eq!(sceRtcGetWin32FileTime(&old, &mut t), ERR_INVALID);
+        }
     }
 }
 

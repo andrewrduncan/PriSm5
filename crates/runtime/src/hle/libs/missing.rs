@@ -236,6 +236,7 @@ fixed! {
     sceErrorDialogOpen => 0,
     sceErrorDialogUpdateStatus => 3,
     sceErrorDialogTerminate => 0,
+    sceErrorDialogClose => 0,
     // WebBrowserDialog: closed by the user as soon as it opens (3: finished), so that a title
     // waiting for its end does not wait for good.
     sceWebBrowserDialogInitialize => crate::hle::libs::absent::WEB_DIALOG.set(1),
@@ -345,6 +346,9 @@ fixed! {
     sceNpCommerceShowPsStoreIcon => 0,
     sceNpCommerceHidePsStoreIcon => 0,
     sceMsgDialogClose => 0,
+    // No dialog is drawn: its progress bar has nothing to show.
+    sceMsgDialogProgressBarSetValue => 0,
+    sceMsgDialogProgressBarSetMsg => 0,
     // Signed out, offline: reachability unchanged, no account lookups, no address resolution.
     sceNpCheckNpReachability => 0,
     sceNpUnregisterNpReachabilityStateCallback => 0,
@@ -487,7 +491,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceGameLiveStreaming", [sceGameLiveStreamingTerminate]);
     reg!(r, "libSceWebBrowserDialog", [sceWebBrowserDialogInitialize, sceWebBrowserDialogTerminate, sceWebBrowserDialogOpen, sceWebBrowserDialogClose, sceWebBrowserDialogUpdateStatus, sceWebBrowserDialogGetResult]);
     reg!(r, "libSceNpCommerce", [sceNpCommerceDialogClose, sceNpCommerceDialogGetStatus, sceNpCommerceDialogGetResult, sceNpCommerceShowPsStoreIcon, sceNpCommerceHidePsStoreIcon]);
-    reg!(r, "libSceMsgDialog", [sceMsgDialogClose]);
+    reg!(r, "libSceMsgDialog", [sceMsgDialogClose, sceMsgDialogProgressBarSetValue, sceMsgDialogProgressBarSetMsg]);
     reg!(r, "libSceNpManager", [sceNpGetNpReachabilityState, sceNpNotifyPremiumFeature, sceNpCheckNpReachability, sceNpUnregisterNpReachabilityStateCallback, sceNpGetUserIdByAccountId]);
     reg!(r, "libSceNpAuth", [sceNpAuthAbortRequest]);
     reg!(r, "libSceNet", [sceNetResolverAbort, sceNetResolverGetError, sceNetGetSockInfo, sceNetGetpeername]);
@@ -499,7 +503,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceVoice", [sceVoiceGetResourceInfo, sceVoiceSetThreadsParams]);
     reg!(r, "libSceSharePlay", [sceSharePlayInitialize, sceSharePlayTerminate, sceSharePlayGetCurrentConnectionInfoA]);
     r.func_nid("libSceSharePlay", "FzQS6DREDfk", "FzQS6DREDfk (unnamed: a flag)", ds_share_play_set_flag as *const () as u64);
-    reg!(r, "libSceErrorDialog", [sceErrorDialogInitialize, sceErrorDialogOpen, sceErrorDialogUpdateStatus, sceErrorDialogTerminate]);
+    reg!(r, "libSceErrorDialog", [sceErrorDialogInitialize, sceErrorDialogOpen, sceErrorDialogUpdateStatus, sceErrorDialogTerminate, sceErrorDialogClose]);
     reg!(r, "libScePsml_mfsr2", [scePsmlMfsr2Init, scePsmlMfsr2CreateContext]);
     reg!(r, "libSceNpWebApi2", [
         sceNpWebApi2PushEventUnregisterCallback, sceNpWebApi2PushEventStartPushContextCallback, sceNpWebApi2PushEventRegisterPushContextCallback,
