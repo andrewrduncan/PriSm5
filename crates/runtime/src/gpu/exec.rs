@@ -28423,7 +28423,13 @@ impl Exec {
                 }
                 let fam = super::images::Images::depth_family(k.format);
                 if fam.is_empty() {
-                    let Some(old) = super::images::color_to_merge(&k) else { continue };
+                    let Some(old) = super::images::color_to_merge(&k) else {
+                        self.first_whole_array(t, &k);
+                        if self.stopped {
+                            return;
+                        }
+                        continue;
+                    };
                     self.end_rendering();
                     self.flush_for("array merge");
                     if self.stopped {
@@ -28444,6 +28450,26 @@ impl Exec {
                     self.report(format!("images: growing depth image {:#x}: {e}", k.base));
                 }
             }
+        }
+    }
+
+    /// The first use of an array as a whole, of which the GPU wrote some layers through a smaller
+    /// view: its image made with them (`Images::color_before_whole`, `tune whole_arrays`).
+    fn first_whole_array(&mut self, t: &super::desc::Tsharp, k: &super::images::ImageKey) {
+        if !super::tune::whole_arrays() {
+            return;
+        }
+        let Some(old) = super::images::color_before_whole(k) else { return };
+        if !super::images::with(|im| im.first_whole_possible(t, &old)) {
+            return;
+        }
+        self.end_rendering();
+        self.flush_for("array merge");
+        if self.stopped {
+            return;
+        }
+        if let Err(e) = super::images::with(|im| im.first_whole(t, old, super::FRAMES.load(Ordering::Relaxed))) {
+            self.report(format!("images: the whole array {:#x}: {e}", k.base));
         }
     }
 
@@ -37641,6 +37667,7 @@ pub fn status() -> String {
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
         }
         + &format!("    views of depth planes given the surface's contents before their first store: {}\n", super::images::FIRST_FEEDS.load(Ordering::Relaxed))
+        + &format!("    arrays whose first use as a whole found the layers drawn before: {}\n", super::images::ARRAYS_FIRST_WHOLE.load(Ordering::Relaxed))
         + &format!("    written buffers without a memory address, bound empty: {}\n", NO_ADDRESS.load(Ordering::Relaxed))
         + &format!("    written buffers left at zeros after raced imports and a refused home: {}\n", RACED_ZEROS.load(Ordering::Relaxed))
         + &format!(

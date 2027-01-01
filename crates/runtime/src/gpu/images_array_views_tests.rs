@@ -45,6 +45,44 @@ fn compatible_color_arrays_merge_across_view_formats() {
     }
 }
 
+#[test]
+fn the_first_use_of_a_whole_array_names_the_layers_drawn_before() {
+    fn add(im: &mut Images, key: ImageKey, written: bool) {
+        let mut layout = Tsharp::decode(&[0; 8]);
+        (layout.base, layout.width, layout.height, layout.depth, layout.ty, layout.sw_mode) =
+            (key.base, key.width, key.height, key.layers, 13, 27);
+        im.map.insert(key, Image { image: Default::default(), key, views: HashMap::default(), gpu_written: written,
+            source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+            write_gen: 1, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+            mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: Some(layout), overwritten: false,
+            writer: 0, mem: test_memory(), bytes: 0, used: UseStamp::new(1) });
+        im.by_base.entry(key.base).or_default().push(key);
+    }
+    let drawn = array_key(hal::Format::R8_UNORM, 2);
+    let whole = array_key(hal::Format::R8_SRGB, 10);
+    let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+    assert_eq!(im.color_before_whole(&whole), None, "nothing drawn there");
+    add(&mut im, drawn, true);
+    assert_eq!(im.color_to_merge(&whole), None, "the whole array has no image yet");
+    assert_eq!(im.color_before_whole(&whole), Some(drawn));
+    assert_eq!(im.color_before_whole(&ImageKey { layers: 2, ..whole }), None, "the image there shows all of it");
+    assert_eq!(im.color_before_whole(&ImageKey { layers: 1, ..whole }), None, "one layer is no array");
+    assert_eq!(im.color_before_whole(&ImageKey { width: 64, ..whole }), None, "another size");
+    assert_eq!(im.color_before_whole(&ImageKey { levels: 2, ..whole }), None, "other levels");
+    assert_eq!(im.color_before_whole(&ImageKey { ty3d: true, ..whole }), None, "a volume's slices are not layers");
+    assert_eq!(im.color_before_whole(&ImageKey { format: hal::Format::R16_UNORM, ..whole }), None, "another texel size");
+    let most = array_key(hal::Format::R8_UNORM, 4);
+    add(&mut im, most, true);
+    assert_eq!(im.color_before_whole(&whole), Some(most), "the one with the most layers");
+    im.map.get_mut(&most).unwrap().overwritten = true;
+    assert_eq!(im.color_before_whole(&whole), Some(drawn), "memory has newer bytes than that one");
+    im.map.get_mut(&drawn).unwrap().gpu_written = false;
+    assert_eq!(im.color_before_whole(&whole), None, "an upload alone is in memory too");
+    im.map.get_mut(&drawn).unwrap().gpu_written = true;
+    add(&mut im, array_key(hal::Format::R8_UNORM, 10), false);
+    assert_eq!(im.color_before_whole(&whole), None, "the whole array has an image: `color_to_merge`'s");
+}
+
 #[cfg(gpu_vulkan)]
 fn draw_shader(vertex: bool, value: f32) -> Vec<u32> {
     use rspirv::{binary::Assemble, dr::{Builder, Operand}, spirv::*};
@@ -111,8 +149,27 @@ fn drawn_unorm_layers_survive_a_larger_srgb_view() {
     array_view_card(128, 1, 0x0500_0000, true);
 }
 
+/// The whole array's image made with the drawn layers, before anything read it.
+#[cfg(gpu_vulkan)]
+#[test]
+#[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+fn the_first_reader_of_a_whole_array_finds_the_layers_drawn_before() {
+    crate::hle::kernel::time::init();
+    super::super::vk::init().unwrap();
+    crate::mem::reserve_guest_range().unwrap();
+    array_view_card_at(1, 128, 0x0600_0000, false, true);
+    array_view_card_at(128, 1, 0x0700_0000, true, true);
+}
+
 #[cfg(gpu_vulkan)]
 fn array_view_card(from: u16, to: u16, offset: u64, grow: bool) {
+    array_view_card_at(from, to, offset, grow, false)
+}
+
+/// `first`: the larger view's first use makes its image with the drawn layers
+/// (`Images::first_whole`); else they join an image there already.
+#[cfg(gpu_vulkan)]
+fn array_view_card_at(from: u16, to: u16, offset: u64, grow: bool, first: bool) {
     use ash::vk;
     let mut small = Tsharp::decode(&[0; 8]);
     (small.base, small.format, small.ty, small.width, small.height, small.depth, small.sw_mode, small.dst_sel) =
@@ -178,10 +235,21 @@ fn array_view_card(from: u16, to: u16, offset: u64, grow: bool) {
         assert!(originals.iter().all(|v| v.iter().all(|&x| x != 0)));
         assert_ne!(originals[0], originals[1], "the two draws write different values");
         if grow { assert!(im.map[&key].layout.is_some(), "array growth must retain known tiling"); }
-        let (_, larger_image) = im.view_as(&large, false, 1, Some(hal::ViewDim::D2Array)).unwrap();
-        let old = im.color_to_merge(&bigger).expect("the drawn compatible array must join the sampled array");
-        assert_eq!(old, key);
-        im.merge_layers(old, bigger).unwrap();
+        let larger_image = if first {
+            assert_eq!(im.color_to_merge(&bigger), None);
+            let old = im.color_before_whole(&bigger).expect("the drawn compatible array");
+            assert_eq!(old, key);
+            assert!(im.first_whole_possible(&large, &old));
+            assert!(!im.first_whole_possible(&Tsharp { sw_mode: 9, ..large }, &old), "another tiling");
+            im.first_whole(&large, old, 1).unwrap();
+            im.map[&bigger].image
+        } else {
+            let (_, larger_image) = im.view_as(&large, false, 1, Some(hal::ViewDim::D2Array)).unwrap();
+            let old = im.color_to_merge(&bigger).expect("the drawn compatible array must join the sampled array");
+            assert_eq!(old, key);
+            im.merge_layers(old, bigger).unwrap();
+            larger_image
+        };
         assert_eq!(im.view_as(&large, false, 2, Some(hal::ViewDim::D2Array)).unwrap().1, larger_image);
         for layer in 0..10 {
             let (resolved, bytes) = im.snapshot_layer(&large, layer).unwrap();
