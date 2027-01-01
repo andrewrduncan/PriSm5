@@ -182,14 +182,14 @@ impl App {
             }
             Screen::Shaders => self.shaders_page(ctx),
             Screen::SteamConfirm => self.steam_confirm_page(),
-            Screen::ConvertAsk | Screen::Converted | Screen::DeleteConfirm => self.convert_page(),
+            Screen::ConvertAsk => self.convert_page(),
             Screen::Updates | Screen::UpdateNotice | Screen::UpdateNotes => self.update_page(),
             Screen::DlssConfirm | Screen::CacheFolder | Screen::CacheConfirm | Screen::CacheMissing | Screen::PrismUninstall | Screen::PrismUninstalled => self.windows_page(),
             _ => Page::default(),
         }
     }
 
-    fn sel_title(&self) -> String {
+    pub(crate) fn sel_title(&self) -> String {
         self.games.get(self.sel).map(|g| g.e.title.clone()).unwrap_or_default()
     }
 
@@ -197,7 +197,7 @@ impl App {
 
     fn options_page(&mut self, ctx: &egui::Context) -> Page {
         let Some(g) = self.games.get(self.sel) else { return Page::default() };
-        let (title, problem, owned, addons, convertible, has_id, path) = (g.e.title.clone(), g.e.problem.clone(), g.owned, g.addons, g.e.convertible(), !g.e.id.is_empty(), g.e.path.clone());
+        let (title, problem, owned, addons, has_id, path) = (g.e.title.clone(), g.e.problem.clone(), g.owned, g.addons, !g.e.id.is_empty(), g.e.path.clone());
         let checked = if problem.is_none() { self.check_of_sel(ctx) } else { None };
         let ok = checked.as_ref().is_some_and(|c| c.ok());
         let note = match (&problem, &checked) {
@@ -221,8 +221,16 @@ impl App {
         };
         rows.push(Row::action("shaders", "Prepare shaders").value(prep).enabled(ok));
         rows.push(Row::action("saves", "Saves").enabled(has_id));
-        if convertible && problem.is_none() {
-            rows.push(Row::action("convert", "Convert to .zar"));
+        // (Greyed out once there is nothing left to convert; a .zar game with add-ons still packages
+        // or folders converts only those.)
+        let (game_left, addons_left) = (self.game_convertible(), !self.convertible_addons().is_empty());
+        let optimize = match (game_left, addons_left) {
+            (true, _) => "Convert to .zar",
+            (false, true) => "Add-ons to .zar",
+            (false, false) => "Already .zar",
+        };
+        if has_id || game_left {
+            rows.push(Row::action("convert", "Optimize").value(optimize).enabled(game_left || addons_left));
         }
         rows.push(Row::toggle("owned", "I own this game", owned).enabled(has_id));
         rows.push(Row::toggle("addons", "I own its add-on content (DLC, Deluxe Edition)", addons).enabled(has_id && owned));
@@ -832,17 +840,8 @@ impl App {
                 let d = sv::import_dir(&self.paths);
                 self.open(&d);
             }
-            "convert" => self.go(Screen::ConvertAsk),
+            "convert" => self.open_optimize(),
             "convert-go" => self.start_convert(ctx),
-            "convert-keep" => {
-                self.conversion = None;
-                self.screen = Screen::Home;
-            }
-            "convert-delete" => self.go(Screen::DeleteConfirm),
-            "delete-yes" => {
-                self.screen = Screen::Home;
-                self.delete_original(ctx);
-            }
             "saves-folder" => {
                 if let Some(d) = self.pick_folder("Where to keep your games' saves", self.paths.chosen_saves().as_ref()) {
                     if let Some(g) = self.cfg.readonly_holding(&d).or_else(|| self.cfg.readonly_holding(&d.join("saves"))) {
@@ -997,6 +996,9 @@ impl App {
     }
 
     fn toggle(&mut self, id: &str, on: bool, ctx: &egui::Context) {
+        if self.optimize_toggle(id, on) {
+            return;
+        }
         match id {
             "owned" => self.set_owned(on),
             "addons" => self.set_addons(on),
@@ -1050,10 +1052,6 @@ impl App {
                 Screen::RestoreConfirm => Screen::Saves,
                 Screen::UninstallConfirm => Screen::Install,
                 Screen::Settings if self.cfg.no_games_folder() => return,
-                Screen::Converted | Screen::DeleteConfirm => {
-                    self.conversion = None;
-                    Screen::Home
-                }
                 _ => Screen::Home,
             },
         };
@@ -1061,20 +1059,6 @@ impl App {
         let from = self.screen;
         self.go(to);
         self.return_row = Some(from);
-    }
-
-    fn convert_page(&self) -> Page {
-        let rows = match self.screen {
-            Screen::ConvertAsk => vec![Row::action("convert-go", "Convert"), Row::action("back", "Cancel")],
-            Screen::Converted => vec![Row::action("convert-keep", "Keep the original"), Row::action("convert-delete", "Delete the original")],
-            _ => vec![Row::action("back", "Cancel"), Row::action("delete-yes", "Delete it")],
-        };
-        let title = match self.screen {
-            Screen::ConvertAsk => format!("Convert {} to .zar", self.sel_title()),
-            Screen::Converted => format!("{} is converted", self.conversion.as_ref().map(|c| c.title.clone()).unwrap_or_default()),
-            _ => "Delete the original?".to_string(),
-        };
-        Page { title, note: Some(self.convert_note()), rows }
     }
 }
 

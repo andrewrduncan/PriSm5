@@ -32,13 +32,19 @@ Triangle (or Tab) on a game opens its options. The note at the top shows the res
 - **Add to Steam** / **Remove from Steam**: see [Steam](#steam).
 - **Prepare shaders**: compiles the game's shaders ahead, so they don't stutter the first time they are needed. It runs in the background with its progress shown and can be stopped and resumed. The page offers the number of compiler threads, a level tour where the game supports one, and **Prepare automatically after an update**.
 - **Saves**: the game's saves and their backups. Restore a backup (after a confirmation), import saves from another folder, and open the saves, backups or PS5 saves folders.
-- **Convert to .zar** (folders and packages): see below.
+- **Optimize**: converts the game and its add-ons to `.zar`; see below. Greyed out (**Already .zar**) once there is nothing left to convert.
 - **I own this game** and **I own its add-on content**.
 - **Add-ons found**: the game's add-on packages in the add-ons folders (see [Add-ons](#add-ons-dlc)), each with its name, label and size. A package that cannot be read is listed with the reason.
 
-### Convert to .zar
+### Optimize
 
-**Convert to .zar** makes `<name>.zar` beside the game, one file that PriSm5 reads in place, faster than a package. The new archive is checked byte for byte against the original before it gets its name. While it runs you see its progress; Circle or **Stop** stops it, and nothing of it is kept. When it is done, PriSm5 asks whether to keep the original or delete it (asked once more before anything is deleted). The new `.zar` appears in the list in the game's place and keeps its saves (a game's saves folder is its file name without `.zar` or `.pkg`).
+**Optimize** converts to `.zar` archives: one file each, beside the original, that PriSm5 reads in place, faster than a package. The page has three switches:
+
+- **Main game**: the game's folder or `.pkg` package (off and greyed out when the game is a `.zar` already).
+- **Include add-ons**: the game's add-ons that are still packages or folders (see [Add-ons](#add-ons-dlc)). Each add-on's `.zar` stays in its add-ons folder; the game finds it by its contents, whatever its name.
+- **Remove originals** (off by default): an original is deleted only after its `.zar` is made and confirmed identical to it byte for byte, and checked once more just before the deletion. If a conversion fails or is stopped, its original is kept. Off, the originals stay beside the archives.
+
+Each one is converted in turn, with its progress; Circle or **Stop** stops the one under way and the rest, and its unfinished archive is removed (its original is untouched). One that cannot be converted is said at the end and the others go on. The end says what was done. The game's new `.zar` appears in the list in its place and keeps its saves (a game's saves folder is its file name without `.zar` or `.pkg`). The same conversion is available from the command line: `prism5-os --convert <game>`.
 
 Converting needs free space beside the game. A package's archive can be larger than the package: a package stores repeated and empty blocks once, while the archive holds every file whole, compressed again. Quitting PriSm5 during a conversion stops it and removes the unfinished archive.
 

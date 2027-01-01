@@ -1,5 +1,5 @@
 //! The home screen: the games as a row of tiles over the chosen game's own background, its title,
-//! Play and its options (Convert to .zar among them, for a folder or `.pkg` game); Settings; the
+//! Play and its options (Optimize among them: the game and its add-ons converted to `.zar`, `optimize`); Settings; the
 //! screen shown while a game runs. Drawn at any size from a 1920x1080 layout (`s`: the window's
 //! height over 1080).
 
@@ -7,14 +7,14 @@ use dsconfig::theme;
 use crate::config::Config;
 use crate::library::{self, Entry};
 use crate::pad::{self, Action};
-use dsconfig::convert::Phase;
+
 use dsconfig::owned::Owned;
 use dsconfig::paths::Paths;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -77,10 +77,6 @@ pub enum Screen {
     ConvertAsk,
     /// A conversion under way: its progress; Back stops it.
     Converting,
-    /// A conversion done: keep the original or delete it.
-    Converted,
-    /// "Delete the original?" once more, Cancel first.
-    DeleteConfirm,
     /// Windows (`windows_ui`): NVIDIA's license before the DLSS file's download.
     DlssConfirm,
     /// Windows: the shader cache folder, its move asked about, the move under way (its progress;
@@ -183,26 +179,6 @@ pub(crate) struct Running {
     began: std::time::Instant,
 }
 
-/// A game being converted into a `.zar` (`dsconfig::convert`) on a thread of its own, or one
-/// converted whose original the player has not decided about yet.
-pub(crate) struct Conversion {
-    pub(crate) title: String,
-    /// The game's file name in the games folder (its place among the recent ones).
-    file: String,
-    /// What the games folder lists: the package, or the game's folder.
-    entry: PathBuf,
-    /// The `.zar` made beside it.
-    out: PathBuf,
-    progress: Arc<Mutex<(Phase, u64, u64)>>,
-    stop: Arc<AtomicBool>,
-    /// The outcome, with the game's files that were converted (what Delete removes).
-    result: Arc<Mutex<Option<std::io::Result<PathBuf>>>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    /// Done: the converted files (the package, or the application folder).
-    source: Option<PathBuf>,
-    deleting: bool,
-}
-
 /// `--shot`: the window written to a PNG once the games are read and `after` has passed.
 pub struct Shot {
     pub file: PathBuf,
@@ -251,12 +227,14 @@ pub struct App {
     first: usize,
     /// A later start asked this one to come to the front (`single`).
     front: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) conversion: Option<Conversion>,
+    pub(crate) conversion: Option<crate::optimize::Conversion>,
+    /// What the Optimize page has chosen.
+    pub(crate) opt: crate::optimize::Choice,
     /// The window had the focus since it last came forward: from then on the controller counts
     /// only while it has it. (Before, it counts anyway: some sessions never tell.)
     focused: bool,
     /// The game to choose once the games folder is read again (a `.zar` just made).
-    want: Option<String>,
+    pub(crate) want: Option<String>,
     /// The games' full checks (Install and Prepare shaders need the checked game).
     pub(crate) checks: crate::jobs::Checks,
     /// Where installs go, and the game program they bundle.
@@ -338,6 +316,7 @@ impl App {
             scanned: None,
             front: Default::default(),
             conversion: None,
+            opt: Default::default(),
             focused: false,
             want: None,
             checks: Default::default(),
@@ -553,137 +532,6 @@ impl App {
         come_forward(ctx);
     }
 
-    /// The note shown with the conversion's screens.
-    pub(crate) fn convert_note(&self) -> String {
-        let fname = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match (self.screen, self.conversion.as_ref(), self.games.get(self.sel)) {
-            (Screen::ConvertAsk, _, Some(g)) => {
-                let out = dsconfig::convert::zar_beside(&g.e.path);
-                let what = if g.e.path.is_dir() { "this game's folder" } else { "this .pkg package" };
-                let free = setup_core::install::free_space(&out).map(|f| format!(" Free on that drive: {}.", setup_core::gb(f))).unwrap_or_default();
-                format!(
-                    "Makes {} beside it from {what}: one file that PriSm5 reads in place, and faster than a package. It is checked byte for byte against the original, which is kept until you choose. A package's archive can be larger than the package itself.{free}",
-                    fname(&out)
-                )
-            }
-            (Screen::Converted, Some(c), _) => format!("{} is ready and was checked byte for byte against the original. Keep the original, or delete it to free its space?", fname(&c.out)),
-            (Screen::DeleteConfirm, Some(c), _) => format!("Delete {}? PriSm5 checks it against {} again before deleting. This cannot be undone.", c.source.as_ref().unwrap_or(&c.entry).display(), fname(&c.out)),
-            _ => String::new(),
-        }
-    }
-
-    /// Converts the chosen game into a `.zar` beside it, on a thread of its own.
-    pub(crate) fn start_convert(&mut self, ctx: &egui::Context) {
-        if self.prepared_now() {
-            self.toast("This game's shaders are being prepared from this copy. Stop that first (the game's options, Prepare shaders).");
-            return;
-        }
-        let Some(g) = self.games.get(self.sel) else { return };
-        let entry = g.e.path.clone();
-        let out = dsconfig::convert::zar_beside(&entry);
-        let progress = Arc::new(Mutex::new((Phase::Writing, 0u64, 0u64)));
-        let stop = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let (p2, s2, r2, e2, o2, c2) = (progress.clone(), stop.clone(), result.clone(), entry.clone(), out.clone(), ctx.clone());
-        let thread = std::thread::spawn(move || {
-            let r = library::source(&e2).and_then(|src| {
-                dsconfig::convert::convert(&src, &o2, dsconfig::convert::default_threads(), &|phase, done, total| {
-                    *p2.lock().unwrap() = (phase, done, total);
-                    c2.request_repaint_after(Duration::from_millis(100));
-                    !s2.load(Ordering::Relaxed)
-                })
-                .map(|_| src.path().to_path_buf())
-            });
-            *r2.lock().unwrap() = Some(r);
-            c2.request_repaint();
-        });
-        self.conversion = Some(Conversion { title: g.e.title.clone(), file: g.e.file.clone(), entry, out, progress, stop, result, thread: Some(thread), source: None, deleting: false });
-        self.screen = Screen::Converting;
-    }
-
-    /// A conversion's end: done (the new `.zar` listed and chosen; the player asked about the
-    /// original), stopped or failed (said, back home).
-    fn poll_conversion(&mut self, ctx: &egui::Context) {
-        let Some(c) = self.conversion.as_mut() else { return };
-        if c.source.is_some() && !c.deleting {
-            return;
-        }
-        let Some(r) = c.result.lock().unwrap().take() else { return };
-        if let Some(t) = c.thread.take() {
-            let _ = t.join();
-        }
-        if c.deleting {
-            let c = self.conversion.take().unwrap();
-            self.screen = Screen::Home;
-            match r {
-                Ok(_) => self.toast(format!("The original of {} was deleted; its .zar stays.", c.title)),
-                Err(e) => self.toast(format!("The original of {} could not be deleted: {e}", c.title)),
-            }
-            self.want = c.out.file_name().map(|n| n.to_string_lossy().into_owned());
-            self.rescan(ctx);
-            return;
-        }
-        match r {
-            Ok(source) => {
-                c.source = Some(source);
-                let new_file = c.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let old_file = c.file.clone();
-                self.cfg.renamed(&old_file, &new_file);
-                self.save_cfg();
-                self.screen = Screen::Converted;
-                self.row = 0;
-                self.want = Some(new_file);
-                self.rescan(ctx);
-            }
-            Err(e) => {
-                let title = c.title.clone();
-                self.conversion = None;
-                self.screen = Screen::Home;
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    self.toast(format!("The conversion of {title} was stopped; nothing of it was kept."));
-                } else {
-                    self.toast(format!("{title} could not be converted: {e}. Nothing of it was kept."));
-                }
-            }
-        }
-    }
-
-    /// Deletes the converted original (the package, or the application folder, and the folder
-    /// the games folder listed when nothing else is left in it).
-    pub(crate) fn delete_original(&mut self, ctx: &egui::Context) {
-        let Some(mut c) = self.conversion.take() else { return };
-        if self.prepare.as_ref().is_some_and(|p| p.game == c.entry) {
-            self.toast(format!("The original of {} was kept: its shaders are being prepared from it.", c.title));
-            return;
-        }
-        let Some(src) = c.source.clone() else { return };
-        let (entry, out, progress, stop, result, wake) = (c.entry.clone(), c.out.clone(), c.progress.clone(), c.stop.clone(), c.result.clone(), ctx.clone());
-        *progress.lock().unwrap() = (Phase::Verifying, 0, 0);
-        stop.store(false, Ordering::Relaxed);
-        c.deleting = true;
-        c.thread = Some(std::thread::spawn(move || {
-            let r = dsconfig::convert::delete_verified_original(&src, &out, &|done, total| {
-                *progress.lock().unwrap() = (Phase::Verifying, done, total);
-                wake.request_repaint_after(Duration::from_millis(100));
-                !stop.load(Ordering::Relaxed)
-            }).map(|()| {
-                if entry != src && entry.is_dir() && std::fs::read_dir(&entry).is_ok_and(|mut d| d.next().is_none()) {
-                    let _ = std::fs::remove_dir(&entry);
-                }
-                src
-            });
-            *result.lock().unwrap() = Some(r);
-            wake.request_repaint();
-        }));
-        self.conversion = Some(c);
-        self.screen = Screen::Converting;
-    }
-
-    /// Whether the chosen game's shaders are being prepared now, from the copy chosen.
-    fn prepared_now(&self) -> bool {
-        self.prepare.as_ref().is_some_and(|p| self.games.get(self.sel).is_some_and(|g| g.e.path == p.game))
-    }
-
     pub(crate) fn set_owned(&mut self, on: bool) {
         let Some(g) = self.games.get(self.sel) else { return };
         if g.e.id.is_empty() {
@@ -863,10 +711,7 @@ impl eframe::App for App {
             pr.job.stop(&pr.paths);
         }
         if let Some(c) = self.conversion.as_mut() {
-            c.stop.store(true, Ordering::Relaxed);
-            if let Some(t) = c.thread.take() {
-                let _ = t.join();
-            }
+            c.stop_and_wait();
         }
         self.steam_exit();
         self.windows_exit();
@@ -1227,19 +1072,6 @@ impl App {
             if ui.interact(more, egui::Id::unique("more"), Sense::click()).clicked() {
                 self.go(Screen::Options);
             }
-        }
-    }
-
-    /// The conversion's progress: its phase, a bar, the bytes done, Stop.
-    fn draw_converting(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32) {
-        let Some(c) = &self.conversion else { return };
-        let (phase, done, total) = *c.progress.lock().unwrap();
-        let stopping = c.stop.load(Ordering::Relaxed);
-        let name = c.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let what = if stopping { "Stopping…".to_string() } else { format!("{} ({name})…", phase.text()) };
-        let title = if c.deleting { format!("Checking {} before deletion", c.title) } else { format!("Converting {}", c.title) };
-        if progress_card(ui, p, r, s, &title, &what, done, total, "Stop", stopping) {
-            c.stop.store(true, Ordering::Relaxed);
         }
     }
 

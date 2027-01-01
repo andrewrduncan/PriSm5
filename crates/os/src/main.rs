@@ -29,6 +29,7 @@ mod jobs;
 mod launch;
 mod library;
 mod menu;
+mod optimize;
 mod pad;
 mod pages;
 mod single;
