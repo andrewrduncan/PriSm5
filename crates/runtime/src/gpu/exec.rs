@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
+mod map_runs;
 pub(crate) mod fastpipe;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, EQUAL_SHIFT, start_vs_list, toggle_skip_vs};
 
@@ -2052,9 +2053,9 @@ static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(super) fn whole_runs_line() -> String {
     let v = WHOLE_RUNS.each_ref().map(|c| c.load(Ordering::Relaxed));
     if v == [0; 5] {
-        return String::new();
+        return map_runs::line();
     }
-    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4])
+    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &map_runs::line()
 }
 
 /// What the guest's mappings are told apart by: any change of them advances it.
@@ -3223,10 +3224,25 @@ fn pointers_reach_over_seams() {
 /// Returns [start, end) and the number of mappings.
 #[track_caller]
 fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
-    use crate::mem::VmaKind;
+    let mode = super::tune::map_run_memo();
+    let view_before = if mode != 0 { crate::mem::VIEW_GEN.load(Ordering::Acquire) } else { 0 };
+    let asked = (lo, hi);
     // (The mixed range's view windows and private memory apart.)
     let (lo, hi) = crate::mem::same_backing(addr, lo, hi);
     let st = crate::mem::mapping_read();
+    let generations = if mode != 0 { maps_generation() } else { (0, 0) };
+    let answer = mapping_run_walk(&st, addr, lo, hi);
+    let stable = mode != 0 && generations.1 == view_before && generations == maps_generation();
+    drop(st);
+    if mode != 0 {
+        map_runs::observe(addr, asked, (lo, hi), generations, stable, answer, mode);
+    }
+    answer
+}
+
+/// The unchanged traversal. The optional census never supplies its returned answer.
+fn mapping_run_walk(st: &crate::mem::MappingRead, addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
+    use crate::mem::VmaKind;
     let v = st.find(addr)?;
     if v.kind == VmaKind::Reserved {
         return None;

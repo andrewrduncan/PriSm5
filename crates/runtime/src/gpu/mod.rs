@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 353] = [
+    static ALL: [Tunable; 354] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -411,6 +411,7 @@ pub mod tune {
         Tunable { name: "two_stencils", env: "DS_TWO_STENCILS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_memo", env: "DS_TABLE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "depth_looks", env: "DS_DEPTH_LOOKS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "map_run_memo", env: "DS_MAP_RUN_MEMO", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1978,6 +1979,15 @@ pub mod tune {
     const FIRST_FEEDS: usize = 348;
     const WHOLE_ARRAYS: usize = 349;
     const TWO_STENCILS: usize = 350;
+    const MAP_RUN_MEMO: usize = 353;
+
+    /// Mapping-run memo admission census ONLY: always returns the original walk. 1 counts
+    /// exact would-be hits and compares every one; 2 also records the first 200,000 requests.
+    /// No memo acceleration is enabled by this switch. Off by default, live.
+    #[inline]
+    pub fn map_run_memo() -> u64 {
+        get(MAP_RUN_MEMO)
+    }
 
     /// The first use of an array as a whole finds the layers the GPU wrote through a smaller view
     /// (`Images::first_whole`). 0: they join at the second use, and the first reads guest memory's
@@ -2465,6 +2475,9 @@ pub mod tune {
         assert_eq!(ALL[FIRST_FEEDS].name, "first_feeds");
         assert_eq!(ALL[WHOLE_ARRAYS].name, "whole_arrays");
         assert_eq!(ALL[TWO_STENCILS].name, "two_stencils");
+        assert_eq!(ALL[MAP_RUN_MEMO].name, "map_run_memo");
+        assert_eq!(ALL[351].name, "table_memo");
+        assert_eq!(ALL[352].name, "depth_looks");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
