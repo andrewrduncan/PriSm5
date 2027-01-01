@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 358] = [
+    static ALL: [Tunable; 359] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -416,6 +416,7 @@ pub mod tune {
         Tunable { name: "sync_census", env: "DS_SYNC_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stock_holds", env: "DS_STOCK_HOLDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "borrow_places", env: "DS_BORROW_PLACES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "buffer_recipe", env: "DS_BUFFER_RECIPE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2059,6 +2060,12 @@ pub mod tune {
     }
 
     const BORROW_PLACES: usize = 357;
+    const BUFFER_RECIPE: usize = 358;
+
+    /// Binding recipe and actual output value census only. No returned/cached binding.
+    #[inline]
+    pub fn buffer_recipe() -> bool { get(BUFFER_RECIPE) != 0 }
+
 
     /// A large block the title reserves past the mirror's span borrows places of the span
     /// (`borrowed::made_for`). 0: it has none, what the card writes there goes to guest memory.
@@ -2528,6 +2535,8 @@ pub mod tune {
         assert_eq!(ALL[351].name, "table_memo");
         assert_eq!(ALL[352].name, "depth_looks");
         assert_eq!(ALL[BORROW_PLACES].name, "borrow_places");
+        assert_eq!(ALL[BUFFER_RECIPE].name, "buffer_recipe");
+        assert_eq!(ALL[BUFFER_RECIPE].default, 0);
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

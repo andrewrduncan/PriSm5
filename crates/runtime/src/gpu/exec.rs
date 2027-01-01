@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub mod draw;
 mod map_runs;
 mod texture_facts;
+mod buffer_recipe;
 mod sync_census;
 pub(crate) mod fastpipe;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, EQUAL_SHIFT, start_vs_list, toggle_skip_vs};
@@ -2055,9 +2056,9 @@ static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(super) fn whole_runs_line() -> String {
     let v = WHOLE_RUNS.each_ref().map(|c| c.load(Ordering::Relaxed));
     if v == [0; 5] {
-        return map_runs::line() + &texture_facts::line() + &sync_census::line();
+        return map_runs::line() + &texture_facts::line() + &sync_census::line() + &buffer_recipe::line();
     }
-    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &map_runs::line() + &texture_facts::line() + &sync_census::line()
+    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &map_runs::line() + &texture_facts::line() + &sync_census::line() + &buffer_recipe::line()
 }
 
 /// What the guest's mappings are told apart by: any change of them advances it.
@@ -33453,6 +33454,7 @@ impl Exec {
         #[cfg(gpu_metal)] mut draw_images: Option<&mut draw::DrawImageCache>,
     ) -> Result<Bound, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BindStage);
+        let mut recipe_census = super::tune::buffer_recipe().then(buffer_recipe::Collector::new);
         if replay_census_on() {
             replay_census(p, self.deferred);
         }
@@ -33574,6 +33576,7 @@ impl Exec {
                     // 2: in the mirror at guest offsets, its device address in
                     // the resource's address entry, `Spec::pt_linear`).
                     BindingKind::Address(i) if i < 64 && gpu_res & (1u64 << i) != 0 => {
+                        if let Some(c) = &mut recipe_census { c.gpu_address(); }
                         // (Without addresses the program takes its V# from this draw-time snapshot,
                         // `rdna::translate::mem::paging::rt_vsharp`: on Metal, and for a buffer
                         // past a hole in the guest's mappings, `holes`.)
@@ -33639,6 +33642,23 @@ impl Exec {
                             Resolved::Global(a, n) => (*a, *n, 0, u32::MAX),
                             _ => return Err("binding/resource mismatch".into()),
                         };
+                        // Counter copies the actual derivation; no remembered fact supplies it.
+                        let recipe = recipe_census.as_ref().map(|_| {
+                            let res = &found.tr.plan.resources[i];
+                            buffer_recipe::Recipe {
+                                binding: b.binding, kind: b.kind,
+                                input: match *res_i {
+                                    Resolved::Buffer(v) => buffer_recipe::Input::Descriptor(v),
+                                    Resolved::Global(a, n) => buffer_recipe::Input::Global(a, n),
+                                    _ => unreachable!(), // The original match above already rejected it.
+                                },
+                                base, bytes: size, stride, limit,
+                                res_word_at: res_info + RES_INFO_DWORDS as usize * i,
+                                addr_word_at: addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize,
+                                flags: res.read as u8 | (res.written as u8) << 1 | (res.atomic as u8) << 2 | (res.runtime as u8) << 3
+                                    | ((!std::ptr::eq(res_i, &found.resources[i])) as u8) << 4,
+                            }
+                        });
                         let sized_by = size.is_some();
                         let mut size = match size {
                             Some(n) => n,
@@ -34301,6 +34321,15 @@ impl Exec {
                         } else {
                             bound.bufs.push((b.binding, info));
                         }
+                        if let (Some(c), Some(recipe)) = (&mut recipe_census, recipe) {
+                            let ai = recipe.addr_word_at;
+                            c.push(buffer_recipe::Fact { recipe, output: buffer_recipe::Output {
+                                buffer: info.buffer, offset: info.offset, range: info.range, bias, bound_size, placement,
+                                res_words: p.sgpr_data[ri..ri + 4].try_into().unwrap(),
+                                address_words: matches!(b.kind, BindingKind::Address(_)).then(|| p.sgpr_data[ai..ai + 3].try_into().unwrap()),
+                                mark_word: has_marks.then(|| p.sgpr_data[ai + 3]),
+                            }});
+                        }
                         BindClock::mark(&mut clk, 9);
                         BindClock::count_buffer(&mut clk);
                     }
@@ -34324,6 +34353,7 @@ impl Exec {
                 }
             }
         }
+        if let Some(c) = recipe_census { c.finish(&p.found, only); }
         if only.is_some() {
             self.bind_items = items;
             return Ok(bound);
