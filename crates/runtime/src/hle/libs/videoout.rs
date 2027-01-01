@@ -28,18 +28,28 @@ pub const ERR_FLIP_QUEUE_FULL: i32 = 0x8029_0012u32 as i32;
 
 /// The output's resolution as the title is told it (1 = 1080p, 2 = 2160p), at 59.94 Hz: 2160p,
 /// whatever the screen is; the window scales the picture to it, as a console's output does.
-/// `DS_OUTPUT_LINES=1080` is the way back to 1080p (the answer until 31 December 2026).
+/// `DS_OUTPUT_LINES=1080` is the way back to 1080p (the answer until 31 December 2026), for a title
+/// that has the output's resolution told at all (`attribute3` of param.json, bit 2): to the others
+/// a console says 2160p whatever the screen is. (KytyPS5's reading, not measured on a console; GTA
+/// VI, which fills a quarter of the screen when told 1080p, doesn't have the bit.)
 /// A title told of a 1080p SDR output may make 1920x1080 display buffers and still lay its first
 /// screens out for 3840x2160: they filled a quarter of the screen.
 fn output_resolution() -> u32 {
     static R: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *R.get_or_init(|| resolution_for(std::env::var("DS_OUTPUT_LINES").ok().as_deref()))
+    *R.get_or_init(|| {
+        let (lines, attribute3) = (std::env::var("DS_OUTPUT_LINES").ok(), super::app::param_json().get("attribute3").and_then(|v| v.as_i64()));
+        let r = resolution_for(lines.as_deref(), attribute3);
+        if lines.is_some_and(|l| l.trim() == "1080") {
+            crate::info!("videoout: output reported as {} (DS_OUTPUT_LINES=1080, attribute3 {attribute3:#x?})", if r == 1 { "1080p" } else { "2160p: the title doesn't ask to be told less" });
+        }
+        r
+    })
 }
 
-/// `output_resolution` for a value of `DS_OUTPUT_LINES`.
-fn resolution_for(lines: Option<&str>) -> u32 {
+/// `output_resolution` for a value of `DS_OUTPUT_LINES` and the title's `attribute3`.
+fn resolution_for(lines: Option<&str>, attribute3: Option<i64>) -> u32 {
     match lines.map(str::trim) {
-        Some("1080") => 1,
+        Some("1080") => if attribute3.unwrap_or(0) & 4 != 0 { 1 } else { 2 },
         None | Some("" | "2160") => 2,
         Some(v) => {
             crate::warn!("DS_OUTPUT_LINES={v}: not 1080 or 2160; 2160 is reported");
@@ -1557,11 +1567,14 @@ pub mod latency {
 mod output_call_tests {
     #[test]
     fn the_output_is_reported_as_2160p_unless_1080_is_asked_for() {
-        assert_eq!(super::resolution_for(None), 2);
-        assert_eq!(super::resolution_for(Some("")), 2);
-        assert_eq!(super::resolution_for(Some("2160")), 2);
-        assert_eq!(super::resolution_for(Some(" 1080 ")), 1);
-        assert_eq!(super::resolution_for(Some("1440")), 2);
+        let told = Some(0x8440044);
+        for lines in [None, Some(""), Some("2160"), Some("1440")] {
+            assert_eq!(super::resolution_for(lines, told), 2, "{lines:?}");
+        }
+        assert_eq!(super::resolution_for(Some(" 1080 "), told), 1);
+        // A title without the bit, or without a param.json, hears 2160p all the same.
+        assert_eq!(super::resolution_for(Some("1080"), Some(0xa400050)), 2);
+        assert_eq!(super::resolution_for(Some("1080"), None), 2);
     }
 
     #[test]
