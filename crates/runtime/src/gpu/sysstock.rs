@@ -83,17 +83,26 @@ pub(super) fn note_asked(ns: u64) {
 }
 
 /// Bytes free in blocks of 2 MiB and more (4 KiB pages: order 9 up) by the kernel's
-/// `/proc/buddyinfo`, `text`.
+/// `/proc/buddyinfo`, `text`; with `normal` only those of the ordinary memory, where it has any: of
+/// the zones below 4 GiB the kernel holds a part back from requests like ours (`lowmem_reserve`,
+/// some 170 MiB with 32 GB), which is free for good and would answer for memory that isn't there.
 #[cfg(any(target_os = "linux", test))]
-fn large_blocks(text: &str) -> u64 {
-    text.lines().flat_map(|l| l.split_whitespace().skip(4).enumerate()).filter(|(order, _)| *order >= 9).map(|(order, n)| n.parse::<u64>().unwrap_or(0) << (12 + order)).sum()
+fn large_blocks(text: &str, normal: bool) -> u64 {
+    let zone = |l: &str| l.split_whitespace().nth(3).unwrap_or("").to_owned();
+    let normal = normal && text.lines().any(|l| zone(l) == "Normal");
+    text.lines()
+        .filter(|l| !normal || !zone(l).starts_with("DMA"))
+        .flat_map(|l| l.split_whitespace().skip(4).enumerate())
+        .filter(|(order, _)| *order >= 9)
+        .map(|(order, n)| n.parse::<u64>().unwrap_or(0) << (12 + order))
+        .sum()
 }
 
 /// Whether the kernel can fill the stock up without making room first. Where it doesn't say: yes.
 fn large_free() -> bool {
     #[cfg(target_os = "linux")]
     if let Ok(t) = std::fs::read_to_string("/proc/buddyinfo") {
-        return large_blocks(&t) >= LARGE_FREE;
+        return large_blocks(&t, super::tune::stock_holds()) >= LARGE_FREE;
     }
     true
 }
@@ -270,6 +279,15 @@ pub(super) fn take_ring() -> Option<(vk::Buffer, vk::DeviceMemory, usize)> {
     got
 }
 
+/// Whether the stock is being filled for the first time, which does not wait for large free blocks:
+/// fewer pieces than `wanted` allocated so far, the upload `staging` short, or none of this thread's
+/// rings made yet. Where it makes none (`tune ring_stock`: they come from a stock of their own),
+/// their number stays 0 and says nothing: counted, every later filling was a first one, and none
+/// ever held back.
+fn first_fill(pieces: u64, wanted: u64, staging: bool, makes_rings: bool, rings: u64) -> bool {
+    pieces < wanted || staging || makes_rings && rings == 0
+}
+
 fn few_rings(g: &State) -> bool {
     g.begun && super::tune::ring_stock() == 0 && g.rings.len() < RINGS_LOW && g.denied.is_none_or(|t| t.elapsed() >= COOL)
 }
@@ -312,7 +330,7 @@ fn helper() {
             continue;
         }
         let bare = [g.bare, g.no_ring].iter().flatten().any(|t| t.elapsed() >= BARE);
-        let first = COUNTS[2].load(Relaxed) < wanted() as u64 || staging || COUNTS[4].load(Relaxed) == 0;
+        let first = first_fill(COUNTS[2].load(Relaxed), wanted() as u64, staging, super::tune::ring_stock() == 0 || !super::tune::stock_holds(), COUNTS[4].load(Relaxed));
         drop(g);
         if back.is_empty() && !first && !bare && !large_free() {
             COUNTS[8].fetch_add(1, Relaxed);
@@ -419,8 +437,19 @@ mod tests {
     #[test]
     fn only_blocks_of_2_mib_and_more_count_as_large() {
         let t = "Node 0, zone      DMA      1 1 1 1 1 1 1 1 1 1 2\nNode 0, zone   Normal   5000 900 80 7 6 5 4 3 2 3 0\n";
-        assert_eq!(large_blocks(t), (2 << 20) + 2 * (4 << 20) + 3 * (2 << 20));
-        assert_eq!(large_blocks(""), 0);
+        assert_eq!(large_blocks(t, false), (2 << 20) + 2 * (4 << 20) + 3 * (2 << 20));
+        assert_eq!(large_blocks(t, true), 3 * (2 << 20));
+        // (A machine without an ordinary zone: what there is counts.)
+        assert_eq!(large_blocks(t.lines().next().unwrap(), true), (2 << 20) + 2 * (4 << 20));
+        assert_eq!(large_blocks("", true), 0);
+    }
+
+    #[test]
+    fn only_the_first_filling_asks_whatever_the_kernel_has() {
+        assert!(first_fill(3, 4, false, false, 0) && first_fill(9, 4, true, false, 0));
+        assert!(first_fill(9, 4, false, true, 0) && !first_fill(9, 4, false, true, 1));
+        // Rings from a stock of their own: none made here is no sign of a first filling.
+        assert!(!first_fill(4, 4, false, false, 0));
     }
 
     #[test]
