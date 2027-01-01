@@ -14115,7 +14115,7 @@ struct Borrowed {
     region: u32,
     checked: u64,
     /// A store's image whose bytes went back to guest memory (`Images::lend_linear`): the flip of
-    /// its last store.
+    /// its last store; `STORING` from that store's binding until its batch's bytes go back.
     lent: Option<u64>,
     /// Where CPU writes leave no marks (`no_write_tracking`): the memory's sampled hashes once our
     /// own bytes had landed there.
@@ -14146,6 +14146,15 @@ fn borrow_bucket(base: u64) -> &'static std::sync::atomic::AtomicU32 {
 /// memory: the batch that stored to it, and its copy into guest memory, are complete by then. An
 /// image stored to every frame is never looked at (`maybe_borrowed`).
 const LENT_FLIPS: u64 = 4;
+/// `Borrowed::lent` of an image a dispatch stores to now: never given back (no flip lies that far on).
+const STORING: u64 = u64::MAX;
+
+/// Whether a program that stores to the image of `t` may do so by atomics, which read what was there
+/// (a plan counts both as stores): integers of 32 bits a channel. (Float ones: as if stored.)
+pub(super) fn may_be_atomic(t: &Tsharp) -> bool {
+    use hal::Format as F;
+    Images::key_of(t).is_none_or(|k| matches!(k.format, F::R32_UINT | F::R32_SINT | F::R32G32_UINT | F::R32G32_SINT))
+}
 
 /// Linear images lent (`Images::lend_linear`) by their address's bucket: how many, and the flip of
 /// the last store to one of them.
@@ -19344,8 +19353,10 @@ impl Images {
             },
         };
         // (Writes before this store are older than it.)
-        super::track::take_dirty(region);
-        super::track::rearm(region);
+        // (One kept watched and not written is armed still.)
+        if super::track::take_dirty(region).is_some() || held.is_none() {
+            super::track::rearm(region);
+        }
         let bucket = lent_bucket(key.base);
         bucket[1].store(frame, std::sync::atomic::Ordering::Release);
         if self.borrowed.insert(key, Borrowed { region, checked: frame, lent: Some(frame), landed: None }).is_none() {
@@ -19471,6 +19482,16 @@ impl Images {
         };
         BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
         Some(b.region)
+    }
+
+    /// `key` is bound to be stored into. A lent image stays watched, and is the card's until this
+    /// store's bytes go back too (`lend_linear`, which also ends the watch of one that does not):
+    /// ending and making the watch at every store was 15 a frame in GTA VI.
+    fn store_borrowed(&mut self, key: &ImageKey) {
+        match self.borrowed.get_mut(key) {
+            Some(b) if b.lent.is_some() => b.lent = Some(STORING),
+            _ => self.keep_borrowed(key),
+        }
     }
 
     /// `key` is drawn or stored into: the GPU's from here on.
@@ -27022,7 +27043,7 @@ impl Images {
                 img.part_gens.clear();
                 self.gpu_bases.insert(key.base);
                 self.index_owned(key);
-                self.keep_borrowed(&key);
+                self.store_borrowed(&key);
                 self.note_card_bytes(key);
             }
         }
@@ -30083,6 +30104,14 @@ mod promote_tests {
                 let ls = linear_store(&t, image);
                 assert_eq!(ls.len(), 1);
                 assert!(im.map[&key].gpu_written);
+                if im.borrowed.contains_key(&key) {
+                    // (Bound and not yet back in memory: whatever the CPU writes, the card's.)
+                    assert_eq!(im.borrowed[&key].lent, Some(STORING), "the watch is kept");
+                    let now = super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                    super::super::track::force_dirty(im.borrowed[&key].region);
+                    im.check_borrowed(std::iter::once(&t));
+                    assert!(im.map[&key].gpu_written && im.borrowed.contains_key(&key), "flip {now}: not given back under a store");
+                }
                 if super::super::tune::linear_giveback() {
                     im.lend_linear(&ls[0], back);
                 }
