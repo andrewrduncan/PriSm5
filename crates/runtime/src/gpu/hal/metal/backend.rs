@@ -753,6 +753,7 @@ impl Backend for Metal {
             mirror_clamp: true,
             view_min_lod: false,
             sparse: false,
+            sparse_zeros: false,
             host_query_reset: true,
             // (The start instance as a stage's `[[base_instance]]`: DS_DRAW_PARAMETERS=1 while it is tried.)
             draw_parameters: std::env::var("DS_DRAW_PARAMETERS").is_ok_and(|v| v == "1"),
