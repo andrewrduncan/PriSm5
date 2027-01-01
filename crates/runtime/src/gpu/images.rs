@@ -14115,6 +14115,9 @@ struct Borrowed {
     /// A store's image whose bytes went back to guest memory (`Images::lend_linear`): the flip of
     /// its last store.
     lent: Option<u64>,
+    /// Where CPU writes leave no marks (`no_write_tracking`): the memory's sampled hashes once our
+    /// own bytes had landed there.
+    landed: Option<[u64; SLICES]>,
 }
 
 /// How many `Images::borrowed` holds (read without the cache's lock).
@@ -19189,7 +19192,7 @@ impl Images {
         // (The reload reads memory as the CPU left it: writes before it are no news.)
         super::track::take_dirty(region);
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        if self.borrowed.insert(key, Borrowed { region, checked: frame, lent: None }).is_none() {
+        if self.borrowed.insert(key, Borrowed { region, checked: frame, lent: None, landed: None }).is_none() {
             borrow_bucket(key.base).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
@@ -19235,7 +19238,7 @@ impl Images {
         super::track::rearm(region);
         let bucket = lent_bucket(key.base);
         bucket[1].store(frame, std::sync::atomic::Ordering::Release);
-        if self.borrowed.insert(key, Borrowed { region, checked: frame, lent: Some(frame) }).is_none() {
+        if self.borrowed.insert(key, Borrowed { region, checked: frame, lent: Some(frame), landed: None }).is_none() {
             bucket[0].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             LENT[0].fetch_add(1, Relaxed);
         } else {
@@ -19244,13 +19247,51 @@ impl Images {
         BORROWED_NOW.store(self.borrowed.len(), Relaxed);
     }
 
+    /// The borrowed image that reads as `key` are served from: its own, or a lent one at that address
+    /// under another format (`alias`).
+    fn borrowed_as(&self, key: ImageKey) -> Option<ImageKey> {
+        if self.borrowed.contains_key(&key) {
+            return Some(key);
+        }
+        if !maybe_lent(key.base) {
+            return None;
+        }
+        let (k, _) = self.lookup(&key, false)?;
+        self.borrowed.get(&k).is_some_and(|b| b.lent.is_some()).then_some(k)
+    }
+
+    /// Looks, once a frame, whether the CPU wrote the memory of borrowed `key` since; the answer is
+    /// its region's (`track::is_dirty`). Without write marks (macOS) a lent image's memory is compared
+    /// with what it held at the first look after our own bytes landed: a write before that look is not
+    /// told from ours, so a picture written once stays unseen, a film's ring shows one old picture at
+    /// most. A new mapping is told everywhere.
+    fn look_at_borrowed(&mut self, key: &ImageKey, frame: u64) {
+        let Some(span) = self.map.get(key).map(|i| i.span) else { return };
+        let Some(b) = self.borrowed.get_mut(key) else { return };
+        if std::mem::replace(&mut b.checked, frame) == frame {
+            return;
+        }
+        let _ = super::precache::take_written_for(key.base, span, &mut Vec::new(), None, 3);
+        if b.lent.is_none() || !no_write_tracking() || super::track::is_dirty(b.region) {
+            return;
+        }
+        let Some((base, len)) = super::track::range(b.region) else { return };
+        if !super::cp::guest_readable(base, len) {
+            return;
+        }
+        let now = all_hashes(base, len);
+        if *b.landed.get_or_insert(now) != now {
+            super::track::cpu_range(base, len, None);
+        }
+    }
+
     /// Before the textures `ts` are read: a borrowed one the CPU wrote since (looked for once a
     /// frame, as for uploaded textures) is uploaded from guest memory again.
     pub(super) fn check_borrowed<'a>(&mut self, ts: impl Iterator<Item = &'a Tsharp>) {
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         for t in ts {
-            let Some(key) = Self::key_of(t) else { continue };
-            let Some(b) = self.borrowed.get_mut(&key) else { continue };
+            let Some(key) = Self::key_of(t).and_then(|k| self.borrowed_as(k)) else { continue };
+            let Some(b) = self.borrowed.get(&key) else { continue };
             if b.lent.is_some_and(|at| frame.saturating_sub(at) < LENT_FLIPS) {
                 continue;
             }
@@ -19261,13 +19302,16 @@ impl Images {
                 self.end_borrow(&key);
                 continue;
             };
-            let span = img.span;
-            if std::mem::replace(&mut b.checked, frame) != frame {
-                let _ = super::precache::take_written_for(key.base, span, &mut Vec::new(), None, 3);
-            }
+            let overwritten = img.overwritten;
+            self.look_at_borrowed(&key, frame);
             // (One to be loaded again anyway takes the CPU's bytes with the rest.)
-            if !super::track::is_dirty(region) || img.overwritten {
+            if !super::track::is_dirty(region) || overwritten {
                 continue;
+            }
+            // (Nor what its pages were then: compared with that, bytes as they once were counted as
+            // no change.)
+            if let Some(range) = super::track::range(region) {
+                PAGE_HASHES.lock().remove(&range);
             }
             // (It held the GPU's contents meanwhile: what its parts were at their last upload says
             // nothing of them now.)
@@ -19298,13 +19342,10 @@ impl Images {
     pub(super) fn lent_written<'a>(&mut self, ts: impl Iterator<Item = &'a Tsharp>) -> bool {
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         for t in ts {
-            let Some(key) = Self::key_of(t) else { continue };
-            let Some(b) = self.borrowed.get_mut(&key).filter(|b| b.lent.is_some_and(|at| frame.saturating_sub(at) >= LENT_FLIPS)) else { continue };
-            if std::mem::replace(&mut b.checked, frame) != frame {
-                let span = self.map.get(&key).map_or(0, |i| i.span);
-                let _ = super::precache::take_written_for(key.base, span, &mut Vec::new(), None, 3);
-            }
-            if super::track::is_dirty(b.region) {
+            let Some(key) = Self::key_of(t).and_then(|k| self.borrowed_as(k)) else { continue };
+            let Some(region) = self.borrowed.get(&key).filter(|b| b.lent.is_some_and(|at| frame.saturating_sub(at) >= LENT_FLIPS)).map(|b| b.region) else { continue };
+            self.look_at_borrowed(&key, frame);
+            if super::track::is_dirty(region) {
                 return true;
             }
         }
@@ -29804,7 +29845,10 @@ mod promote_tests {
         let map = || crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "lent image test").unwrap();
         map();
         let put = |v: u8| unsafe { std::ptr::write_bytes(::platform::guestspace::host(base) as *mut u8, v, LEN as usize) };
-        let mark = || super::super::track::cpu_range(base, LEN, None);
+        // (`DS_HASH_TRACKING=1`: as on macOS, no marks: found by the memory's hashes, which takes one
+        // look after the store and one after the write.)
+        let hashed = no_write_tracking();
+        let mark = || if !hashed { super::super::track::cpu_range(base, LEN, None) };
         let (dst, _m, at) = hal::host_buffer(LEN, hal::BufUsage::TRANSFER_DST).unwrap();
         let flips = |n: u64| { super::super::FRAMES.fetch_add(n, std::sync::atomic::Ordering::Relaxed); };
         // Read by the next flip's work, as the executor asks: the byte all its texels hold.
@@ -29870,14 +29914,39 @@ mod promote_tests {
         flips(LENT_FLIPS);
         assert_eq!(shows(), 0x44, "nothing written since");
         store(0x45, true);
+        if hashed {
+            flips(LENT_FLIPS);
+            assert_eq!(shows(), 0x45, "our own bytes, landed");
+        }
         put(0x55);
         mark();
-        assert_eq!(shows(), 0x45, "the flip after the store");
+        if !hashed {
+            assert_eq!(shows(), 0x45, "the flip after the store");
+        }
         flips(LENT_FLIPS);
         assert_eq!(shows(), 0x55, "written by the CPU");
         put(0x56);
         mark();
-        assert_eq!(shows(), 0x56, "and again, as any texture");
+        // (Without marks an uploaded texture's pages are looked at a slice a frame.)
+        let again = (0..SLICES).map(|_| shows()).last();
+        assert_eq!(again, Some(0x56), "and again, as any texture");
+        // Read through another format of the same size: the same image, and as well given back.
+        store(0x57, true);
+        flips(LENT_FLIPS);
+        assert_eq!(shows(), 0x57);
+        put(0x58);
+        mark();
+        flips(1);
+        let uint = Tsharp { format: 60, ..t };
+        let other = Images::key_of(&uint).unwrap();
+        assert_ne!(other.format, key.format);
+        assert!(maybe_borrowed(std::iter::once(&uint)));
+        with(|im| {
+            assert_eq!(im.borrowed_as(other), Some(key));
+            im.check_borrowed(std::iter::once(&uint));
+            assert!(!im.borrowed.contains_key(&key) && !im.map[&key].gpu_written, "given back");
+        });
+        assert_eq!(shows(), 0x58, "after a read through the other format");
         store(0x66, true);
         flips(LENT_FLIPS);
         assert_eq!(shows(), 0x66, "the card's again");
