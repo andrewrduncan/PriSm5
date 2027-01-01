@@ -205,6 +205,7 @@ fn run() -> Result<(), String> {
     let mut e2_spec: Option<(PathBuf, u32)> = None;
     let mut bvh_check = None;
     let mut dispatch_bench = false;
+    let mut session_purpose = None;
     let mut prepare = None;
     let mut prepare_seconds = None;
     let mut prepare_stage = None;
@@ -219,6 +220,10 @@ fn run() -> Result<(), String> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--scatter-check") => scatter_check = Some((PathBuf::from(args.next().ok_or("--scatter-check needs a fixture directory")?), PathBuf::from(args.next().ok_or("--scatter-check needs an output directory")?))),
+            Some("--session-purpose") => {
+                let value = args.next().ok_or("--session-purpose needs player, diagnosis or benchmark")?;
+                session_purpose = Some(session::Purpose::parse(value.to_str().ok_or("invalid session purpose")?)?);
+            }
             Some("--app") => app = Some(PathBuf::from(args.next().ok_or("--app needs a game folder")?)),
             Some("--precompile-all") => precompile = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())).filter(|&n| n > 0 && n <= 64).ok_or("--precompile-all needs 1..64 compiler threads")?),
             Some("--compile-bench") => {
@@ -280,7 +285,7 @@ fn run() -> Result<(), String> {
             Some("--write-watch-check") => write_watch_check = true,
             Some("--load-only") => load_only = true,
             Some("--help" | "-h") => {
-                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N compiles every shader the translation store knows on N threads (resumable; status in <root>/status.txt).\n--prepare-tour adds the isolated new game and the full level tour (games whose profile has one).\n--prepare-seconds N bounds that invocation (default 14400); --prepare-root DIR keeps its state (default <cache>/prepare/linux-full); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--prebuild-translations N initializes the GPU profile and fills the disk translation cache from recorded compute variants between runs.\n--prebuild-gfx-pipelines N fills only the captured graphics pipelines between runs.\n--compile-bench MIN MAX times the learned compute programs\' translations and pipeline compiles (DS_CB_* switches).\n--run-dispatch DIR runs single compute dispatches through the GPU path from request files in DIR (external conformance suites; gpu::rundispatch).\n--conformance runs PriSm5's conformance cases (rdna::conformance) on the GPU.\n--translation-corpus FILE translates every learned shader spec afresh and writes their SPIR-V hashes, sorted (the reorganisation's golden check).\n--bvh-check N compares ray tests by the card's instruction, in arithmetic and interpreted, N rounds of random rays (rdna::conformance::rays).\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
+                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--session-purpose player|diagnosis|benchmark selects whether tool hooks may be installed (default player).\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N compiles every shader the translation store knows on N threads (resumable; status in <root>/status.txt).\n--prepare-tour adds the isolated new game and the full level tour (games whose profile has one).\n--prepare-seconds N bounds that invocation (default 14400); --prepare-root DIR keeps its state (default <cache>/prepare/linux-full); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--prebuild-translations N initializes the GPU profile and fills the disk translation cache from recorded compute variants between runs.\n--prebuild-gfx-pipelines N fills only the captured graphics pipelines between runs.\n--compile-bench MIN MAX times the learned compute programs\' translations and pipeline compiles (DS_CB_* switches).\n--run-dispatch DIR runs single compute dispatches through the GPU path from request files in DIR (external conformance suites; gpu::rundispatch).\n--conformance runs PriSm5's conformance cases (rdna::conformance) on the GPU.\n--translation-corpus FILE translates every learned shader spec afresh and writes their SPIR-V hashes, sorted (the reorganisation's golden check).\n--bvh-check N compares ray tests by the card's instruction, in arithmetic and interpreted, N rounds of random rays (rdna::conformance::rays).\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
@@ -326,6 +331,7 @@ fn run() -> Result<(), String> {
     // (`--progress` goes with the preparation's children: `--prepare-play` and `--precompile-all`.)
     if prepare_stage.is_none() && (prepare_root.is_some() || prepare_chunk.is_some() || (progress.is_some() && precompile.is_none())) { return Err("internal preparation arguments require --prepare-play".into()); }
     if prepare_stage.is_some() && (headless || load_only || relay || precompile.is_some() || pb_check.is_some() || !offscreen) { return Err("--prepare-play needs its isolated --offscreen child".into()); }
+    session::init(session::Purpose::for_run(session_purpose, prepare_stage.is_some() || relay)?);
     if let Some((input, output)) = scatter_check {
         if let Some(app) = &app {
             let game = dsconfig::game::check(app).map_err(|e| e.to_string())?;

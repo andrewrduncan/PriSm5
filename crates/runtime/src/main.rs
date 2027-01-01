@@ -66,6 +66,7 @@ mod camhook;
 mod gamestep;
 mod framecap;
 mod game;
+mod session;
 mod dispmode;
 mod display;
 #[cfg_attr(unix, path = "platform/unix/displayclock.rs")]

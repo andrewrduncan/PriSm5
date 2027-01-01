@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 pub use control::{INJECTED, thread_summary, thread_summary_ex};
 
 pub struct Config {
+    pub session_purpose: session::Purpose,
     /// Where the port keeps its files (`dsconfig::paths`: the checkout's local-data, a portable
     /// folder, or the player's AppData folders).
     pub paths: dsconfig::paths::Paths,
@@ -201,6 +202,7 @@ fn parse_args() -> Config {
     let mut safe_mode = false;
     let mut dispatch_bench = false;
     let mut record_bench = None;
+    let mut session_purpose = None;
     let mut prepare_play = None;
     let mut prepare_threads = 0usize;
     let mut prepare_chunk = None;
@@ -208,6 +210,13 @@ fn parse_args() -> Config {
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--session-purpose" => {
+                let value = args.next().unwrap_or_default();
+                session_purpose = Some(session::Purpose::parse(&value).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }));
+            }
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()),
             "--trace" => trace = true,
             "--lenient" => lenient = true,
@@ -304,6 +313,10 @@ fn parse_args() -> Config {
     // (The launcher's quick checks log apart from the game's sessions: `Paths::check_logs`.)
     let run_dir = if pb_check.is_some() || translation_fingerprint { paths.check_logs() } else { paths.logs() }.join(utc_stamp());
     Config {
+        session_purpose: session::Purpose::for_run(session_purpose, prepare_play.is_some()).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }),
         code,
         app,
         source,
@@ -873,6 +886,7 @@ This happens when other software takes that range. Restart the PC and try again.
         }
     };
     let mut cfg = parse_args();
+    session::init(cfg.session_purpose);
     // A folder for prepared shaders and logs that the player chose (the launcher's Move) and that
     // is not there now: said, rather than the default folder taking its place in silence, where
     // the shaders would be compiled again (issue #41). The launcher asks about it itself.

@@ -97,6 +97,7 @@ fn eval_expr(e: &Expr, regs: &[u64]) -> Option<u64> {
 
 /// Installs the `DS_TEXT_HOOK` hooks into a module being patched.
 pub fn install_text_hooks(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
+    if !crate::session::purpose().tools() { return; }
     let Ok(list) = std::env::var("DS_TEXT_HOOK") else { return };
     let mut sites = Vec::new();
     let hooks = TEXT_HOOKS.get_or_init(|| {

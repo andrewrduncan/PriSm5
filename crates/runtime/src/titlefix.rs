@@ -1,7 +1,7 @@
 //! Patches of the title's own code (PPSA01341 01.007.000): stand-ins for
 //! behavior this port does not reproduce yet, fixes of title bugs the port's
 //! runs reach, adaptations to a shared PC (`jobidle`), translation variables
-//! (`dispmode`) and diagnosis (`camhook`). Each fix checks the original bytes first (another
+//! (`dispmode`) and diagnosis (`camhook`). Tool hooks require a non-player session purpose. Each fix checks the original bytes first (another
 //! title version is left alone and the mismatch logged), every applied fix is
 //! logged, and `DS_TITLEFIX=0` turns them all off (to investigate the
 //! underlying problem).
@@ -30,6 +30,23 @@ struct Fix {
     /// Applied only when one of these environment variables (`|`-separated) is set
     /// (diagnosis); `!NAME`: only when NAME is not set.
     only_with: Option<&'static str>,
+    /// Observation, self-play and benchmark hooks are never installed for a player.
+    tool_only: bool,
+}
+
+impl Fix {
+    fn enabled(&self, purpose: crate::session::Purpose, present: impl Fn(&str) -> bool) -> bool {
+        if self.tool_only && !purpose.tools() {
+            return false;
+        }
+        // A diagnosis variable cannot suppress the ordinary hook in a player session either
+        // (the culling read has normal and diagnostic forms at the same instruction).
+        let present = |name: &str| purpose.tools() && present(name);
+        !self.only_with.is_some_and(|names| names.split('|').all(|name| match name.strip_prefix('!') {
+            Some(name) => present(name),
+            None => !present(name),
+        }))
+    }
 }
 
 /// How many times each fix's inserted code ran (`status`; hooks keep their
@@ -62,6 +79,7 @@ const FIXES: &[Fix] = &[
         kind: "title bug",
         why: "components the collision mesh unload returns to the pending list lose their slot index",
         only_with: None,
+        tool_only: false,
     },
     // BPE's wait for work (eboot+0x83b640), where its scan of this worker's
     // job counters found nothing: `pause; mov r15,[rbx+r14*8+0E10h]`.
@@ -73,6 +91,7 @@ const FIXES: &[Fix] = &[
         kind: "shared-PC adaptation, `tune job_idle`",
         why: "the title's 13 job workers poll for work on 13 logical CPUs at all times",
         only_with: None,
+        tool_only: false,
     },
     // BPE's take (eboot+0x83b880), at the end of its pass over one queue
     // (`add r15,9220h`; the last queue's end is a take that found nothing).
@@ -84,6 +103,7 @@ const FIXES: &[Fix] = &[
         kind: "shared-PC adaptation, `tune job_idle`",
         why: "jobs whose conditions do not hold yet are taken and put back by every worker without pause",
         only_with: None,
+        tool_only: false,
     },
     // The worker loop (eboot+0x83b520) running a job it took: `mov rdi,rbx;
     // mov rsi,r15` before the call.
@@ -95,6 +115,7 @@ const FIXES: &[Fix] = &[
         kind: "shared-PC adaptation, `tune job_idle`",
         why: "a worker that runs a job is busy again",
         only_with: None,
+        tool_only: false,
     },
     // The gameplay camera observed (`camhook`, FINDINGS.md 2026-10-21 evening): the camera
     // stick reader (eboot+0x18bd60) after it loaded the stick into rdx: `mov
@@ -107,6 +128,7 @@ const FIXES: &[Fix] = &[
         kind: "diagnosis",
         why: "the player's position and the camera's yaw for timing tests, hitch and benchmark logs",
         only_with: None,
+        tool_only: true,
     },
     // The replayable benchmark (`bench`): the area loader's update, after it took the active
     // camera (eboot+0xF0B483: `mov rdi,rax; mov rbx,rax`; rax the camera, r13 the loader).
@@ -118,6 +140,7 @@ const FIXES: &[Fix] = &[
         kind: "benchmark",
         why: "the camera path a benchmark replays, and the zones its streaming saw",
         only_with: Some("DS_BENCH_RECORD|DS_BENCH_TRACE"),
+        tool_only: true,
     },
     // Diagnosis (`DS_CAMDEBUG=1`): the camera rig update's entry
     // (eboot+0x181b00: `push rbp; mov rbp,rsp; push r15`), rdi the rig: the
@@ -130,6 +153,7 @@ const FIXES: &[Fix] = &[
         kind: "diagnosis",
         why: "the `cam` command lists the camera rigs and their controllers",
         only_with: Some("DS_CAMDEBUG"),
+        tool_only: true,
     },
     // The virtual geometry scene (`vgdiag`): the per-frame update before the active entity
     // list is hashed into CreateScene's generation (`mov rdi,[rbp-0E8h]; mov r8d,811C9DC5h`,
@@ -147,6 +171,7 @@ const FIXES: &[Fix] = &[
         kind: "title timing",
         why: "the CPU read the counts while the GPU's culling was still landing; a visible object then missed the depth pre-pass",
         only_with: Some("!DS_CULLREAD_DIAG"),
+        tool_only: false,
     },
     // ... or, with `DS_CULLREAD_DIAG`, a hook with the same hold and a log of the reads.
     Fix {
@@ -157,6 +182,7 @@ const FIXES: &[Fix] = &[
         kind: "diagnosis",
         why: "logs what the title's CPU reads of its GPU culling results",
         only_with: Some("DS_CULLREAD_DIAG"),
+        tool_only: true,
     },
     // The title's CPU walks of its GPU frustum culling masks (`cullread`, the view masks): the
     // index culls per object set (eboot+0xa1f560, `cmp qword ptr [rdi+38h],0`), the culling reads
@@ -171,6 +197,7 @@ const FIXES: &[Fix] = &[
         kind: "title timing",
         why: "the culls walked the GPU's frustum culling masks while our GPU's writes were still landing; culls and draws then numbered objects differently",
         only_with: None,
+        tool_only: false,
     },
     Fix {
         name: "view masks walked after the GPU's writes (reads)",
@@ -180,6 +207,7 @@ const FIXES: &[Fix] = &[
         kind: "title timing",
         why: "the culling reads walked the GPU's frustum culling masks before our GPU's writes landed",
         only_with: None,
+        tool_only: false,
     },
     Fix {
         name: "view masks walked after the GPU's writes (draws)",
@@ -189,6 +217,7 @@ const FIXES: &[Fix] = &[
         kind: "title timing",
         why: "the draws walked the GPU's frustum culling masks before our GPU's writes landed",
         only_with: None,
+        tool_only: false,
     },
     // ... and the static sections' decal draws (eboot+0xa20cae, `mov eax,[rdi+198h]`, past the
     // walk's early out) wait for the GPU's writes of the section's decal mask (`cullread::
@@ -201,6 +230,7 @@ const FIXES: &[Fix] = &[
         kind: "title timing",
         why: "the static decals' draws walked the GPU's decal visibility mask before our GPU's writes landed; walls lost their decals for a frame",
         only_with: None,
+        tool_only: false,
     },
     // The shader preparation's self-play (`prepplay`): the levels' tour opens with a 120 s wait
     // of the title's automation; once the self-play sees the game in play that wait ends
@@ -214,6 +244,7 @@ const FIXES: &[Fix] = &[
         kind: "self-play",
         why: "the levels' tour waited 120 s of the title's time from boot, ~148 s after the self-play had reached the game",
         only_with: None,
+        tool_only: true,
     },
     Fix {
         name: "VG spawning held after scene resets (per frame)",
@@ -223,6 +254,7 @@ const FIXES: &[Fix] = &[
         kind: "title timing",
         why: "a held spawn enable goes back once the scene has kept its numbering for a few frames",
         only_with: None,
+        tool_only: false,
     },
     // ... the reset of the scene's model numbering a new generation makes
     // (`mov eax,[rbp-131Ch]; mov byte ptr [r14+1],0`) ...
@@ -234,6 +266,7 @@ const FIXES: &[Fix] = &[
         kind: "title timing",
         why: "plants spawned with a scene numbering a reset replaces a frame later keep the old model numbers (weeds drawn as tall grass out of the tutorial tunnel's walls)",
         only_with: None,
+        tool_only: false,
     },
     // ... and the spawn enable CreateScene stores (`mov [r15+1],al; mov rsi,[r15+0B0h]`),
     // held off for the frames after a reset.
@@ -245,6 +278,7 @@ const FIXES: &[Fix] = &[
         kind: "title timing",
         why: "spawning waits until the scene's model numbering has held for a few frames",
         only_with: None,
+        tool_only: false,
     },
     // Diagnosis: the VG spawn grid's new centre stored (`vmovss [rdi+20h],xmm2; vmovss
     // [rdi+24h],xmm1`), the rebuild of the frame's spawn data marked after it.
@@ -256,6 +290,7 @@ const FIXES: &[Fix] = &[
         kind: "diagnosis",
         why: "the spawn grid's centre cell changes, with the camera's position (DS_VG_DIAG)",
         only_with: Some("DS_VG_DIAG"),
+        tool_only: true,
     },
     // The VirtualGeometryRendering constructor after its budget stores (`mov r13,[r12+28h]`,
     // after `mov dword [r12+18h],24000h` and a call that reads only its locals).
@@ -267,6 +302,7 @@ const FIXES: &[Fix] = &[
         kind: "title budget",
         why: "the views' plant capacities overran the 147,456-instance pool near a level view (the tutorial courtyard's leaves vanished in view as the camera tilted)",
         only_with: None,
+        tool_only: false,
     },
     // The TAA's per-view jitter (`jitter`): its function's entry, `mov rax,[rdi+68h]; cmp
     // dword ptr [rax+0AACh],0` (the forced index's test).
@@ -278,6 +314,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings: DLSS, FSR, XeSS",
         why: "the upscalers need each frame's jitter, which the title keeps in its projection",
         only_with: None,
+        tool_only: false,
     },
     // The render resolution (`dispmode`, `DS_DISPLAY_MODE`): the per-frame
     // display mode choice (eboot+0x9fe6a3..), `test ecx,ecx; cmovne esi,ecx`
@@ -290,6 +327,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings: Render Scale, `DS_DISPLAY_MODE`",
         why: "the title's render resolution follows its options (2560x1440 at the gate) and no PC setting",
         only_with: None,
+        tool_only: false,
     },
     // ... the same choice kept as the effective mode (eboot+0xb26030, +0xD28),
     // the same instructions ...
@@ -301,6 +339,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings, `DS_DISPLAY_MODE`",
         why: "the effective mode follows the options",
         only_with: None,
+        tool_only: false,
     },
     // ... and the UI's 4K output test (eboot+0xde88c0): `test r15d,r15d; mov
     // rcx,[rdx]` before `cmovne eax,r15d` (r15d the options' mode).
@@ -312,6 +351,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings, `DS_DISPLAY_MODE`",
         why: "the UI's scale follows the options' mode (4K for modes 3-5)",
         only_with: None,
+        tool_only: false,
     },
     // ... and the frame's copy of the settings (eboot+0xa4f2dd: memcpy of
     // 0xD8A bytes to r14+0x390), after it: `mov edx,1`.
@@ -323,6 +363,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings, `DS_DISPLAY_MODE`",
         why: "the frame's copy of the settings keeps the options' mode",
         only_with: None,
+        tool_only: false,
     },
     // The render size within a mode (`dispmode`, `DS_RENDER_SIZE`; and the
     // output size, `DS_OUTPUT_SIZE`): set display mode (eboot+0x90a600)
@@ -336,6 +377,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings, `DS_RENDER_SIZE`",
         why: "the title renders at its mode's size (2560x1440 at the gate) and no PC setting",
         only_with: None,
+        tool_only: false,
     },
     // The output size (`dispmode`: the Aspect Ratio setting, `DS_OUTPUT_SIZE`;
     // the hooks do nothing at the title's own size): the video-out
@@ -348,6 +390,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings (Aspect Ratio), `DS_OUTPUT_SIZE`",
         why: "the title outputs 3840x2160 whatever the display",
         only_with: None,
+        tool_only: false,
     },
     // ... its two display targets, after `mov edi,0F00h; mov esi,870h`:
     // `mov edx,1` ...
@@ -359,6 +402,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings (Aspect Ratio), `DS_OUTPUT_SIZE`",
         why: "the display targets are made at 3840x2160",
         only_with: None,
+        tool_only: false,
     },
     Fix {
         name: "output size (display target 1)",
@@ -368,6 +412,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings (Aspect Ratio), `DS_OUTPUT_SIZE`",
         why: "the display targets are made at 3840x2160",
         only_with: None,
+        tool_only: false,
     },
     // ... the current mode's size getter (eboot+0x90ab90) before it stores
     // the output size: `mov [rsi+0Ch],rdx; mov [rsi+14h],r9d` ...
@@ -379,6 +424,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings (Aspect Ratio), `DS_OUTPUT_SIZE`",
         why: "the mode's sizes come from per-mode tables (the UI's target among their users)",
         only_with: None,
+        tool_only: false,
     },
     // ... and the UI's canvas before its layout (eboot+0xde8680): `lea
     // rsi,[rbp-30h]; mov rdi,rbx`.
@@ -390,6 +436,7 @@ const FIXES: &[Fix] = &[
         kind: "PC settings (Aspect Ratio), `DS_OUTPUT_SIZE`",
         why: "the UI is laid out on a 3840x2160 canvas in modes 3-5",
         only_with: None,
+        tool_only: false,
     },
     // The engine's frame allocator init (eboot+0x8114a0, `TaggedFrameAllocator`
     // with its arena: rdi, rsi): `mov byte ptr [rdi+8],1; lea rcx,[rdi+0C8h]`.
@@ -401,6 +448,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port learns the frame allocators and the GPU arena (front end 4)",
         only_with: None,
+        tool_only: false,
     },
     // The frame allocator's placement of an allocation (eboot+0x8121b2,
     // `lea rcx,[rax+r12+7]`: rax the start, r12 the size, r15 the allocator).
@@ -412,6 +460,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port records the GPU arena's allocations per MiB (front end 4's allocation table)",
         only_with: None,
+        tool_only: false,
     },
     // The arena's tag free with its lock held (eboot+0x7fe5d4,
     // `mov rax,[r8+728h]`: r8 the arena, r12 the tag).
@@ -423,6 +472,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port marks the GPU arena's freed units (front end 4's allocation table)",
         only_with: None,
+        tool_only: false,
     },
     // After the frame allocator placed an allocation (eboot+0x8121b7, `xor
     // edx,edx; and rcx,-8`: rax the start, r12 the size, r15 the allocator,
@@ -435,6 +485,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port counts the GPU arena's allocations by their call site (census)",
         only_with: Some("DS_ALLOC_CENSUS"),
+        tool_only: true,
     },
     // The title's texture streaming: CTexture::SetCurrentStreamingChunk after
     // its memcpy into the texture's memory (eboot+0x901465, `mov
@@ -448,6 +499,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port learns when a streamed texture chunk's data is complete (census)",
         only_with: Some("DS_TEX_STREAM"),
+        tool_only: true,
     },
     // RAD's sound system: a voice's speaker-gain setter (eboot+0x1e4b340, `cmp edx,8; mov
     // ecx,8`: rdi the voice, rsi a speaker-by-channel gain matrix, edx the speaker count).
@@ -462,6 +514,7 @@ const FIXES: &[Fix] = &[
         kind: "title bug",
         why: "a stereo movie track routed like a 5.1 movie's mono tracks keeps only its left channel",
         only_with: None,
+        tool_only: false,
     },
     // The heaps' allocate's one epilogue (eboot+0x802c2a, `mov rax,rbx; add
     // rsp,28h`, a branch target: rbx the block or 0, r12 the heap or the
@@ -474,6 +527,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port counts the engine heaps' blocks by their call site (census)",
         only_with: Some("DS_HEAP_CENSUS"),
+        tool_only: true,
     },
     // The engine's readback helper's entry (eboot+0x909970, `xor eax,eax;
     // cmp dword ptr [rdi+1Ch],1Fh`: rdi the V#, esi the size, rdx the
@@ -486,6 +540,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port counts the engine's readbacks of GPU memory by caller and allocator (census)",
         only_with: Some("DS_RB_CENSUS"),
+        tool_only: true,
     },
     // A static model section's hand-off of a mesh item to the GPU-driven batches
     // (eboot+0xa21e10) at its program check (`mov rax,[rbx+20h]; cmp dword ptr [rax+3D8h],4`,
@@ -500,6 +555,7 @@ const FIXES: &[Fix] = &[
         kind: "rendering path (diagnosis)",
         why: "the census of the title's static mesh hand-off, or its items on the CPU draw path (DS_CPU_DRAW_PATH=1)",
         only_with: Some("DS_CPU_DRAW_PATH|DS_CPUDRAW_CENSUS"),
+        tool_only: true,
     },
     // The same function's epilogue (`add rsp,68h; pop rbx`): `DS_CPU_DRAW_PATH` 3 and 4 give
     // an item it handed off to the CPU draw path too (`cpudraw::epilogue_hook`; 4 loses
@@ -512,6 +568,7 @@ const FIXES: &[Fix] = &[
         kind: "rendering path (diagnosis)",
         why: "static mesh items the title hands to its GPU-driven batches are given to its CPU draw path too",
         only_with: Some("DS_CPU_DRAW_PATH"),
+        tool_only: true,
     },
     // The end of the Agc library's command-buffer init (eboot+0x1d0a4fb,
     // `mov dword ptr [rax+30h],0`: rax the buffer object, rsi its begin, rdx
@@ -524,6 +581,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port learns the command buffers' extents (the GPU arena's coherence census)",
         only_with: Some("DS_KCO"),
+        tool_only: true,
     },
     // The CPU draw path's per-model adders (eboot+0xab4210 a chosen LOD's items, eboot+0xab4040
     // a model whole; both `push rbp; mov rbp,rsp; push r15`) and its loop over a pass's model
@@ -537,6 +595,7 @@ const FIXES: &[Fix] = &[
         kind: "diagnosis (read only)",
         why: "the port lists the models the CPU draw path walks by LOD",
         only_with: Some("DS_CPUDRAW_CENSUS"),
+        tool_only: true,
     },
     Fix {
         name: "cpu draw census (items added)",
@@ -546,6 +605,7 @@ const FIXES: &[Fix] = &[
         kind: "diagnosis (read only)",
         why: "the port lists the items the CPU draw path puts in its draw lists",
         only_with: Some("DS_CPUDRAW_CENSUS"),
+        tool_only: true,
     },
     Fix {
         name: "cpu draw census (listed models)",
@@ -555,6 +615,7 @@ const FIXES: &[Fix] = &[
         kind: "diagnosis (read only)",
         why: "the port lists the models of the CPU draw path's per-pass lists",
         only_with: Some("DS_CPUDRAW_CENSUS"),
+        tool_only: true,
     },
     Fix {
         name: "cpu draw census (whole models)",
@@ -564,6 +625,7 @@ const FIXES: &[Fix] = &[
         kind: "diagnosis (read only)",
         why: "the port lists the models the CPU draw path takes whole",
         only_with: Some("DS_CPUDRAW_CENSUS"),
+        tool_only: true,
     },
     // A per-frame simulation stepped by 1/the display's refresh rate whatever the frame took
     // (eboot+0xe6f180: `vdivss xmm0,xmm0,[rax+28h]` at +0xe6f1f4, then `mov rax,[rbx+0F8h]`):
@@ -577,6 +639,7 @@ const FIXES: &[Fix] = &[
         kind: "PC frame rates, `tune pace_step`",
         why: "it steps by 1/59.94 s every frame, so twice as fast at 120 frames a second",
         only_with: None,
+        tool_only: false,
     },
     // Diagnosis (`DS_PACE_PAIR=1`): the render thread's submit of a frame with its flip
     // (CRenderContext::SubmitAndFlip, eboot+0x911d60: `push rbp; mov rbp,rsp; push r14`),
@@ -589,6 +652,7 @@ const FIXES: &[Fix] = &[
         kind: "diagnosis",
         why: "logs each frame's submit beside the frame steps",
         only_with: Some("DS_PACE_PAIR"),
+        tool_only: true,
     },
     // The frame step (`gamestep`): after the application's per-frame call of it returned
     // (eboot+0xb27f77 calls eboot+0xb280e0; `mov rax,[rbx+28E8h]`, rbx the application
@@ -601,6 +665,7 @@ const FIXES: &[Fix] = &[
         kind: "PC frame rates, `tune pace_step`",
         why: "the title steps the game by 1/59.94 s at least and in halves of it, whatever the frames' real spacing",
         only_with: None,
+        tool_only: false,
     },
 ];
 
@@ -638,15 +703,12 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         crate::info!("title fixes: none for this game");
         return;
     }
+    crate::info!("executable hook session: {:?}", crate::session::purpose());
     crate::dispmode::init();
     crate::pcsettings::convar::init(p.base, p.image);
     crate::gamestep::init(p.base);
     for (i, f) in FIXES.iter().enumerate() {
-        let unmet = |n: &str| match n.strip_prefix('!') {
-            Some(x) => std::env::var_os(x).is_some(),
-            None => std::env::var_os(n).is_none(),
-        };
-        if f.only_with.is_some_and(|v| v.split('|').all(unmet)) {
+        if !f.enabled(crate::session::purpose(), |name| std::env::var_os(name).is_some()) {
             continue;
         }
         // (`DS_TITLEFIX_OFF=<name part>,...` (diagnosis): the fixes whose names hold one left out.)
@@ -700,4 +762,38 @@ pub extern "sysv64" fn cmesh_unload_hook(regs: *const u64, _arg: u32) {
     let rcx = unsafe { *regs.add(1) };
     unsafe { (::platform::guestspace::host(((rcx + 0x33C)) as u64) as *mut u32).write_volatile(u32::MAX) };
 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Purpose;
+
+    #[test]
+    fn hook_purpose_keeps_tools_out_even_with_every_diagnosis_variable() {
+        let none: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| false)).collect();
+        let inherited: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| true)).collect();
+        assert_eq!(none, inherited);
+        assert_eq!(none.iter().filter(|&&on| on).count(), 30);
+        for (fix, &on) in FIXES.iter().zip(&none) {
+            assert_eq!(on, !fix.tool_only, "{}", fix.name);
+        }
+        for name in ["gameplay camera noted", "the self-play's opening wait ended once in play", "culling results read (diagnosis)"] {
+            assert!(!FIXES.iter().find(|f| f.name == name).unwrap().enabled(Purpose::Player, |_| true));
+        }
+        assert!(FIXES.iter().find(|f| f.name.starts_with("culling results read after")).unwrap().enabled(Purpose::Player, |_| true));
+        for fix in FIXES.iter().filter(|f| f.name.starts_with("engine map") && f.only_with.is_none()) {
+            assert!(fix.enabled(Purpose::Player, |_| true), "{}", fix.name);
+        }
+    }
+
+    #[test]
+    fn hook_purpose_preserves_selected_tools_in_tool_sessions() {
+        for purpose in [Purpose::Diagnosis, Purpose::Benchmark, Purpose::Preparation] {
+            for fix in FIXES.iter().filter(|f| f.tool_only) {
+                assert!(fix.enabled(purpose, |_| true), "{} in {purpose:?}", fix.name);
+                assert_eq!(fix.enabled(purpose, |_| false), fix.only_with.is_none(), "{}", fix.name);
+            }
+        }
+    }
 }
