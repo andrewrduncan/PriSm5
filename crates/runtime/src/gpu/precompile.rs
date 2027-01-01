@@ -2576,14 +2576,30 @@ fn learn(code_hash: u64, spec: &Spec) {
             true
         }
     });
-    if !new {
-        return;
+    if new {
+        STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
+        store_line(&format_line(code_hash, &s));
     }
-    STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
-    store_line(&format_line(code_hash, &s));
+    // (Also where the spec was known: 20 of 1,195 compute programs of a GTA VI store of 2027-01-01
+    // had their specs without their code, which then no start could prepare. Those with far
+    // functions, learned before their code could be kept, `shaders::farkept`.)
     if let Some(a) = LEARN_ADDR.with(|c| c.get()) {
         keep_code(a, code_hash);
     }
+}
+
+/// As in a store that knows a program's specs but not its code.
+#[cfg(test)]
+pub(crate) fn forget_code(h: u64) -> bool {
+    if let Some(m) = STORED_CODES.lock().as_mut() {
+        m.remove(&h);
+    }
+    CODES.lock().as_mut().is_some_and(|m| m.remove(&h).is_some())
+}
+
+#[cfg(test)]
+pub(crate) fn has_code(h: u64) -> bool {
+    CODES.lock().as_ref().is_some_and(|m| m.contains_key(&h))
 }
 
 thread_local! {

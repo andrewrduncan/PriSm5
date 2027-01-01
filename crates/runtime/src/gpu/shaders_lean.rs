@@ -3024,6 +3024,16 @@ mod joined_tests {
         let spec = p.tr.spec.clone();
         let made = shaders::translate_code_for_spec(&form, p.code_hash, spec.clone()).unwrap();
         assert_eq!(made.key, p.tr.key, "the translation the dispatch uses");
+        // Its code is kept with its specs, also where a store has those from before (until
+        // 2027-01-01 only with specs seen for the first time: 20 programs of a store had none).
+        use crate::gpu::precompile;
+        let insts = decode_named(&form, p.code_hash).unwrap();
+        let plan = shaders::kept_plan(&insts, p.code_hash, spec.user_sgprs, spec.user_base);
+        precompile::first_translation(code, &insts, &plan, p.code_hash, &spec);
+        assert!(precompile::has_code(p.code_hash), "kept as its specs are learned");
+        assert!(precompile::forget_code(p.code_hash));
+        precompile::first_translation(code, &insts, &plan, p.code_hash, &spec);
+        assert!(precompile::has_code(p.code_hash), "kept though its specs were known");
         let mut other = spec;
         other.wave64 = !other.wave64;
         assert!(shaders::translate_code_for_spec(&form, p.code_hash, other).is_err(), "the other wave size");
