@@ -21617,7 +21617,7 @@ pub struct Exec {
     /// checked, valid while the write generations are `tex_clean_tag`
     /// (`sync_textures`, as `clean_pages` for stage reads).
     tex_clean: super::fx::Set<(u64, u64)>,
-    tex_clean_tag: [u64; 2],
+    tex_clean_tag: [u64; 3],
     /// The last full draw a buffer-delta draw can take over, and the image
     /// signature vector reused (`draw::DrawDelta`).
     delta: draw::DrawDelta,
@@ -23668,7 +23668,7 @@ impl Exec {
                 clean_big: (0, 0, 0),
                 clean_tag: [u64::MAX; 3],
                 tex_clean: super::fx::Set::default(),
-                tex_clean_tag: [u64::MAX; 2],
+                tex_clean_tag: [u64::MAX; 3],
                 delta: Default::default(),
                 delta_sig: Vec::new(),
                 bind_reuse: None,
@@ -30293,7 +30293,8 @@ impl Exec {
         // queue's in-flight writes grow (`own_gen`, the in-flight notes):
         // consecutive commands mostly sample the same textures, and each
         // check of the in-flight writes takes their log's lock.
-        let tag = [self.own_gen, INFLIGHT.notes.load(Ordering::Acquire)];
+        // (And for one flip at most: the CPU's writes note nothing here, `check_borrowed`.)
+        let tag = [self.own_gen, INFLIGHT.notes.load(Ordering::Acquire), super::FRAMES.load(Ordering::Relaxed)];
         if tag != self.tex_clean_tag {
             self.tex_clean.clear();
             self.tex_clean_tag = tag;
