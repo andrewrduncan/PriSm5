@@ -268,6 +268,48 @@ mod store_tests {
     use super::*;
     use std::time::{Duration, SystemTime};
 
+    #[test]
+    fn a_startup_sweep_keeps_a_live_writers_temporary_until_rename() {
+        let dir = std::env::temp_dir().join(format!("prism5-live-translation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = lock_store(&dir).unwrap();
+        let stale = dir.join("abandoned.tmp");
+        std::fs::write(&stale, b"unfinished").unwrap();
+        std::fs::File::options().write(true).open(&stale).unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(2 * 86400)).unwrap();
+        let temporary = dir.join(format!("1-2.{}.0.tmp", std::process::id()));
+        let final_file = dir.join("1-2.tr");
+        let payload = b"the writer's complete translation";
+        let (ready, written) = std::sync::mpsc::channel();
+        let (rename, resume) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (temporary, final_file) = (&temporary, &final_file);
+            let writer = scope.spawn(move || {
+                // The write_entry boundary: bytes written, final rename still pending.
+                std::fs::write(temporary, payload).unwrap();
+                ready.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                std::fs::rename(temporary, final_file).unwrap();
+            });
+            written.recv_timeout(Duration::from_secs(5)).unwrap();
+            sweep_idle_temporaries(&dir);
+            assert!(temporary.is_file(), "a session's startup must not delete a live writer's file");
+            assert!(stale.is_file(), "even an old temporary is left while the store is in use");
+            rename.send(()).unwrap();
+            writer.join().unwrap();
+        });
+        assert_eq!(std::fs::read(&final_file).unwrap(), payload);
+        session.unlock().unwrap();
+        drop(session);
+        // With no session left, abandoned files of any age may go; finished output stays.
+        let fresh = dir.join("fresh-but-abandoned.tmp");
+        std::fs::write(&fresh, b"unfinished").unwrap();
+        sweep_idle_temporaries(&dir);
+        assert!(!stale.exists() && !fresh.exists());
+        assert_eq!(std::fs::read(&final_file).unwrap(), payload);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Three translator versions in one home: each finds its store again while they fit beside
     /// each other, and past that the longest unused goes, never the one in use.
     #[test]
@@ -442,6 +484,21 @@ fn store_dir(base: &std::path::Path) -> Result<PathBuf, String> {
     Ok(base.join(rdna::SOURCE_HASH))
 }
 
+/// Publish a writable store only after its session lock is held. A startup sweep must
+/// precede that publication, and must leave another session's temporary files alone.
+fn open_store_dir(dir: PathBuf, sweep: bool) -> Result<(), String> {
+    static OPENING: Mutex<()> = Mutex::new(());
+    let _opening = OPENING.lock();
+    if DIR.get().is_some() {
+        return Err("translation store already initialized".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if sweep { sweep_idle_temporaries(&dir); }
+    let file = lock_store(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    *IN_USE.lock() = Some(file);
+    DIR.set(dir).map_err(|_| "translation store already initialized".into())
+}
+
 pub fn set_dir(base: PathBuf) {
     let dir = match store_dir(&base) {
         Ok(dir) => dir,
@@ -451,10 +508,10 @@ pub fn set_dir(base: PathBuf) {
         }
     };
     FRESH.store(!dir.exists(), Ordering::Relaxed);
-    if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
+    if let Err(e) = open_store_dir(dir.clone(), true) {
+        crate::warn!("translation store: {e}");
         return;
     }
-    mark_used(&dir);
     // (Hole bits of earlier starts: kept per translator version, beside its translations.)
     super::holes::open_store(&dir);
     preload(&dir);
@@ -463,11 +520,6 @@ pub fn set_dir(base: PathBuf) {
         let (mut n, mut bytes) = (0u64, 0u64);
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
-                // (A write a run did not finish: its temporary file.)
-                if e.path().extension().is_some_and(|x| x == "tmp") {
-                    let _ = std::fs::remove_file(e.path());
-                    continue;
-                }
                 // (The lists of loads, `preload`, are not translations.)
                 if e.path().extension().is_none_or(|x| x != "tr") {
                     continue;
@@ -503,10 +555,17 @@ fn lock_store(store: &std::path::Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn mark_used(store: &std::path::Path) {
-    match lock_store(store) {
-        Ok(file) => *IN_USE.lock() = Some(file),
-        Err(e) => crate::warn!("translation store {}: not marked as in use: {e}", store.display()),
+/// A session keeps `used` shared until it ends. Only an idle store may lose
+/// unfinished writes: file age says nothing about a live writer paused before rename.
+fn sweep_idle_temporaries(store: &std::path::Path) {
+    let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join(USED_FILE)) else { return };
+    if file.try_lock().is_err() { return; }
+    if let Ok(rd) = std::fs::read_dir(store) {
+        for e in rd.flatten() {
+            if e.path().extension().is_some_and(|x| x == "tmp") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 }
 
@@ -557,9 +616,7 @@ fn prune_others(base: &std::path::Path, own: &std::path::Path, budget: u64) -> (
 #[cfg(any(unix, test))]
 pub(super) fn open_prebuild(base: PathBuf) -> Result<(), String> {
     let dir = store_dir(&base)?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    mark_used(&dir);
-    DIR.set(dir).map_err(|_| "translation store already initialized".into())
+    open_store_dir(dir, false)
 }
 
 /// Reads the store's files ahead into the page cache (`read_ahead`): in GTA VI's first
