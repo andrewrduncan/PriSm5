@@ -2065,8 +2065,8 @@ fn hole_pieces_line() -> String {
 /// The pieces (address, bytes) the guest has mapped in [from, end), for a range whose first mapped
 /// run ends at `from`; None: nothing there, or more than `HOLE_PIECES_MAX`. Each thread keeps its
 /// answers while the guest's mappings stand.
-fn pieces_behind(from: u64, end: u64) -> Option<Arc<[(u64, u64)]>> {
-    type Kept = ((u64, u64), HashMap<(u64, u64), Option<Arc<[(u64, u64)]>>>);
+fn pieces_behind(from: u64, end: u64) -> Option<std::sync::Arc<[(u64, u64)]>> {
+    type Kept = ((u64, u64), HashMap<(u64, u64), Option<std::sync::Arc<[(u64, u64)]>>>);
     thread_local! {
         static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::new(((u64::MAX, 0), HashMap::new()));
     }
