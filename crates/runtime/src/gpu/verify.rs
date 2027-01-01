@@ -236,7 +236,10 @@ fn inline_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     let word = inline_fill_word(&p.insts)?;
     let d = Vsharp::decode(&p.user[0..4]);
     let whole = d.dst_sel == 0xFAC && dword_components(d.format).is_some_and(|n| d.stride == 4 * n);
-    whole.then(|| ((d.base, d.num_records as u64 * d.stride as u64), word))
+    // (Asked here as well as in `full_fill_range`: `whole_fill_value` notes the range as the
+    // constant on this answer alone, and a store past an offset leaves its first bytes as they were.)
+    let plain = !d.add_tid && d.raw[1] >> 30 == 0 && d.oob_select <= 1 && flat_store(p, p.tr.spec.cs_local_size[0].max(1)).is_ok();
+    (whole && plain).then(|| ((d.base, d.num_records as u64 * d.stride as u64), word))
 }
 
 /// The word `inline_fill_value`'s kernel stores (0 or -1), when its code is that kernel: the four
@@ -815,6 +818,15 @@ fn flat_index(p: &Prepared, groups: [u32; 3], local: [u32; 3]) -> Result<(), &'s
     if groups[1] > 1 || groups[2] > 1 || local[1] > 1 || local[2] > 1 || !lx.is_power_of_two() {
         return Err("not a one-dimensional dispatch of a power-of-two group size");
     }
+    flat_store(p, lx)
+}
+
+/// The code's half of `flat_index`, for groups of `lx` threads: the index is the flattened thread
+/// id, and the store adds no offset to it.
+fn flat_store(p: &Prepared, lx: u32) -> Result<(), &'static str> {
+    if !lx.is_power_of_two() {
+        return Err("not a power-of-two group size");
+    }
     // The workgroup id X follows the user SGPRs (COMPUTE_PGM_RSRC2.TGID_X_EN).
     let rsrc2 = p.tr.spec.cs_rsrc2;
     if rsrc2 & (1 << 7) == 0 {
@@ -1275,18 +1287,39 @@ mod tests {
     fn the_fill_with_an_inline_word_covers_its_threads() {
         // (32_32_32_32_UINT 75, stride 16, 4096 records, unswizzled.)
         let user = |format: u32, stride: u32| [0x10000, stride << 16, 4096, 0xFAC | format << 12];
-        let fill = |u: [u32; 4], threads| {
+        let fill_with = |change: fn(&mut [u32; 11]), u: [u32; 4], threads| {
             // (Four user registers: the workgroup id X comes in s4.)
             let mut code = INLINE_FILL_CODE;
             code[1] = code[1] & !0x1ff | 4;
+            change(&mut code);
             let p = prepared(&code[..9], &u, vec![rdna::translate::ResSpec::Buffer { format: (u[3] >> 12 & 0x7F) as u8, dst_sel: 0xFAC }]);
             (full_fill(&p, [16, 1, 1], [64, 1, 1], threads), whole_fill_value(&p, true, threads))
         };
+        let fill = |u, threads| fill_with(|_| {}, u, threads);
         let (part, whole) = fill(user(75, 16), 1024);
         assert_eq!(part, Some((0x10000, 1024 * 16, 0)));
         assert_eq!(whole, None, "three quarters of the buffer are not written");
         assert_eq!(fill(user(75, 32), 1024).0, None, "16 of 32 bytes an element keep what they held");
         assert_eq!(fill(user(56, 4), 1024).0, None, "a converting format");
+        // Every record reached: the whole range is the constant.
+        let all = ((0x10000, 4096 * 16), 0);
+        assert_eq!(fill(user(75, 16), 4096), (Some((0x10000, 4096 * 16, 0)), Some(all)));
+        // What leaves bytes as they were, or puts the elements elsewhere, is a fill to neither
+        // question (CODEX-MW4's review of db9a08232: the second took them all).
+        let refused = |change, u, why: &str| assert_eq!(fill_with(change, u, 4096), (None, None), "{why}");
+        refused(|c| c[6] |= 4, user(75, 16), "a byte offset in the store");
+        refused(|c| c[6] |= 1 << 12, user(75, 16), "an offset register beside the index");
+        refused(|c| c[7] = c[7] & !(0xff << 24) | 5 << 24, user(75, 16), "a scalar offset register");
+        refused(|c| c[1] = c[1] & !0x1ff | 5, user(75, 16), "an index not from the workgroup id");
+        refused(|c| c[1] = c[1] & !(0x1ff << 9) | (128 + 5) << 9, user(75, 16), "groups of 32 in the index, of 64 in the dispatch");
+        let with = |k: usize, bits: u32| {
+            let mut u = user(75, 16);
+            u[k] |= bits;
+            u
+        };
+        refused(|_| {}, with(1, 1 << 31), "swizzled addressing");
+        refused(|_| {}, with(3, 1 << 23), "the thread id added to the index");
+        refused(|_| {}, with(3, 2 << 28), "indices not checked against the records");
     }
 
     #[test]
