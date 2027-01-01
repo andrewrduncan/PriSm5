@@ -9853,6 +9853,13 @@ static SUB_HASHES: Mutex<Option<HashMap<ImageKey, (std::time::Instant, Vec<u64>)
 /// (`tune upload_parts`; SUB_UNMAPPED: not mapped then, SUB_NONE: unknown).
 static SUB_SUMS: Mutex<Option<HashMap<ImageKey, Vec<u64>>>> = Mutex::new(None);
 const SUB_NONE: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+/// The image of `key` took contents another way than by an upload: the sums of its last one no
+/// longer say what it holds.
+fn other_contents(key: &ImageKey) {
+    if let Some(m) = SUB_SUMS.lock().as_mut() {
+        m.remove(key);
+    }
+}
 /// Partial re-uploads' candidates left out as unchanged (their hash).
 static SUB_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUB_CHECKS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -19165,6 +19172,9 @@ impl Images {
             if !super::track::is_dirty(region) || img.overwritten {
                 continue;
             }
+            // (It held the GPU's contents meanwhile: what its parts were at their last upload says
+            // nothing of them now.)
+            other_contents(&key);
             let img = self.map.get_mut(&key).unwrap();
             img.gpu_written = false;
             img.source = Some(region);
@@ -23760,9 +23770,7 @@ impl Images {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             // (What its parts' bytes are now is not known here.)
-            if let Some(m) = SUB_SUMS.lock().as_mut() {
-                m.remove(k);
-            }
+            other_contents(k);
             OVERWRITE_IN_STREAM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -23835,6 +23843,9 @@ impl Images {
                     let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
                 });
+                // (Cleared, not uploaded: with the sums of its last upload kept, the same bytes
+                // written again counted as unchanged and the image stayed black.)
+                other_contents(k);
                 self.overwrite_clears += 1;
                 "cleared (zeros)"
             } else if let (Some(t), false) = (layout, is_depth(k.format)) {
@@ -29443,6 +29454,77 @@ mod promote_tests {
         assert_eq!(used([0x22, 0x44]), [N / 2, N / 2], "marked at its beginning: half the new bytes");
         drop(read);
         assert!(super::super::tune::set("read_mark_end", 1));
+    }
+
+    /// A texture whose memory the GPU clears through a buffer, and whose first bytes the CPU then
+    /// writes again: the image shows them. The sums of its first upload (`SUB_SUMS`) said that
+    /// nothing had changed, and it stayed black (until 2027-01-01).
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_textures_bytes_come_back_after_a_buffer_clear() {
+        const W: u32 = 64;
+        const N: usize = (W * W) as usize;
+        const LEN: u64 = N as u64 * 4;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0900_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 56, 9, W, W, 1, 9, 0xfac);
+        let key = Images::key_of(&t).unwrap();
+        let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "other contents test").unwrap();
+        let put = |v: u8| unsafe { std::ptr::write_bytes(::platform::guestspace::host(base) as *mut u8, v, LEN as usize) };
+        let mark = || super::super::track::cpu_range(base, LEN, None);
+        let (dst, _m, at) = hal::host_buffer(LEN, hal::BufUsage::TRANSFER_DST).unwrap();
+        // How many of the image's texels hold `v`.
+        let held = |image: hal::Image, v: u8| {
+            with(|im| {
+                im.one_shot(|cmd| {
+                    let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                    let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                    let all = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 } };
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, dst, &[all]);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+                });
+            });
+            let got = unsafe { std::slice::from_raw_parts(at as *const u32, N) };
+            got.iter().filter(|&&x| x == u32::from_ne_bytes([v; 4])).count()
+        };
+        // Used in a new frame: how many of its texels hold `v`.
+        let used = |v: u8| {
+            super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            defer_refreshes(false);
+            let image = with(|im| {
+                im.check_borrowed(std::iter::once(&t));
+                im.view_as(&t, false, 1, None).unwrap().1
+            });
+            finish_refreshes().unwrap();
+            handed_wait();
+            flush_uploads();
+            held(image, v)
+        };
+        put(0x11);
+        assert_eq!(used(0x11), N);
+        // (Marked with the same bytes: the sums are known after it.)
+        for _ in 0..3 {
+            mark();
+            assert_eq!(used(0x11), N);
+        }
+        put(0);
+        with(|im| {
+            assert!(im.borrow_written(&t), "taken over");
+            im.reload_overwritten(&[key]);
+        });
+        // (Read as it is: a use here would find the write of the zeros above, and load them.)
+        assert_eq!(held(with(|im| im.map[&key].image), 0), N, "cleared");
+        put(0x11);
+        mark();
+        assert_eq!(used(0x11), N, "its first bytes again");
     }
 
     /// An array and a volume with mips, the GPU's in system memory: neither moves while a batch is
