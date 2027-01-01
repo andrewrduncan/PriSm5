@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.2.17
+
+### Assassin's Creed Black Flag Resynced
+
+- **The opening films and the notices on black no longer flash.** Every few pictures showed the brightness of an older one. The cause was in the code all systems share; we have checked the repair on Linux, not yet on a Mac.
+- Still wrong on Linux: people's bodies come and go from picture to picture in the first ship scene, and some loading text turns green.
+
+### Metal Gear Solid: Master Collection Vol. 1
+
+- The missing sounds play now: the main menu has its music from the first moment.
+
+### Ghost of Yōtei
+
+- The far mountains show in the Quality and Ray Tracing modes too.
+- 263 more shaders are built before you play, so fewer have to be built during the game.
+- Still wrong: dark blotches can show in smoke, and one scene lacks its flowers.
+
+### Grand Theft Auto VI
+
+- Giving back memory could hold up the whole game for a moment. That is gone in our test starts.
+
+### SILENT HILL: The Short Message
+
+- Waits that ask for no time at all cost much less, which leaves the processor freer and adds a little speed (about 28 frames a second in the first room, RX 9070 XT, Linux).
+
+### Known fault
+
+- Resident Evil Requiem: since 0.2.16 a lit banner in the first street can flicker between bright and dark. We have seen it on a Radeon 8060S and are looking for the cause.
+
 ## 0.2.16
 
 ### All games
