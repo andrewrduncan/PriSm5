@@ -269,6 +269,32 @@ mod store_tests {
     use std::time::{Duration, SystemTime};
 
     #[test]
+    fn a_store_without_a_session_lock_still_keeps_translations() {
+        const NAME: &str = "gpu::trcache::store_tests::a_store_without_a_session_lock_still_keeps_translations";
+        const CHILD: &str = "PRISM_TRCACHE_UNLOCKED_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"]).env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("prism5-unlocked-store-{}", std::process::id()));
+        // A directory in place of the lock file refuses the lock even for root.
+        std::fs::create_dir_all(dir.join(USED_FILE)).unwrap();
+        let unfinished = dir.join("unfinished.tmp");
+        std::fs::write(&unfinished, b"leave without a lock").unwrap();
+        open_store_dir(dir.clone(), true).unwrap();
+        assert_eq!(DIR.get(), Some(&dir));
+        assert!(IN_USE.lock().is_none());
+        assert!(unfinished.is_file(), "without a session lock no sweep may run");
+        let tr = super::super::shaders::translate_code_unkept(&[0xbf81_0000], 0x1234, rdna::translate::Spec::compute([1, 1, 1])).unwrap();
+        store_prebuilt(0x1234, 0x5678, &tr.out).unwrap();
+        let kept = load(0x1234, 0x5678).expect("a refused lock must not disable the store");
+        assert_eq!(encode(&kept, 0x1234, 0x5678), encode(&tr.out, 0x1234, 0x5678));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_startup_sweep_keeps_a_live_writers_temporary_until_rename() {
         let dir = std::env::temp_dir().join(format!("prism5-live-translation-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -484,8 +510,8 @@ fn store_dir(base: &std::path::Path) -> Result<PathBuf, String> {
     Ok(base.join(rdna::SOURCE_HASH))
 }
 
-/// Publish a writable store only after its session lock is held. A startup sweep must
-/// precede that publication, and must leave another session's temporary files alone.
+/// Try the session lock before sweeping or publishing. A filesystem without locks
+/// still keeps translations, but cannot safely clean up unfinished writes.
 fn open_store_dir(dir: PathBuf, sweep: bool) -> Result<(), String> {
     static OPENING: Mutex<()> = Mutex::new(());
     let _opening = OPENING.lock();
@@ -493,9 +519,20 @@ fn open_store_dir(dir: PathBuf, sweep: bool) -> Result<(), String> {
         return Err("translation store already initialized".into());
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if sweep { sweep_idle_temporaries(&dir); }
-    let file = lock_store(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    *IN_USE.lock() = Some(file);
+    let file = lock_store(&dir).and_then(|file| {
+        if sweep {
+            // No writer can see DIR yet. Release our own shared lock so the sweep
+            // can ask for exclusive access; another session keeps its shared one.
+            file.unlock()?;
+            sweep_idle_temporaries(&dir);
+            file.lock_shared()?;
+        }
+        Ok(file)
+    });
+    match file {
+        Ok(file) => *IN_USE.lock() = Some(file),
+        Err(e) => crate::warn!("translation store {}: session lock unavailable ({e}); store remains enabled", dir.display()),
+    }
     DIR.set(dir).map_err(|_| "translation store already initialized".into())
 }
 
