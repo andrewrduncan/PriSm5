@@ -10,23 +10,35 @@
 - Every change takes effect at once, with no restart, and is kept in `pcsettings.txt`, the same file the app writes. Changed values are marked until you apply them; closing the panel drops changes not applied.
 - Every setting is global: one value for all games.
 
-### Console settings
+### The PriSm5 app's Settings
 
-In [the PriSm5 app](prism5-os.md), **Settings > Console settings** is what PriSm5 tells games about your console and TV. Each game decides what to do with it; changes take effect the next time a game starts.
+In [the PriSm5 app](prism5-os.md), Settings has six tabs. L1 and R1 (LB and RB; Q and E or Page Up and Page Down on a keyboard) move between them.
+
+**Console**: what PriSm5 tells games about your console and TV. Each game decides what to do with it; changes take effect the next time a game starts.
 
 - **TV resolution** (4K or 1080p): only some games ask for this; at 1080p some of them may draw less and run faster, others look the same or softer. A game asks when its `sce_sys/param.json` has bit 4 of `attribute3` set (likely, not proven on a real PS5); any other game always hears 4K.
-- **HDR**, **HDR range maximum**, **HDR peak brightness**, **HDR full-screen brightness** and **HDR black level**: what games that use HDR are told about your screen (kept in `advanced.txt`).
+- **HDR**: Automatic or Off. While it is not Off, **HDR range maximum**, **HDR peak brightness**, **HDR full-screen brightness** and **HDR black level** tell games that use HDR about your screen; find them with Calibrate HDR in the in-game menu.
+- **Reset**: these back to their defaults, nothing else.
 
-### Display
+**Display**: how games are shown on this screen.
 
-**Settings > Display** is what PriSm5 does with the finished picture on this screen.
-
-- **Window mode**: a window, borderless fullscreen or (Windows) exclusive fullscreen.
+- **Window mode**: a window, borderless fullscreen or (Windows) exclusive fullscreen. It is the only fullscreen setting: the app's old "Start games fullscreen" was moved to it once (on: your fullscreen kind, else borderless; off: a window).
 - **Monitor**: the monitor games open on, when there is more than one.
 - **Screen refresh rate** (Windows, exclusive fullscreen): your screen's own refresh rate; games are not told about it. Games always run at the desktop's resolution.
 - **Frame rate limit**: 60 fps is the game's own. 30 gives a steadier picture and less heat if a game can't hold 60; it doesn't make a slow game faster. Uncapped: some games may run too fast. Automatic keeps 60 where this computer holds it and 30 where it does not.
 - **Sharpening**: changes the finished picture only.
 - **Texture memory**: smaller textures, less video memory.
+- **Reset**: these back to their defaults, nothing else.
+
+**Controller**: touch mode and the buttons that open the in-game menu ([Controls](controls.md)).
+
+**Folders**: games, add-ons and saves folders, and on Windows the shader cache folder.
+
+**System**: Shader progress, Build shaders before playing, the two pause settings, This computer, Updates, Add PriSm5 to Steam, logs and Quit.
+
+**Advanced**: change these only if a game has problems; a wrong choice can stop games from working. Graphics address range, Video memory limit and Shaders still compiling (Windows and Linux), and the PriSm5 program. **Reset all to Automatic** resets only these.
+
+Every setting is global: one value for all games. A game with a folder of its own (per-game folders from older versions) keeps only its saves and shaders there; PriSm5 gives it the shared settings at each start, and what its in-game panel changed becomes the shared setting when it ends.
 
 PriSm5 has no render resolution, upscaler or output resolution setting: a PS5 game chooses its own render size. Values an older version kept for them are not used.
 

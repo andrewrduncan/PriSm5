@@ -122,17 +122,27 @@ impl App {
     fn leave_startup(&mut self) {
         self.win.cache_problem = None;
         self.last_prepare = setup_core::shaders::LastRun::load(&self.paths);
-        self.go(if self.cfg.no_games_folder() { Screen::Settings } else { Screen::Home });
+        if self.cfg.no_games_folder() {
+            self.open_tab(Screen::Folders);
+        } else {
+            self.go(Screen::Home);
+        }
     }
 
     // ---- Rows on the shared pages ----
 
-    /// Settings' rows: the shader cache folder, Uninstall PriSm5.
-    pub(crate) fn windows_settings_rows(&self) -> Vec<Row> {
+    /// The Folders tab's row: the shader cache folder.
+    pub(crate) fn windows_folder_rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         if cachemove::offered(&self.paths) {
             rows.push(Row::action("cache", "Shader cache folder").value(setup_core::short(&self.paths.cache, 56)));
         }
+        rows
+    }
+
+    /// The System tab's row: Uninstall PriSm5.
+    pub(crate) fn windows_system_rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
         if uninstall::offered(&self.paths) {
             rows.push(Row::action("uninstall-prism5", "Uninstall PriSm5…"));
         }
@@ -352,7 +362,8 @@ impl App {
     /// Back from this module's pages: the page shown then (None: Back does nothing here).
     pub(crate) fn windows_back(&self) -> Option<Option<Screen>> {
         Some(match self.screen {
-            Screen::CacheFolder | Screen::PrismUninstall => Some(Screen::Settings),
+            Screen::CacheFolder => Some(Screen::Folders),
+            Screen::PrismUninstall => Some(Screen::Settings),
             Screen::CacheConfirm => Some(Screen::CacheFolder),
             Screen::PrismUninstallSaves => Some(Screen::PrismUninstall),
             // (Answered before anything else; and nothing is left to go back to.)

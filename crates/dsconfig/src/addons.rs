@@ -349,14 +349,14 @@ pub fn identify(path: &Path) -> Identity {
                         id.label = Some(l);
                         id.title_id = id.title_id.or(t);
                     } else if cid.len() >= 16 {
-                        id.label = label_at(cid[cid.len() - 16..].as_bytes());
+                        id.label = label_at(&cid.as_bytes()[cid.len() - 16..]);
                     }
                     id.name = title_name(&v);
                 }
                 None => match pkg.map(|p| (p.content_id().to_string(), p.title_id().to_string())) {
                     Some((cid, title)) if cid.len() >= 16 => {
                         id.kind = if eboot { Kind::Game } else { Kind::Addon };
-                        id.label = label_at(cid[cid.len() - 16..].as_bytes());
+                        id.label = label_at(&cid.as_bytes()[cid.len() - 16..]);
                         id.title_id = Some(title).filter(|t| !t.is_empty());
                     }
                     _ => id.problem = Some("Its sce_sys/param.json cannot be read.".into()),

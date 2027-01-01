@@ -85,21 +85,20 @@ You can change any of these pictures in Steam: right-click the entry in the libr
 
 ## Settings
 
-Options (or F1) opens Settings:
+Options (or F1) opens Settings. It has six tabs; L1 and R1 (LB and RB; Q and E, or Page Up and Page Down, on a keyboard) move between them from any row, and Circle goes back to the games. Every setting is global: one value for all games. See [Settings](settings.md#the-prism5-apps-settings).
 
-- **Games folders**: where your games are. Add as many folders as you like; choose one to remove it from the list (nothing in it is touched). A folder that is not there now shows **Not connected**.
-- **Add-ons folders**: where your add-on packages are. By default, an `Add-ons` folder in each games folder; **Use the default** goes back to that. See [Add-ons](#add-ons-dlc).
-- **Saves folder**: where every game's saves go, shared by the PriSm5 app, installed games and Steam entries. **Use PriSm5's own saves folder** goes back to the default. (Older versions could keep each game in its own folder, `<saves folder>/<game>`; that keeps working until you choose **Stop using per-game folders**.)
-- **Start games fullscreen**: on by default.
-- **Console settings**: what PriSm5 tells games about your console and TV; each game decides what to do with it, from its next start. **TV resolution** (4K or 1080p) is told only to games that ask for it; at 1080p some of them may draw less and run faster, others look the same or softer. The HDR settings are here too (no longer under Advanced). See [Settings](settings.md#console-settings).
-- **Display**: what PriSm5 does with the finished picture on this screen: window mode, monitor, the screen's refresh rate (Windows exclusive fullscreen), frame rate limit, sharpening and texture memory, with **Reset settings** and the settings folder. See [Settings](settings.md#display).
-- Every setting is global: one value for all games. There is no render resolution, upscaler or output resolution setting: a PS5 game chooses its own render size, and values an older version kept for them are not used.
-- **This computer**: processor, memory (and on a Mac, Rosetta 2) and advice about them.
-- **Shader cache folder** (Windows): moves the prepared shaders and logs to another drive, or back.
-- **PriSm5 program**: the `prism5` program that starts games. By default, the one beside the app.
-- **Updates**: see [Updates](#updates).
-- **Add PriSm5 to Steam**: see [Steam](#steam).
-- **Open logs**, **Look for games again**, **Uninstall PriSm5…** (Windows), **Quit**.
+- **Console**: what PriSm5 tells games about your console and TV; each game decides what to do with it, from its next start. **TV resolution** (4K or 1080p) is told only to games that ask for it. The HDR settings, with the brightness rows shown while HDR is not Off. **Reset**.
+- **Display**: how games are shown on this screen: window mode, monitor, the screen's refresh rate (Windows exclusive fullscreen), frame rate limit, sharpening and texture memory. **Reset**.
+- **Controller**: touch mode and the buttons that open the in-game menu.
+- **Folders**:
+  - **Games folders**: where your games are. Add as many folders as you like; choose one to remove it from the list (nothing in it is touched). A folder that is not there now shows **Not connected**.
+  - **Add-ons folders**: where your add-on packages are. By default, an `Add-ons` folder in each games folder; **Use the default** goes back to that. See [Add-ons](#add-ons-dlc).
+  - **Saves folder**: where every game's saves go, shared by the PriSm5 app, installed games and Steam entries. **Use PriSm5's own saves folder** goes back to the default. (Older versions could keep each game in its own folder, `<saves folder>/<game>`; that keeps working for saves and shaders until you choose **Stop using per-game folders**. Settings are shared even then.)
+  - **Shader cache folder** (Windows): moves the prepared shaders and logs to another drive, or back.
+- **System**: Shader progress, Build shaders before playing, Pause while the in-game panel is open, Pause when another app is in front, **This computer** (processor, memory, advice), **Updates** (see [Updates](#updates)), **Add PriSm5 to Steam** (see [Steam](#steam)), **Look for games again**, **Open logs**, **Open the settings folder**, **Uninstall PriSm5…** (Windows) and **Quit PriSm5**.
+- **Advanced**: settings that can stop games from working, here in case one helps a game run: Graphics address range, Video memory limit and Shaders still compiling (Windows and Linux), and the **PriSm5 program** that starts games (by default the one beside the app). **Reset all to Automatic** resets only these.
+
+Circle on the home screen asks **Quit PriSm5?**, so you can quit without opening Settings.
 
 The app's own settings are kept in `os.txt` in PriSm5's user folder (`~/.local/share/PriSm5` on Linux and macOS, `%APPDATA%\PriSm5` on Windows). Each game's output from its last start is in `os-logs/<game>.log` in PriSm5's cache folder.
 

@@ -49,11 +49,16 @@ pub enum Screen {
     Options,
     /// "Do you own this game?" before its first start.
     Confirm,
+    /// Settings' tabs (`TABS`): System (everyday settings), Display (what PriSm5 does with the
+    /// finished picture), Console (what games are told about the console and TV, `console`),
+    /// Folders and Advanced. (The Controller tab is `Controller`, below.)
     Settings,
-    /// Settings' Display: what PriSm5 does with the finished picture, every game's defaults.
     Display,
-    /// Settings' Console settings: what games are told about the console and TV (`console`).
     Console,
+    Folders,
+    Advanced,
+    /// "Quit PriSm5?" (Circle on the home screen).
+    QuitConfirm,
     /// "Stop using per-game folders?"
     PerGameConfirm,
     /// "Reset settings?"
@@ -112,9 +117,12 @@ impl Screen {
             "home" => Screen::Home,
             "options" => Screen::Options,
             "confirm" => Screen::Confirm,
-            "settings" => Screen::Settings,
+            "settings" | "system" => Screen::Settings,
             "display" => Screen::Display,
             "console" => Screen::Console,
+            "folders" => Screen::Folders,
+            "advanced" => Screen::Advanced,
+            "quit" => Screen::QuitConfirm,
             "computer" => Screen::Computer,
             "saves" => Screen::Saves,
             "install" => Screen::Install,
@@ -136,6 +144,24 @@ impl Screen {
         })
     }
 
+    /// Which of Settings' tabs this is.
+    pub fn tab(self) -> Option<usize> {
+        TABS.iter().position(|t| *t == self)
+    }
+
+    /// A tab's name on the tab bar.
+    pub fn tab_name(self) -> &'static str {
+        match self {
+            Screen::Console => "Console",
+            Screen::Display => "Display",
+            Screen::Controller => "Controller",
+            Screen::Folders => "Folders",
+            Screen::Settings => "System",
+            Screen::Advanced => "Advanced",
+            _ => "",
+        }
+    }
+
     /// A list screen (rows from `App::page`).
     fn is_list(self) -> bool {
         !matches!(self, Screen::Home | Screen::Playing | Screen::Converting | Screen::Installing | Screen::CacheMoving | Screen::ComboRecord | Screen::TouchTest)
@@ -147,8 +173,6 @@ impl Screen {
             Screen::Install => "install",
             Screen::Shaders => "shaders",
             Screen::Saves => "saves",
-            Screen::Display => "display",
-            Screen::Console => "console",
             Screen::Computer => "computer",
             Screen::ConvertAsk => "convert",
             Screen::SteamConfirm => "steam-add",
@@ -160,7 +184,6 @@ impl Screen {
             Screen::PrismUninstall => "uninstall-prism5",
             Screen::Updates => "updates",
             Screen::UpdateNotes => "update-notes",
-            Screen::Controller => "controller",
             Screen::GamesFolders => "games-folders",
             Screen::AddonsFolders => "addons-folders",
             Screen::TouchTest => "touch-test",
@@ -168,6 +191,10 @@ impl Screen {
         }
     }
 }
+
+/// Settings' tabs, in their order on the tab bar; L1 and R1 (Q and E, Page Up and Page Down)
+/// move between them.
+pub const TABS: [Screen; 6] = [Screen::Console, Screen::Display, Screen::Controller, Screen::Folders, Screen::Settings, Screen::Advanced];
 
 pub(crate) struct Running {
     exit: Arc<Mutex<Option<i32>>>,
@@ -177,6 +204,9 @@ pub(crate) struct Running {
     progress: PathBuf,
     /// When it was started (for the time shown while it starts).
     began: std::time::Instant,
+    /// Where it reads its settings (`Config::game_paths`): what its panel changed there is taken
+    /// back at its end (`config::take_back_settings`).
+    game_paths: Paths,
 }
 
 /// `--shot`: the window written to a PNG once the games are read and `after` has passed.
@@ -258,6 +288,10 @@ pub struct App {
     pub(crate) modes: crate::pages::Modes,
     /// Console settings while that page is shown.
     pub(crate) console: crate::console::Console,
+    /// The Settings tab shown last (Options opens Settings on it).
+    pub(crate) last_tab: Screen,
+    /// The tab whose Reset is being asked about (`Screen::ResetConfirm`).
+    pub(crate) reset_tab: Screen,
     /// The chosen game's saves page, and the backup asked to be restored.
     pub(crate) saves_view: Option<crate::pages::SavesView>,
     pub(crate) restore: usize,
@@ -335,6 +369,8 @@ impl App {
             display: None,
             modes: Default::default(),
             console: Default::default(),
+            last_tab: Screen::Console,
+            reset_tab: Screen::Display,
             saves_view: None,
             restore: 0,
             steam: Default::default(),
@@ -347,8 +383,9 @@ impl App {
             crate::single::listen(l, app.front.clone(), move || c3.request_repaint());
         }
         app.rescan(&ctx);
+        app.move_start_fullscreen();
         if app.cfg.no_games_folder() {
-            app.go(Screen::Settings);
+            app.open_tab(Screen::Folders);
         }
         app.windows_startup();
         app.update_startup(upd, shooting, single_port);
@@ -486,7 +523,8 @@ impl App {
                 });
                 self.pad.pause(true);
                 let file = g.e.file.clone();
-                self.running = Some(Running { exit, title: g.e.title.clone(), log: crate::launch::log_file(&self.paths, &g.e), progress: crate::launch::progress_file(&self.paths, &g.e), began: std::time::Instant::now() });
+                let game_paths = self.cfg.game_paths(&self.paths, g.e.stem());
+                self.running = Some(Running { exit, title: g.e.title.clone(), log: crate::launch::log_file(&self.paths, &g.e), progress: crate::launch::progress_file(&self.paths, &g.e), began: std::time::Instant::now(), game_paths });
                 self.screen = Screen::Playing;
                 self.cfg.played(&file);
                 self.save_cfg();
@@ -522,6 +560,9 @@ impl App {
         };
         let r = self.running.take().unwrap();
         self.pad.pause(false);
+        if let Err(e) = crate::config::take_back_settings(&self.paths, &r.game_paths) {
+            self.toast(format!("Could not keep the settings changed in the game: {e}"));
+        }
         // (Presses made during the game are not answered here.)
         self.drop_presses();
         self.focused = false;
@@ -571,9 +612,11 @@ impl App {
 
     /// `--screen`: a page shown as its row would open it.
     fn open_screen(&mut self, s: Screen, ctx: &egui::Context) {
+        if s.tab().is_some() {
+            self.open_tab(s);
+            return;
+        }
         let id = match s {
-            Screen::Display => "display",
-            Screen::Console => "console",
             Screen::Saves => "saves",
             Screen::Install => "install",
             Screen::CacheFolder => "cache",
@@ -590,6 +633,17 @@ impl App {
     /// One move from the controller or the keyboard.
     fn act(&mut self, a: Action, ctx: &egui::Context) {
         let n = self.games.len();
+        // (L1 and R1 change Settings' tab from any row of it; elsewhere they are Left and Right.)
+        if let (Some(i), Action::PrevTab | Action::NextTab) = (self.screen.tab(), a) {
+            let m = TABS.len();
+            self.open_tab(TABS[if a == Action::PrevTab { (i + m - 1) % m } else { (i + 1) % m }]);
+            return;
+        }
+        let a = match a {
+            Action::PrevTab => Action::Left,
+            Action::NextTab => Action::Right,
+            a => a,
+        };
         match self.screen {
             Screen::Playing => {}
             Screen::Home => match a {
@@ -597,8 +651,9 @@ impl App {
                 Action::Right if self.sel + 1 < n => self.select(self.sel + 1),
                 Action::Accept => self.play(false),
                 Action::Options if n > 0 => self.go(Screen::Options),
-                Action::Menu | Action::Up => self.go(Screen::Settings),
+                Action::Menu | Action::Up => self.open_tab(self.last_tab),
                 Action::Down => self.open_update_notice(),
+                Action::Back => self.go(Screen::QuitConfirm),
                 _ => {}
             },
             Screen::Converting => {
@@ -639,6 +694,7 @@ impl App {
                         }
                     }
                     Action::Back | Action::Options | Action::Menu => self.back(),
+                    Action::PrevTab | Action::NextTab => {}
                     Action::Accept => {
                         if let Some(r) = rows.get(self.row).filter(|r| r.selectable()).cloned() {
                             self.activate(&r, ctx);
@@ -662,7 +718,7 @@ impl App {
     fn keyboard(&self, ctx: &egui::Context) -> Vec<Action> {
         use egui::Key::*;
         ctx.input(|i| {
-            [(ArrowLeft, Action::Left), (ArrowRight, Action::Right), (ArrowUp, Action::Up), (ArrowDown, Action::Down), (Enter, Action::Accept), (Space, Action::Accept), (Escape, Action::Back), (Backspace, Action::Back), (Tab, Action::Options), (F1, Action::Menu)]
+            [(ArrowLeft, Action::Left), (ArrowRight, Action::Right), (ArrowUp, Action::Up), (ArrowDown, Action::Down), (Enter, Action::Accept), (Space, Action::Accept), (Escape, Action::Back), (Backspace, Action::Back), (Tab, Action::Options), (F1, Action::Menu), (Q, Action::PrevTab), (E, Action::NextTab), (PageUp, Action::PrevTab), (PageDown, Action::NextTab)]
                 .into_iter()
                 .filter(|(k, _)| i.key_pressed(*k))
                 .map(|(_, a)| a)
@@ -1093,7 +1149,7 @@ impl App {
 
     fn draw_hints(&self, p: &egui::Painter, r: Rect, s: f32) {
         let hints: &[(Glyph, &str)] = match self.screen {
-            Screen::Home => &[(Glyph::Cross, "Play"), (Glyph::Triangle, "Options"), (Glyph::Menu, "Settings")],
+            Screen::Home => &[(Glyph::Cross, "Play"), (Glyph::Triangle, "Options"), (Glyph::Menu, "Settings"), (Glyph::Circle, "Quit")],
             Screen::Converting => &[(Glyph::Circle, "Stop")],
             Screen::Installing => &[(Glyph::Circle, "Cancel")],
             Screen::CacheMoving => &[(Glyph::Circle, "Stop")],
@@ -1166,10 +1222,40 @@ impl App {
         self.list_top = top;
         let shown = fits(top);
         let rows_h: f32 = heights[top..top + shown].iter().sum();
-        let h = head + rows_h + 30.0 * s;
+        // (Settings' tabs are all as tall as the screen allows, so the card stays put between them.)
+        let tab = self.screen.tab();
+        let h = if tab.is_some() { max_h } else { head + rows_h + 30.0 * s };
         let card = Rect::from_center_size(r.center(), vec2(w, h));
         p.rect_filled(card, theme::CARD_RADIUS * s, rgb(theme::BACK));
-        p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, &page.title, FontId::proportional(34.0 * s), WHITE);
+        let mut tab_clicked = None;
+        if let Some(at) = tab {
+            // The tab bar: L1 and R1 (LB and RB) at its ends, the tab shown underlined.
+            let ps = self.pad.live().is_none_or(|l| l.playstation);
+            let (l, r) = if ps { ("L1", "R1") } else { ("LB", "RB") };
+            let cy = card.top() + 52.0 * s;
+            let key = |x: f32, t: &str, align: Align2| {
+                let tr = p.text(pos2(x, cy), align, t, FontId::proportional(18.0 * s), DIM);
+                p.rect_stroke(tr.expand2(vec2(8.0, 3.0) * s), 6.0 * s, Stroke::new(1.5 * s, DIM), egui::StrokeKind::Outside);
+            };
+            key(card.left() + 48.0 * s, l, Align2::LEFT_CENTER);
+            key(card.right() - 48.0 * s, r, Align2::RIGHT_CENTER);
+            let (x0, x1) = (card.left() + 110.0 * s, card.right() - 110.0 * s);
+            let wid = (x1 - x0) / TABS.len() as f32;
+            for (i, t) in TABS.iter().enumerate() {
+                let c = pos2(x0 + wid * (i as f32 + 0.5), cy);
+                let chosen = i == at;
+                let tr = p.text(c, Align2::CENTER_CENTER, t.tab_name(), FontId::proportional(if chosen { 27.0 } else { 24.0 } * s), if chosen { WHITE } else { DIM });
+                if chosen {
+                    p.rect_filled(Rect::from_min_max(pos2(tr.left(), tr.bottom() + 8.0 * s), pos2(tr.right(), tr.bottom() + 12.0 * s)), 2.0 * s, ACCENT);
+                }
+                let hit = Rect::from_center_size(c, vec2(wid, 56.0 * s));
+                if !chosen && ui.interact(hit, egui::Id::unique(("tab", i)), Sense::click()).clicked() {
+                    tab_clicked = Some(*t);
+                }
+            }
+        } else {
+            p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, &page.title, FontId::proportional(34.0 * s), WHITE);
+        }
         let mut y = card.top() + 96.0 * s;
         if let Some(g) = note_g {
             p.galley(pos2(card.left() + 40.0 * s, y), g, DIM);
@@ -1248,6 +1334,10 @@ impl App {
         }
         if top + shown < n {
             arrow(y + 6.0 * s, false);
+        }
+        if let Some(t) = tab_clicked {
+            self.open_tab(t);
+            return None;
         }
         clicked
     }

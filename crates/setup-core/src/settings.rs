@@ -11,7 +11,7 @@
 
 use dsconfig::display::Choice;
 use dsconfig::paths::Paths;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A setting's key in pcsettings.txt.
 pub fn key(id: &str) -> String {
@@ -148,25 +148,22 @@ impl Settings {
     }
 }
 
-/// The files Reset settings sets aside: the PC settings, display choices, key bindings, audio
-/// device and advanced settings.
-pub fn reset_files(paths: &Paths) -> Vec<PathBuf> {
-    vec![paths.settings_file(), paths.display_file(), paths.controls_file(), paths.user.join("audio-device.txt"), paths.advanced_file()]
+/// Display's Reset: its settings (window mode, frame rate limit, sharpening, texture memory, the
+/// monitor and the screen's refresh rate) back to the runtime's defaults. pcsettings.txt's other
+/// lines stay, and nothing else is touched (the key bindings, the audio device, advanced.txt).
+pub fn reset_display(paths: &Paths) -> std::io::Result<()> {
+    Settings::default().save(paths)
 }
 
-/// Reset settings: each of `reset_files` there is renamed to `<name>.bak` (an older .bak
-/// replaced), so the game starts with its defaults; the game folder, saves and shaders stay.
-/// Returns the files that could not be set aside, with why.
-pub fn reset(paths: &Paths) -> Vec<String> {
-    let mut failed = Vec::new();
-    for f in reset_files(paths).iter().filter(|f| f.exists()) {
-        let mut b = f.clone().into_os_string();
-        b.push(".bak");
-        if let Err(e) = std::fs::rename(f, PathBuf::from(b)) {
-            failed.push(format!("{}: {e}", f.display()));
-        }
+/// The Window mode that replaces PriSm5 OS's "Start games fullscreen" (os.txt's `fullscreen`,
+/// moved over once): on, the player's own fullscreen kind (borderless or exclusive), else
+/// borderless; off, a window.
+pub fn window_mode_for_start_fullscreen(on: bool, own: u32) -> u32 {
+    match (on, own) {
+        (false, _) => WINDOWED,
+        (true, BORDERLESS | EXCLUSIVE) => own,
+        (true, _) => BORDERLESS,
     }
-    failed
 }
 
 #[cfg(test)]
@@ -174,7 +171,7 @@ mod tests {
     use super::*;
     use dsconfig::paths::Layout;
 
-    fn temp_paths(name: &str) -> (Paths, PathBuf) {
+    fn temp_paths(name: &str) -> (Paths, std::path::PathBuf) {
         let tmp = std::env::temp_dir().join(format!("setup-core-settings-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -226,13 +223,26 @@ mod tests {
     }
 
     #[test]
-    fn reset_sets_files_aside() {
-        let (p, tmp) = temp_paths("reset");
-        std::fs::write(p.settings_file(), "Setting_PC_WindowMode = 2\n").unwrap();
-        std::fs::write(p.display_file(), "resolution=1920x1080\n").unwrap();
-        assert!(reset(&p).is_empty());
-        assert!(!p.settings_file().exists() && tmp.join("pcsettings.txt.bak").is_file() && tmp.join("display.txt.bak").is_file());
+    fn display_reset_keeps_other_lines_and_files() {
+        let (p, tmp) = temp_paths("reset-display");
+        std::fs::write(p.settings_file(), "# mine\nSetting_PC_Bloom = 0\nSetting_PC_WindowMode = 2\nSetting_PC_Sharpness = 3\n").unwrap();
+        dsconfig::display::write_choice(&p.display_file(), &Choice { monitor: "DISPLAY2".into(), hz: 144 }).unwrap();
+        std::fs::write(p.advanced_file(), "hdr = off\n").unwrap();
+        std::fs::write(p.controls_file(), "keys\n").unwrap();
+        reset_display(&p).unwrap();
         assert_eq!(Settings::load(&p), Settings::default());
+        let text = std::fs::read_to_string(p.settings_file()).unwrap();
+        assert!(text.contains("# mine") && text.contains("Setting_PC_Bloom = 0"), "{text}");
+        assert_eq!(std::fs::read_to_string(p.advanced_file()).unwrap(), "hdr = off\n");
+        assert_eq!(std::fs::read_to_string(p.controls_file()).unwrap(), "keys\n");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn start_games_fullscreen_moves_to_window_mode() {
+        assert_eq!(window_mode_for_start_fullscreen(true, WINDOWED), BORDERLESS);
+        assert_eq!(window_mode_for_start_fullscreen(true, BORDERLESS), BORDERLESS);
+        assert_eq!(window_mode_for_start_fullscreen(true, EXCLUSIVE), EXCLUSIVE);
+        assert_eq!(window_mode_for_start_fullscreen(false, EXCLUSIVE), WINDOWED);
     }
 }

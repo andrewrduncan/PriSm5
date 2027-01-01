@@ -25,7 +25,7 @@ We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)
 <table>
 <tr>
 <td align="center"><img src="docs/images/app/home-2.jpg" alt="The PriSm5 app with God of War Sons of Sparta chosen" width="400"><br>Each game brings its own art, read from your copy</td>
-<td align="center"><img src="docs/images/app/display-settings.jpg" alt="The PriSm5 app's display settings" width="400"><br>Display settings</td>
+<td align="center"><img src="docs/images/app/display-settings.jpg" alt="The PriSm5 app's Display tab" width="400"><br>Settings: Display</td>
 </tr>
 </table>
 

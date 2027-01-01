@@ -172,8 +172,8 @@ impl App {
     /// Back from these pages; None: not one of them.
     pub(crate) fn folders_back(&self) -> Option<Screen> {
         match self.screen {
-            Screen::GamesFolders | Screen::AddonsFolders => Some(Screen::Settings),
-            Screen::FolderRemove => Some(self.folder_remove.as_ref().map_or(Screen::Settings, |(w, _)| w.screen())),
+            Screen::GamesFolders | Screen::AddonsFolders => Some(Screen::Folders),
+            Screen::FolderRemove => Some(self.folder_remove.as_ref().map_or(Screen::Folders, |(w, _)| w.screen())),
             _ => None,
         }
     }

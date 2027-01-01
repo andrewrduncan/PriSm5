@@ -1,6 +1,7 @@
 //! The list screens' contents and what their rows do: a game's options (Play, Install as an app,
 //! Add to Steam, Prepare shaders, Saves, Convert to .zar, what the player owns), the Install,
-//! Shaders and Saves pages; Settings with Console settings, Display and This computer; and the questions
+//! Shaders and Saves pages; Settings' tabs (Console, Display, Controller, Folders, System,
+//! Advanced) and the pages they open; and the questions
 //! asked before something is undone or deleted. What was the setup app's pages
 //! lives here now, made for a controller; the logic stays `setup_core`'s.
 
@@ -43,27 +44,6 @@ fn frame_limit_text(c: FrameCap) -> &'static str {
     }
 }
 
-/// Settings' Advanced section (`dsconfig::advanced`): the switch that shows it, and while it is
-/// on, a row of choices for each of `settings` (this system's, `advanced::here`; Automatic first,
-/// the one in use chosen) with its sentence under it, when a change takes effect, and Reset all.
-/// Nothing here names a setting: a new one in the catalogue is a new row.
-fn advanced_rows(on: bool, settings: &[(usize, &Setting)], paths: &Paths) -> Vec<Row> {
-    let mut rows = vec![Row::toggle("advanced", "Show advanced settings", on)];
-    if !on {
-        return rows;
-    }
-    rows.push(Row::heading("Advanced"));
-    if settings.is_empty() {
-        rows.push(Row::info("There are no advanced settings on this system.", ""));
-        return rows;
-    }
-    rows.push(Row::info(advanced::TAKES_EFFECT, ""));
-    rows.extend(setting_rows(settings, paths));
-    let any = settings.iter().any(|(_, s)| s.chosen(paths).is_some());
-    rows.push(Row::action("advanced-reset", "Reset all to Automatic").enabled(any));
-    rows
-}
-
 /// A row of choices for each of `settings` (Automatic first, the one in use chosen; its `arg`, the
 /// setting's place in `advanced::here`) with its sentence under it.
 fn setting_rows(settings: &[(usize, &Setting)], paths: &Paths) -> Vec<Row> {
@@ -78,11 +58,29 @@ fn setting_rows(settings: &[(usize, &Setting)], paths: &Paths) -> Vec<Row> {
     rows
 }
 
-/// This system's advanced settings (`advanced::here`) with their places in it: the HDR ones
-/// (`hdr`: shown on Console settings) or the others (Settings' Advanced section).
-fn advanced_here(hdr: bool) -> Vec<(usize, &'static Setting)> {
-    let hdr_ids = [dsconfig::hdr::HDR.id, dsconfig::hdr::RANGE.id, dsconfig::hdr::PEAK.id, dsconfig::hdr::FULL_SCREEN.id, dsconfig::hdr::BLACK.id];
-    advanced::here().enumerate().filter(|(_, s)| hdr_ids.contains(&s.id) == hdr).collect()
+/// Where each advanced setting (`dsconfig::advanced`, all in advanced.txt) is shown: HDR on the
+/// Console tab, the harmless everyday ones on System, touch mode on Controller. The rest, and
+/// any new one in the catalogue, on Advanced.
+const CONSOLE_SETTINGS: [&str; 5] = ["hdr", "hdr_range", "hdr_peak", "hdr_full_screen", "hdr_black"];
+const SYSTEM_SETTINGS: [&str; 4] = ["shader_progress", "build_shaders_first", "pause_panel", "pause_focus"];
+const CONTROLLER_SETTINGS: [&str; 2] = ["touchpad_sticks", "touchpad_auto"];
+
+fn tab_of(id: &str) -> Screen {
+    if CONSOLE_SETTINGS.contains(&id) {
+        Screen::Console
+    } else if SYSTEM_SETTINGS.contains(&id) {
+        Screen::Settings
+    } else if CONTROLLER_SETTINGS.contains(&id) {
+        Screen::Controller
+    } else {
+        Screen::Advanced
+    }
+}
+
+/// This system's advanced settings (`advanced::here`) shown on the tab `tab`, with their places
+/// in `advanced::here` (a row's `arg`).
+fn advanced_for(tab: Screen) -> Vec<(usize, &'static Setting)> {
+    advanced::here().enumerate().filter(|(_, s)| tab_of(s.id) == tab).collect()
 }
 
 /// Every advanced setting of `settings` back to Automatic; the ones that could not be, with why.
@@ -163,6 +161,9 @@ impl App {
             Screen::GamesFolders | Screen::AddonsFolders | Screen::FolderRemove => self.folders_page(),
             Screen::Display => self.display_page(),
             Screen::Console => self.console_page(),
+            Screen::Folders => self.folders_tab_page(),
+            Screen::Advanced => self.advanced_page(),
+            Screen::QuitConfirm => Page { title: "Quit PriSm5?".into(), note: None, rows: vec![Row::action("back", "Cancel"), Row::action("quit", "Quit PriSm5")] },
             Screen::PerGameConfirm => {
                 let dir = self.cfg.saves.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
                 Page {
@@ -171,11 +172,13 @@ impl App {
                     rows: vec![Row::action("back", "Cancel"), Row::action("per-game-off-yes", "Stop using them")],
                 }
             }
-            Screen::ResetConfirm => Page {
-                title: "Reset settings?".into(),
-                note: Some("Every setting, the display choices and the key bindings go back to their defaults. The current files are kept as .bak files. Saves, games and shaders are not touched.".into()),
-                rows: vec![Row::action("back", "Cancel"), Row::action("reset-yes", "Reset")],
-            },
+            Screen::ResetConfirm => {
+                let (title, note) = match self.reset_tab {
+                    Screen::Console => ("Reset Console?", "TV resolution and the HDR settings go back to their defaults. Nothing else is changed."),
+                    _ => ("Reset Display?", "Window mode, monitor, screen refresh rate, frame rate limit, sharpening and texture memory go back to their defaults. Nothing else is changed."),
+                };
+                Page { title: title.into(), note: Some(note.into()), rows: vec![Row::action("back", "Cancel"), Row::action("reset-yes", "Reset")] }
+            }
             Screen::Computer => self.computer_page(),
             Screen::Saves => self.saves_page(),
             Screen::RestoreConfirm => {
@@ -581,13 +584,28 @@ impl App {
 
     // ---- Settings ----
 
+    /// The System tab: everyday settings, this computer, updates, Steam, logs and Quit.
     fn settings_page(&mut self) -> Page {
         let steam = self.steam_own_row();
+        let mut rows = setting_rows(&advanced_for(Screen::Settings), &self.paths);
+        rows.push(Row::action("computer", this_computer()));
+        rows.push(self.updates_row());
+        rows.extend(steam);
+        rows.push(Row::action("rescan", "Look for games again"));
+        rows.push(Row::action("open-logs", "Open logs"));
+        rows.push(Row::action("open-settings", "Open the settings folder"));
+        rows.extend(self.windows_system_rows());
+        rows.push(Row::action("quit", "Quit PriSm5"));
+        Page { title: "System".into(), note: Some(format!("PriSm5 {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
+    }
+
+    /// The Folders tab: games, add-ons, saves (and the shader cache on Windows).
+    fn folders_tab_page(&mut self) -> Page {
         let dir = |d: Option<&PathBuf>, none: &str| d.map(|d| setup_core::short(d, 56)).unwrap_or_else(|| none.to_string());
         let mut rows = self.folders_rows();
         if self.cfg.saves.is_some() {
-            // (os.txt's per-game folders, before 0.3: each game's saves, settings and shaders in
-            // its own folder. Kept working; the shared saves folder replaces them.)
+            // (os.txt's per-game folders, before 0.3: each game's saves and shaders in its own
+            // folder. Kept working; the shared saves folder replaces them. Settings are shared.)
             rows.push(Row::info("Each game's own folder", dir(self.cfg.saves.as_ref(), "")));
             rows.push(Row::action("per-game-off", "Stop using per-game folders"));
         } else {
@@ -599,24 +617,25 @@ impl App {
                 rows.push(Row::action("per-game-on", "Use per-game folders again").value(dir(self.cfg.saves_before.as_ref(), "")));
             }
         }
-        rows.push(Row::toggle("fullscreen", "Start games fullscreen", self.cfg.fullscreen));
-        rows.push(Row::action("controller", "Controller").value("Touch mode, menu buttons"));
-        rows.push(Row::action("console", "Console settings").value("What games are told"));
-        rows.push(Row::action("display", "Display").value("The picture on this screen"));
-        rows.push(Row::action("computer", this_computer()));
-        rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
-        rows.push(self.updates_row());
-        rows.extend(steam);
-        rows.push(Row::action("open-logs", "Open logs"));
-        rows.push(Row::action("rescan", "Look for games again"));
-        rows.extend(self.windows_settings_rows());
-        rows.extend(advanced_rows(self.cfg.advanced, &advanced_here(false), &self.paths));
-        rows.push(Row::action("quit", "Quit PriSm5"));
-        Page { title: "Settings".into(), note: Some(format!("PriSm5 {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
+        rows.extend(self.windows_folder_rows());
+        Page { title: "Folders".into(), note: Some("Where PriSm5 finds your games and add-ons, and keeps your saves.".into()), rows }
     }
 
-    /// Console settings: what PriSm5 tells games about the console and TV (`console`), and the
-    /// HDR settings (advanced.txt, as Settings' Advanced section keeps the others).
+    /// The Advanced tab: settings that can stop games from working, here in case one helps a
+    /// game run; the PriSm5 program; Reset all.
+    fn advanced_page(&mut self) -> Page {
+        let settings = advanced_for(Screen::Advanced);
+        let mut rows = setting_rows(&settings, &self.paths);
+        rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
+        rows.push(Row::info("The program that starts games. Change it only to try another PriSm5 build.", ""));
+        let any = self.cfg.program.is_some() || settings.iter().any(|(_, s)| s.chosen(&self.paths).is_some());
+        rows.push(Row::action("advanced-reset", "Reset all to Automatic").enabled(any));
+        let note = format!("Change these only if a game has problems. A wrong choice can stop games from working. {}", advanced::TAKES_EFFECT);
+        Page { title: "Advanced".into(), note: Some(note), rows }
+    }
+
+    /// The Console tab: what PriSm5 tells games about the console and TV (`console`), and the
+    /// HDR settings (advanced.txt).
     fn console_page(&mut self) -> Page {
         let c = self.console;
         let mut rows = Vec::new();
@@ -632,14 +651,20 @@ impl App {
             let at = crate::console::TV_RATES.iter().position(|(h, _)| *h == c.tv_hz).unwrap_or(0);
             rows.push(Row::choice("tv-refresh", "TV refresh rate", crate::console::TV_RATES.iter().map(|(_, l)| l.to_string()).collect(), at));
         }
-        let hdr = advanced_here(true);
+        let hdr = advanced_for(Screen::Console);
         if !hdr.is_empty() {
             rows.push(Row::heading("HDR"));
-            rows.extend(setting_rows(&hdr, &self.paths));
+            // (The brightness rows only while HDR is not Off.)
+            let (on, rest): (Vec<_>, Vec<_>) = hdr.into_iter().partition(|(_, s)| s.id == dsconfig::hdr::HDR.id);
+            rows.extend(setting_rows(&on, &self.paths));
+            if dsconfig::hdr::HDR.chosen(&self.paths) != Some("off") {
+                rows.push(Row::info("Find these values with Calibrate HDR in the in-game menu.", ""));
+                rows.extend(setting_rows(&rest, &self.paths));
+            }
         }
-        rows.push(Row::action("back", "Back"));
-        let note = "This is what PriSm5 tells games about your console and TV. Each game decides what to do with it. Changes take effect the next time a game starts.";
-        Page { title: "Console settings".into(), note: Some(note.into()), rows }
+        rows.push(Row::action("reset", "Reset"));
+        let note = "What PriSm5 tells games about your console and TV. Each game decides what to do with it. Changes take effect the next time a game starts.";
+        Page { title: "Console".into(), note: Some(note.into()), rows }
     }
 
     fn save_console(&mut self) {
@@ -674,14 +699,8 @@ impl App {
         rows.push(Row::info("Changes the finished picture only.", ""));
         rows.push(Row::choice("texture-memory", "Texture memory", st::TEXTURE_MEMORY.iter().map(|l| l.to_string()).collect(), s.texture_memory as usize));
         rows.push(Row::info("Smaller textures, less video memory.", ""));
-        rows.push(Row::action("reset", "Reset settings…"));
-        rows.push(Row::action("open-settings", "Open the settings folder"));
-        rows.push(Row::action("back", "Back"));
-        let mut note = "What PriSm5 does with the finished picture on this screen, for every game. In a game, the PS button's panel changes the same values.".to_string();
-        if self.cfg.saves.is_some() {
-            note.push_str(" Each game keeps its own settings in its own folder (Settings): these are the shared ones.");
-        }
-        Page { title: "Display".into(), note: Some(note), rows }
+        rows.push(Row::action("reset", "Reset"));
+        Page { title: "Display".into(), note: Some("How games are shown on this screen.".into()), rows }
     }
 
     fn save_display(&mut self) {
@@ -876,7 +895,7 @@ impl App {
                 self.cfg.saves_before = self.cfg.saves.take();
                 self.save_cfg();
                 self.toast("Games use PriSm5's own folders now. The per-game folders were left as they are.");
-                self.go(Screen::Settings);
+                self.open_tab(Screen::Folders);
             }
             "per-game-on" => {
                 if self.cfg.saves_before.as_ref().is_some_and(|s| self.cfg.readonly_holding(s).is_some()) {
@@ -899,33 +918,35 @@ impl App {
                     self.save_cfg();
                 }
             }
-            "display" => {
-                let s = Settings::load(&self.paths);
-                self.modes = Modes::read(&s);
-                self.display = Some(s);
-                self.go(Screen::Display);
+            "reset" => {
+                self.reset_tab = self.screen;
+                self.go(Screen::ResetConfirm);
             }
-            "console" => {
-                self.console = crate::console::Console::load(&self.paths);
-                self.go(Screen::Console);
-            }
-            "reset" => self.go(Screen::ResetConfirm),
             "reset-yes" => {
-                let failed = st::reset(&self.paths);
-                self.display = Some(Settings::load(&self.paths));
-                self.toast(if failed.is_empty() { "Settings reset. Games start with their defaults.".to_string() } else { format!("Some settings could not be reset: {}", failed.join("; ")) });
-                self.screen = Screen::Display;
-                self.row = 0;
+                let tab = self.reset_tab;
+                let failed = match tab {
+                    Screen::Console => {
+                        self.console = crate::console::Console::default();
+                        let mut failed: Vec<String> = self.console.save(&self.paths).err().map(|e| e.to_string()).into_iter().collect();
+                        failed.extend(reset_advanced(&advanced_for(Screen::Console), &self.paths));
+                        failed
+                    }
+                    _ => st::reset_display(&self.paths).err().map(|e| e.to_string()).into_iter().collect(),
+                };
+                self.toast(if failed.is_empty() { format!("{} is back to its defaults.", tab.tab_name()) } else { format!("Some settings could not be reset: {}", failed.join("; ")) });
+                self.open_tab(tab);
             }
             "open-settings" => {
                 let d = self.paths.user.clone();
                 self.open(&d);
             }
             "computer" => self.go(Screen::Computer),
-            "controller" => self.go(Screen::Controller),
             "open-logs" => self.open_logs(),
             "advanced-reset" => {
-                let failed = reset_advanced(&advanced_here(false), &self.paths);
+                if self.cfg.program.take().is_some() {
+                    self.save_cfg();
+                }
+                let failed = reset_advanced(&advanced_for(Screen::Advanced), &self.paths);
                 self.toast(if failed.is_empty() { format!("Advanced settings are Automatic again. {}", advanced::TAKES_EFFECT) } else { format!("Could not reset: {}", failed.join("; ")) });
             }
             "rescan" => {
@@ -950,7 +971,7 @@ impl App {
             "update-channel" => self.update_choose_channel(at, ctx),
             // (Steam's overlay and Xbox Game Bar may also take the PS / Guide button: View + Menu
             // only keeps the game's panel off it.)
-            // (The row's `arg`: its setting's place in `advanced::here`, as `advanced_rows` made it.)
+            // (The row's `arg`: its setting's place in `advanced::here`, as `setting_rows` made it.)
             "advanced-setting" => {
                 let Some(s) = advanced::here().nth(row.arg) else { return };
                 let Some((key, _)) = s.options().get(at).cloned() else { return };
@@ -1025,14 +1046,6 @@ impl App {
         match id {
             "owned" => self.set_owned(on),
             "addons" => self.set_addons(on),
-            "fullscreen" => {
-                self.cfg.fullscreen = on;
-                self.save_cfg();
-            }
-            "advanced" => {
-                self.cfg.advanced = on;
-                self.save_cfg();
-            }
             "update-auto" => self.update_toggle_auto(on),
             "prepare-tour" | "prepare-after-update" => {
                 if id == "prepare-tour" {
@@ -1059,22 +1072,59 @@ impl App {
         self.list_top = 0;
     }
 
+    /// Settings' tab `tab` shown, what it shows read anew.
+    pub(crate) fn open_tab(&mut self, tab: Screen) {
+        match tab {
+            Screen::Display => {
+                let s = Settings::load(&self.paths);
+                self.modes = Modes::read(&s);
+                self.display = Some(s);
+            }
+            Screen::Console => self.console = crate::console::Console::load(&self.paths),
+            _ => {}
+        }
+        self.last_tab = tab;
+        self.go(tab);
+    }
+
+    /// os.txt's old "Start games fullscreen", moved to Window mode once (on: the player's own
+    /// fullscreen kind, else borderless; off: a window) and then left out of os.txt.
+    pub(crate) fn move_start_fullscreen(&mut self) {
+        let Some(on) = self.cfg.start_fullscreen else { return };
+        let mut s = Settings::load(&self.paths);
+        s.window_mode = st::window_mode_for_start_fullscreen(on, s.window_mode);
+        if let Err(e) = s.save(&self.paths) {
+            self.toast(format!("Could not keep the window mode: {e}"));
+            return;
+        }
+        self.cfg.start_fullscreen = None;
+        self.save_cfg();
+    }
+
     /// Back: the page this one was opened from.
     pub(crate) fn back(&mut self) {
+        // (Settings' tabs go back to the games; with no games folder chosen there is nothing to
+        // go back to.)
+        if self.screen.tab().is_some() {
+            if !self.cfg.no_games_folder() {
+                self.go(Screen::Home);
+            }
+            return;
+        }
         let to = match self.windows_back() {
             Some(Some(to)) => to,
             Some(None) => return,
             None if self.controller_back().is_some() => self.controller_back().unwrap_or(Screen::Settings),
             None if self.folders_back().is_some() => self.folders_back().unwrap_or(Screen::Settings),
             None => match self.screen {
-                Screen::Display | Screen::Console | Screen::Computer | Screen::PerGameConfirm | Screen::Updates => Screen::Settings,
+                Screen::Computer | Screen::Updates => Screen::Settings,
+                Screen::PerGameConfirm => Screen::Folders,
                 Screen::UpdateNotes => self.upd.notes_from,
-                Screen::ResetConfirm => Screen::Display,
+                Screen::ResetConfirm => self.reset_tab,
                 Screen::SteamConfirm if self.steam.from_settings => Screen::Settings,
                 Screen::Saves | Screen::Install | Screen::Shaders | Screen::ConvertAsk | Screen::SteamConfirm => Screen::Options,
                 Screen::RestoreConfirm => Screen::Saves,
                 Screen::UninstallConfirm => Screen::Install,
-                Screen::Settings if self.cfg.no_games_folder() => return,
                 _ => Screen::Home,
             },
         };
@@ -1121,50 +1171,42 @@ mod tests {
         }
     }
 
-    /// Off: the switch alone. On: every setting given, Automatic first and in use until one is
-    /// chosen, its sentence under it, when changes take effect said once, and Reset all.
+    /// Every setting given, Automatic first and in use until one is chosen, its sentence under
+    /// it; Reset all brings them back.
     #[test]
-    fn the_advanced_section_follows_the_settings_list() {
+    fn setting_rows_follow_the_list() {
         let (p, dir) = folders("rows");
         let list = [(0, &FIRST), (1, &SECOND)];
-        assert_eq!(advanced_rows(false, &list, &p), [Row::toggle("advanced", "Show advanced settings", false)]);
-        let rows = advanced_rows(true, &list, &p);
-        assert_eq!(rows.iter().filter(|r| r.label == advanced::TAKES_EFFECT).count(), 1);
+        let rows = setting_rows(&list, &p);
         let settings: Vec<&Row> = rows.iter().filter(|r| r.id == "advanced-setting").collect();
         assert_eq!(settings.iter().map(|r| r.arg).collect::<Vec<_>>(), [0, 1]);
         assert_eq!(chosen_at(settings[0]), ("First", vec!["Automatic (A)".into(), "A".into(), "B".into()], 0));
         assert!(rows.iter().any(|r| r.label == "The second."));
-        let reset = |rows: &[Row]| rows.iter().find(|r| r.id == "advanced-reset").unwrap().enabled;
-        assert!(!reset(&rows), "nothing chosen: nothing to reset");
-
         FIRST.choose(&p, Some("b")).unwrap();
-        let rows = advanced_rows(true, &list, &p);
+        let rows = setting_rows(&list, &p);
         assert_eq!(chosen_at(rows.iter().find(|r| r.id == "advanced-setting").unwrap()).2, 2);
-        assert!(reset(&rows));
         assert!(reset_advanced(&list, &p).is_empty());
         assert_eq!(FIRST.chosen(&p), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The HDR settings are on Console settings, not in the Advanced section; each keeps its
-    /// place in `advanced::here` (the row's `arg`).
+    /// Each advanced setting is on one tab: HDR on Console, the harmless ones on System, touch
+    /// mode on Controller, the rest on Advanced; each keeps its place in `advanced::here`.
     #[test]
-    fn hdr_settings_moved_to_console_settings() {
-        let hdr: Vec<&str> = advanced_here(true).iter().map(|(_, s)| s.id).collect();
-        let rest: Vec<&str> = advanced_here(false).iter().map(|(_, s)| s.id).collect();
-        assert_eq!(hdr, ["hdr", "hdr_range", "hdr_peak", "hdr_full_screen", "hdr_black"]);
-        assert!(rest.iter().all(|id| !id.starts_with("hdr")));
-        for (i, s) in advanced_here(true).into_iter().chain(advanced_here(false)) {
-            assert_eq!(advanced::here().nth(i).map(|x| x.id), Some(s.id));
+    fn advanced_settings_are_on_their_tabs() {
+        let ids = |t| advanced_for(t).iter().map(|(_, s)| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(Screen::Console), ["hdr", "hdr_range", "hdr_peak", "hdr_full_screen", "hdr_black"]);
+        assert!(ids(Screen::Settings).iter().all(|id| SYSTEM_SETTINGS.contains(id)));
+        assert!(ids(Screen::Settings).contains(&"build_shaders_first"));
+        assert!(ids(Screen::Controller).iter().all(|id| CONTROLLER_SETTINGS.contains(id)));
+        let adv = ids(Screen::Advanced);
+        assert!(adv.iter().all(|id| !CONSOLE_SETTINGS.contains(id) && !SYSTEM_SETTINGS.contains(id) && !CONTROLLER_SETTINGS.contains(id)));
+        let total: usize = crate::app::TABS.iter().map(|t| advanced_for(*t).len()).sum();
+        assert_eq!(total, advanced::here().count(), "every setting on exactly one tab");
+        for t in crate::app::TABS {
+            for (i, s) in advanced_for(t) {
+                assert_eq!(advanced::here().nth(i).map(|x| x.id), Some(s.id));
+            }
         }
-    }
-
-    /// A system no setting is read on says so instead of an empty section.
-    #[test]
-    fn no_settings_here_is_said() {
-        let (p, _) = folders("none");
-        let rows = advanced_rows(true, &[], &p);
-        assert!(rows.iter().any(|r| r.label.starts_with("There are no advanced settings")));
-        assert!(!rows.iter().any(|r| r.id == "advanced-reset"));
     }
 }

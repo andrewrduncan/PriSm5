@@ -75,14 +75,10 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
             cmd.env(dsconfig::addons::ENV, v);
         }
     }
-    // What the game is told about the console and TV (Settings > Console settings).
+    // What the game is told about the console and TV (Settings, Console tab).
     for (k, v) in console_env(paths, e) {
         cmd.env(k, v);
     }
-    // Start games fullscreen chooses only the mode the game opens in; the game's Window Mode
-    // setting (and F11, Cmd+F) still changes it. (DS_FULLSCREEN, given until 2026-12-18, held
-    // the mode for the whole run: Window Mode did nothing.)
-    cmd.env("PRISM5_START_FULLSCREEN", if cfg.fullscreen { "1" } else { "0" });
     // (Which controller buttons open the game's panel: Settings' choice, `panel::buttons`.)
     cmd.env(dsconfig::panel_button::ENV, cfg.panel_button.key());
     for role in dsconfig::combo::Role::BOTH {
@@ -100,9 +96,9 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
         // handed it over.)
         setup_core::cachemove::hand_over(&mut cmd, paths);
     }
-    // (The advanced settings, where this game reads them: `config::share_advanced`.)
+    // (Every setting is global: put where this game reads them, `config::share_settings`.)
     let game = cfg.game_paths(paths, e.stem());
-    crate::config::share_advanced(paths, &game).map_err(|err| format!("{}: {err}", game.advanced_file().display()))?;
+    crate::config::share_settings(paths, &game).map_err(|err| format!("{}: {err}", game.user.display()))?;
     let progress = progress_file(paths, e);
     let _ = std::fs::remove_file(&progress);
     cmd.env("PRISM5_PROGRESS", &progress);
