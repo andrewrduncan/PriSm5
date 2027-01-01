@@ -25654,6 +25654,10 @@ impl Exec {
         if most == 0 || size > most << 20 || !super::fe2::in_span(base, size) {
             return got;
         }
+        // (A device that leaves the hole's contents undefined keeps the binding that ends at it.)
+        if !hal::caps().sparse_zeros {
+            return got;
+        }
         let Some(pieces) = pieces_behind(base + got, base + size) else { return got };
         let mut reached = got;
         for &(a, n) in pieces.iter() {

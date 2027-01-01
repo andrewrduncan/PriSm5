@@ -727,6 +727,7 @@ impl super::Backend for Vulkan {
             mirror_clamp: vk::mirror_clamp(),
             view_min_lod: c.view_min_lod,
             sparse: c.sparse_buffers,
+            sparse_zeros: vk::sparse_zeros(),
             host_query_reset: c.host_query_reset,
             draw_parameters: c.draw_parameters,
             max_uniform_range: c.limits.max_uniform_buffer_range as u64,
