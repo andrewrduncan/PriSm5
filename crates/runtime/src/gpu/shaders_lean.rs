@@ -235,7 +235,7 @@ struct Res {
     expr: bool,
     /// A read-only image table the lane takes (`lean_tables`): its instructions' facts, and whether
     /// the plan lists records that pick its entries (then taken only when listed whole).
-    table: Option<(super::ImageFacts, bool)>,
+    table: Option<(super::ImageFacts, bool, bool)>,
     image_dim: Option<super::ImageDimKey>,
 }
 
@@ -713,7 +713,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
         let learned = r.kind == ResKind::ImageTable && (translate::learned_table(&plan, i, translate::Learn::Tables(0)) || translate::learned_table(&plan, i, translate::Learn::Pools(0)));
         let table_ok = r.kind == ResKind::ImageTable && !r.written && if learned_too() { r.table.is_none_or(|pc| !plan.table_choices.contains_key(&pc)) } else { !learned && lean_tables() != 0 };
-        let table = table_ok.then(|| (super::image_facts_of(key, insts, &plan, i), r.table.is_some_and(|pc| plan.table_picks.contains_key(&pc))));
+        let table = table_ok.then(|| (super::image_facts_of(key, insts, &plan, i), r.table.is_some_and(|pc| plan.table_picks.contains_key(&pc)), r.table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|l| l.by_branch())));
         if r.kind == ResKind::ImageTable && !table_ok || (r.runtime && !runtime_ok) || r.open || r.picked {
             let w = if r.kind == ResKind::ImageTable { if learned && lean_tables() != 0 { 11 } else { 2 } } else if r.picked { 7 } else if r.runtime { 3 } else { 4 };
             if ok {
@@ -1475,7 +1475,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 // (The full path's own loop, `table_entries`: the same reads in the same order. A
                 // table its records pick from, not listed whole, is left to the full path: its
                 // picks walk the records.)
-                let (facts, listed) = r.table.unwrap();
+                let (facts, listed, bounded) = r.table.unwrap();
                 let res = &lp.plan.resources[i];
                 let sh = super::table_shape(res, &w);
                 if learned_tables {
@@ -1485,7 +1485,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     #[cfg(not(gpu_vulkan))]
                     let resident = false;
                     let shape = super::TableShape { tbase: sh.tbase + res.layout.start as u64, ..sh };
-                    let made = if resident { None } else { tables.table(&mut rd, i, &w, shape, 0, facts).ok() };
+                    let made = if resident { None } else { tables.table(&mut rd, i, &w, shape, 0, facts, Some(bounded)).ok() };
                     let Some((entries, dim, class)) = made else {
                         FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
                         fail(resources, res_addrs);

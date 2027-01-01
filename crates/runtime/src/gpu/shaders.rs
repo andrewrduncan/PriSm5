@@ -595,7 +595,7 @@ fn pack_spirv(out: &mut Output) -> Option<Arc<[u8]>> {
 pub(crate) fn gpu_data_loads(code: u64) -> bool {
     match data_loads_mode() {
         Some(all) => all,
-        None => DATA_WAITERS_ANY.load(std::sync::atomic::Ordering::Acquire) && DATA_WAITERS.read().contains_key(&code),
+        None => waits_for_data(code),
     }
 }
 
@@ -607,7 +607,30 @@ fn data_loads_mode() -> Option<bool> {
 /// Programs (by code hash) whose recording waited for GPU work that writes data they only load:
 /// their data loads are read on the GPU from then on.
 static DATA_WAITERS: parking_lot::RwLock<std::collections::BTreeMap<u64, u64>> = parking_lot::RwLock::new(std::collections::BTreeMap::new());
-static DATA_WAITERS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How often [`DATA_WAITERS`] has grown; 0: empty.
+static DATA_WAITERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `code` is in [`DATA_WAITERS`]. Asked for every stage prepared, while the set grows a few
+/// times a session: each thread keeps a copy and takes it again when the set has grown (the shared
+/// lock and the tree cost the recorder ~0.16 ms a frame in GTA VI).
+fn waits_for_data(code: u64) -> bool {
+    thread_local! {
+        static OWN: std::cell::RefCell<(u64, std::collections::HashSet<u64, std::hash::BuildHasherDefault<super::fx::FxHasher>>)> = const {
+            std::cell::RefCell::new((0, std::collections::HashSet::with_hasher(std::hash::BuildHasherDefault::new())))
+        };
+    }
+    // (Read before the set is: a program added meanwhile is taken at the next question.)
+    let now = DATA_WAITERS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    now != 0
+        && OWN.with(|own| {
+            let mut own = own.borrow_mut();
+            if own.0 != now {
+                own.1 = DATA_WAITERS.read().keys().copied().collect();
+                own.0 = now;
+            }
+            own.1.contains(&code)
+        })
+}
 /// Those of [`DATA_WAITERS`] that waited for words of buffers' V#s: the GPU takes these too
 /// (`rdna::analysis::GpuLoads::Vsharps`). `DS_GPU_VSHARPS=1` (off without): their dispatches write
 /// where the executor cannot know, so its queue's CPU reads wait for them (`Exec::blind`).
@@ -683,7 +706,7 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
         // (The set first: whoever finds the program in the map finds it here too.)
         if VSHARP_WAITERS.write().insert(p.code_hash) {
             DATA_WAITERS.write().insert(p.code_hash, p.addr);
-            DATA_WAITERS_ANY.store(true, std::sync::atomic::Ordering::Release);
+            DATA_WAITERS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             crate::info!("gpu: {:?} shader {:#x} waited {DATA_WAITS} times for V#s GPU work writes ({:#x}+{:#x}): the GPU takes them from now on", p.stage, p.addr, c.0, c.1);
         }
@@ -695,7 +718,7 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
     }
     drop(g);
     if DATA_WAITERS.write().insert(p.code_hash, p.addr).is_none() {
-        DATA_WAITERS_ANY.store(true, std::sync::atomic::Ordering::Release);
+        DATA_WAITERS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         // (The templates and memos hold plans from before.)
         BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         crate::info!("gpu: {:?} shader {:#x} waited {DATA_WAITS} times for data GPU work writes ({:#x}+{:#x}): the GPU reads its data loads from now on", p.stage, p.addr, c.0, c.1);
@@ -767,7 +790,7 @@ pub(crate) fn know_waiters(codes: impl IntoIterator<Item = u64>) {
         }
     }
     if new > 0 {
-        DATA_WAITERS_ANY.store(true, std::sync::atomic::Ordering::Release);
+        DATA_WAITERS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         // (The templates and memos hold plans from before.)
         BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
@@ -12623,7 +12646,7 @@ impl<'a> StageTables<'a> {
 
     /// Table `i`, whose V# or pointer is `w`: its entries, dimension and class. `tl0`: when it
     /// began (`TABLE_LAPS`; 0: not timed).
-    pub(super) fn table(&mut self, rd: &mut Reader<'a>, i: usize, w: &[u32; 8], shape: TableShape, tl0: u64, facts: ImageFacts) -> Result<(Vec<Option<Tsharp>>, ImageDim, rdna::translate::NumClass), String> {
+    pub(super) fn table(&mut self, rd: &mut Reader<'a>, i: usize, w: &[u32; 8], shape: TableShape, tl0: u64, facts: ImageFacts, bounded: Option<bool>) -> Result<(Vec<Option<Tsharp>>, ImageDim, rdna::translate::NumClass), String> {
         #[cfg(test)]
         let group_part = lean::resource_part(6);
         let (plan, user) = (self.plan, self.user);
@@ -12634,8 +12657,9 @@ impl<'a> StageTables<'a> {
         // thousands of textures).
         let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
         // A pick a branch bounds (`BufLoad::by_branch`, a ring of descriptors): learned as
-        // before under `tune pick_base` 0.
-        let by_branch = pick.is_some_and(|l| l.by_branch());
+        // before under `tune pick_base` 0. (`bounded`: the lean plan asked it once.)
+        let by_branch = bounded.unwrap_or_else(|| pick.is_some_and(|l| l.by_branch()));
+        debug_assert_eq!(by_branch, pick.is_some_and(|l| l.by_branch()));
         let pick = pick.filter(|_| !by_branch || super::tune::pick_base() != 0);
         // (The offset of entry `k` as the program's load has it; none: before any of its.)
         let l = &res.layout;
@@ -13291,7 +13315,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 }
 
                 let facts = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
-                let (entries, dim, class) = tables.table(&mut rd, i, &w, TableShape { tbase, n, stop, cut }, tl0, facts)?;
+                let (entries, dim, class) = tables.table(&mut rd, i, &w, TableShape { tbase, n, stop, cut }, tl0, facts, None)?;
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
             }
@@ -14214,4 +14238,66 @@ pub(super) fn profile_pick_shapes() -> [usize; 4] {
         }
     }
     out
+}
+/// The programs that wait for data: each thread's copy follows the shared set.
+#[cfg(test)]
+mod data_waiters {
+    use super::*;
+
+    fn add(code: u64) {
+        DATA_WAITERS.write().insert(code, 0);
+        DATA_WAITERS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[test]
+    fn a_threads_copy_follows_the_set() {
+        let (a, b) = (0x5eed_0001_dead_beef, 0x5eed_0002_dead_beef);
+        assert!(!waits_for_data(a) && !waits_for_data(b));
+        add(a);
+        assert!(waits_for_data(a) && !waits_for_data(b));
+        // Another thread adds one; this one, which has a copy already, sees it too.
+        std::thread::spawn(move || {
+            assert!(waits_for_data(a));
+            add(b);
+        }).join().unwrap();
+        assert!(waits_for_data(a) && waits_for_data(b));
+        DATA_WAITERS.write().retain(|&k, _| k != a && k != b);
+        DATA_WAITERS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert!(!waits_for_data(a) && !waits_for_data(b));
+    }
+
+    #[test]
+    #[ignore]
+    fn race_of_waiter_questions() {
+        let codes: Vec<u64> = (1..=400u64).map(|k| k.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+        codes.iter().step_by(4).for_each(|&c| add(c));
+        let tree = |c: u64| DATA_WAITERS.read().contains_key(&c);
+        for threads in [1usize, 8] {
+            let (mut won, mut was, mut is, mut lot) = (0, vec![], vec![], 0x2545_f491_4f6c_dd1du64);
+            for _ in 0..60 {
+                lot ^= lot << 13; lot ^= lot >> 7; lot ^= lot << 17;
+                let begin = (lot >> 40) as usize & 1;
+                let mut t = [0.0; 2];
+                for w in [begin, 1 - begin] {
+                    let ns: f64 = std::thread::scope(|s| {
+                        let all: Vec<_> = (0..threads).map(|_| s.spawn(|| {
+                            waits_for_data(codes[0]);
+                            let at = std::time::Instant::now();
+                            let mut yes = 0u32;
+                            for _ in 0..250 { for &c in &codes { yes += std::hint::black_box(if w == 1 { waits_for_data(c) } else { tree(c) }) as u32; } }
+                            assert_eq!(yes, 250 * 100);
+                            at.elapsed().as_nanos() as f64 / 100_000.0
+                        })).collect();
+                        all.into_iter().map(|h| h.join().unwrap()).sum::<f64>() / threads as f64
+                    });
+                    t[w] = ns;
+                }
+                won += (t[1] < t[0]) as u32;
+                was.push(t[0]);
+                is.push(t[1]);
+            }
+            let mid = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+            println!("RACE waiters, {threads} threads: lock and tree {:.1} ns, own copy {:.1} ns a question, faster in {won} of 60", mid(&mut was), mid(&mut is));
+        }
+    }
 }
