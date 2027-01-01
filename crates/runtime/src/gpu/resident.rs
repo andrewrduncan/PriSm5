@@ -4075,6 +4075,8 @@ fn take_back_holes(m: &Mirror, drain: u32, max: u32) -> Result<(), String> {
         }
         if again != 0 {
             m.backed[w].fetch_or(again, Ordering::AcqRel);
+            // (A kept no of `without_memory` is past: given up once more, they are marked again.)
+            CLAIMS.fetch_add(1, Ordering::Release);
             HOLE_PAGES[2].fetch_add(again.count_ones() as u64, Ordering::Relaxed);
         }
     }
@@ -4514,6 +4516,7 @@ fn back_in_told(m: &Mirror, base: u64, len: u64, count: &AtomicU64, ask: bool) -
                 g.leaving.remove(&w);
             }
             m.backed[w].fetch_or(bit, Ordering::AcqRel);
+            CLAIMS.fetch_add(1, Ordering::Release);
             HOLE_PAGES[2].fetch_add(1, Ordering::Relaxed);
         }
         // (The helper's job for a hole on its way out: as for an empty one.)
