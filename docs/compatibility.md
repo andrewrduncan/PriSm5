@@ -171,7 +171,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the opening scenes, the first swing and the street after it.
 - **Frame rate:** 17 to 18 fps in the street on the RX 9070 XT (2026-12-23).
-- **Known problems:** from the classroom on, everything in shade is black, because part of the ray traced light is left out. It stands still for a while when new materials appear. One development build lost the graphics card.
+- **Known problems:** materials can be missing in what rays hit, as in reflections. It stands still for a while when new materials appear. One development build lost the graphics card.
 - **Builds:** development builds of 2026-12-23.
 
 ### NBA 2K27
@@ -201,7 +201,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the campaign menu, the opening film and the first mission, offline and without signing in.
 - **Frame rate:** about 6 fps in the shop of the first mission on the RX 9070 XT with the standard settings (2026-12-27).
-- **Known problems:** the shop's ceiling, its floor and the people in it can be black, products go black and come back, and it is too slow to really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). A first start on the Radeon 8060S went through to the shop (2027-01-01), with long stops for shaders. It has lost the graphics card in some test runs.
+- **Known problems:** the shop's ceiling, and for a while whatever newly comes into view, can be black, products go black for a moment, and it is too slow to really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). A first start on the Radeon 8060S went through to the shop (2027-01-01), with long stops for shaders. It has lost the graphics card in some test runs.
 - **What has improved:** the giant pieces that covered the picture are gone, so is the dark block at the lower right, and the products in the shop have their colours.
 - **Builds:** `71b44509` (2026-12-27).
 
@@ -210,7 +210,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **How far it gets:** the menus, the opening at sea, the wreck, swimming, and the shore after it on foot, played with a controller. Saving, loading and photo mode work.
 - **Frame rate:** on the M4 Max about 14 fps in Performance mode in the first ship scene (2026-12-30), and about 8 to 9 in Fidelity mode on the shore (2026-12-31). The game lowers its own render size while it is slow: most of both was drawn at 1280x720.
 - **Known problems:** too slow to really be played yet. Eyes can be red in close-ups and there are glitches under water and at the water's edge. It has lost the graphics card in a few test runs.
-- **Linux:** on the RX 9070 XT a new game reaches the first ship scene, at about 12 fps (2027-01-01). The opening films and notices no longer flash. People's bodies come and go from picture to picture in the ship scene, and some loading text turns green.
+- **Linux:** on the RX 9070 XT a new game reaches the first ship scene, at about 12 fps (2027-01-01). The opening films and notices no longer flash, and the loading page shows no old picture. People's bodies come and go from picture to picture in the ship scene, and the ship's deck can be missing.
 - **Windows:** not tried yet.
 
 ### Metal Gear Solid: Master Collection Vol. 1
