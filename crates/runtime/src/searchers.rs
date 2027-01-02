@@ -15,10 +15,13 @@
 //! 3. That alone does not tell searchers from a pool at work in one hot loop: the title's frames
 //!    do. A trial of six parts of `PART`, without and with rests (`WITH`), and the rests are kept
 //!    only if they bring clearly more frames (`verdict`). Else nobody is touched for `REFUSED`,
-//!    then twice that, and so on; or until the frames fall well below what they were then: a no
-//!    found at the limit of the picture's rate says nothing about a scene that does not reach it
-//!    (Demon's Souls: tried at 60 fps before play, left alone through play at 34, 1908). Kept rests are tried again once the frames have fallen well below
-//!    what they were (`Level`), and go only if they now cost frames (`costs`).
+//!    then twice that, and so on; or until the frames fall well below what they were then. Kept
+//!    rests are tried again once the frames have fallen well below what they were (`Level`), and go
+//!    only if they now cost frames (`costs`).
+//!    A no found at the limit of the picture's rate (`at_limit`) is none: more frames were not to be
+//!    had. The threads stay known, nobody is looked at, and as soon as the frames fall, half a
+//!    second of that is the next trial's first part and the rests begin (`Ready`). (Demon's Souls:
+//!    tried at 60 fps in the title film, then 8 s of play at 31 before the rests came, 1099.)
 //! 4. A thread that passed and is caught in that place rests for `search_rest` us
 //!    there; `AGAIN` after it went on it is looked at again. Caught anywhere else it
 //!    goes straight on, and the next look comes after twice the pause, up to `SELDOM`: a thread
@@ -82,6 +85,74 @@ fn verdict(parts: &[(u64, f64); 6]) -> Option<bool> {
         if WITH[2 * i] { a > b } else { b > a }
     });
     Some(each && sum[1] >= 1.08 * sum[0])
+}
+
+/// Whether the picture came at its rate's limit without rests: 60 a second, or every second, third
+/// or fourth picture of that.
+fn at_limit(parts: &[(u64, f64); 6]) -> bool {
+    let best = |with: bool| (0..6).filter(|&k| WITH[k] == with).map(|k| parts[k].0 as f64 / parts[k].1).fold(0.0, f64::max);
+    let without = best(false);
+    let n = (60.0 / without).round();
+    (1.0..=4.0).contains(&n) && (without * n / 60.0 - 1.0).abs() < 0.04 && best(true) < 1.08 * without
+}
+
+/// The searching threads are known and nobody is touched: the last trial found the picture at its
+/// limit. As soon as it falls below that, the rests are tried.
+struct Ready {
+    /// Frames a second at the limit: the most that two looks at the rate in a row have shown.
+    limit: f64,
+    /// The last look at the rate: when, and the frames so far.
+    then: (Instant, u64),
+    /// What came between the two looks before (frames, seconds), and whether that was too little.
+    last: (u64, f64),
+    low: bool,
+    /// How long in all the picture has been below its limit: each trial that brings nothing there is
+    /// followed by a quarter of it without another.
+    below: Duration,
+    not_before: Instant,
+    /// The rate at the last trial that brought nothing: far fewer than that are tried at once.
+    no_at: f64,
+}
+
+/// How often the rate is looked at.
+const QUICK: Duration = Duration::from_millis(250);
+const READY_LEAST: Duration = Duration::from_secs(2);
+
+impl Ready {
+    fn new(limit: f64, frames: u64, now: Instant) -> Ready {
+        Ready { limit, then: (now, frames), last: (0, 0.0), low: false, below: Duration::ZERO, not_before: now, no_at: 0.0 }
+    }
+
+    /// A look at the rate, at most every `QUICK`: if the picture has fallen below its limit twice in a
+    /// row, what it showed meanwhile. (Under 10 a second the title loads or shows a still picture.)
+    fn look(&mut self, frames: u64, now: Instant) -> Option<(u64, f64)> {
+        let took = now.saturating_duration_since(self.then.0);
+        if took < QUICK {
+            return None;
+        }
+        let new = (frames.saturating_sub(self.then.1), took.as_secs_f64());
+        let old = std::mem::replace(&mut self.last, new);
+        self.then = (now, frames);
+        let fps = new.0 as f64 / new.1;
+        if old.1 > 0.0 {
+            self.limit = self.limit.max(fps.min(old.0 as f64 / old.1));
+        }
+        let low = (10.0..self.limit * FALLEN).contains(&fps);
+        if low {
+            self.below += took;
+        }
+        let twice = low && std::mem::replace(&mut self.low, low);
+        self.low = low;
+        (twice && (now >= self.not_before || fps < self.no_at * FALLEN)).then_some((old.0 + new.0, old.1 + new.1))
+    }
+
+    /// A trial brought nothing (`fps` without rests), or said nothing (None). The rate is looked at
+    /// anew from here.
+    fn no(&mut self, fps: Option<f64>, frames: u64, now: Instant) {
+        (self.then, self.last, self.low) = ((now, frames), (0, 0.0), false);
+        self.not_before = now + if fps.is_some() { (self.below / 4).clamp(READY_LEAST, REFUSED) } else { READY_LEAST };
+        self.no_at = fps.unwrap_or(0.0);
+    }
 }
 
 /// Kept rests are asked again only when there may be something to gain: the title's frames have
@@ -211,7 +282,12 @@ fn place_of(looks: &[(usize, u64)], known: u64, code: impl Fn(u64) -> bool) -> O
         let mut at: Vec<u64> = looks.iter().map(|l| l.1).filter(|&a| code(a)).collect();
         at.sort_unstable();
         let held = |&a: &u64| at.partition_point(|&b| b < a + size) - at.partition_point(|&b| b < a);
-        at.iter().copied().max_by_key(held)?
+        let first = at.iter().copied().max_by_key(held)?;
+        // (Around what was seen, as much before as behind it: the threads may be caught a little
+        // before the first place seen. Only the title's code, as far as it reaches.)
+        let last = at[at.partition_point(|&b| b < first + size) - 1];
+        let before = first - (size - 1 - (last - first)) / 2;
+        if code(before) { before } else { first }
     };
     let mut n = [(0usize, 0usize); SLOTS];
     for &(k, a) in looks {
@@ -256,6 +332,8 @@ struct Watch {
     refused: Duration,
     /// The frames that trial found: far fewer end the time before its end.
     refused_at: Option<Level>,
+    /// The last trial said nothing, the picture was at its limit.
+    ready: Option<Ready>,
     /// The title's threads, its frames so far, and whether an address is its code.
     tids: fn() -> Vec<i32>,
     frames: fn() -> u64,
@@ -264,7 +342,7 @@ struct Watch {
 
 impl Watch {
     fn new() -> Watch {
-        Watch { last: HashMap::new(), alone: HashMap::new(), due: [None; SLOTS], pause: [(AGAIN, 0); SLOTS], learning: None, looks: Vec::new(), rested: 0, quiet: 0, trial: None, level: None, frames_then: None, not_before: None, refused: REFUSED, refused_at: None, tids: title_threads, frames: title_frames, code: title_code }
+        Watch { last: HashMap::new(), alone: HashMap::new(), due: [None; SLOTS], pause: [(AGAIN, 0); SLOTS], learning: None, looks: Vec::new(), rested: 0, quiet: 0, trial: None, level: None, frames_then: None, not_before: None, refused: REFUSED, refused_at: None, ready: None, tids: title_threads, frames: title_frames, code: title_code }
     }
 
     fn free(&mut self, k: usize) {
@@ -279,6 +357,7 @@ impl Watch {
         RESTING.store(false, Ordering::Release);
         self.trial = None;
         self.level = None;
+        self.ready = None;
         for k in 0..SLOTS {
             self.free(k);
         }
@@ -342,7 +421,7 @@ impl Watch {
             }
         }
         let place = AT.load(Ordering::Relaxed);
-        if place != 0 {
+        if place != 0 && self.ready.is_none() {
             // (Nobody searches there any more: as if never found.)
             let rested = SLOT.iter().map(|s| s.rested.load(Ordering::Relaxed)).sum::<u64>();
             self.quiet = if rested - self.rested < 20 { self.quiet + 1 } else { 0 };
@@ -416,6 +495,21 @@ impl Watch {
         self.trial = Some(Trial { part: 0, began: now, from: (self.frames)(), parts: [(0, 0.0); 6] });
     }
 
+    /// Ready, and the picture falls below its limit: what it showed meanwhile is the trial's first
+    /// part, and the rests begin at once.
+    fn watch_rate(&mut self, now: Instant) {
+        if self.trial.is_some() {
+            return;
+        }
+        let frames = (self.frames)();
+        let Some((ready, fallen)) = self.ready.as_mut().and_then(|r| r.look(frames, now).map(|f| (r, f))) else { return };
+        crate::info!("searching threads: {:.1} frames a second, {:.1} at the picture's limit: the rests are tried", fallen.0 as f64 / fallen.1, ready.limit);
+        let mut parts = [(0, 0.0); 6];
+        parts[0] = fallen;
+        RESTING.store(WITH[1], Ordering::Release);
+        self.trial = Some(Trial { part: 1, began: now, from: frames, parts });
+    }
+
     /// The trial goes on to its next part, or ends with the verdict.
     fn try_on(&mut self) {
         let Some(t) = &mut self.trial else { return };
@@ -441,6 +535,7 @@ impl Watch {
             crate::info!("searching threads: the rests bring frames and are kept (fps without - and with +: {list})");
             self.refused = REFUSED;
             self.refused_at = None;
+            self.ready = None;
             match &mut self.level {
                 Some(l) => l.kept(Instant::now()),
                 None => self.level = Some(Level::new(Instant::now())),
@@ -453,6 +548,19 @@ impl Watch {
             crate::info!("searching threads: the rests cost no frames and stay (fps without - and with +: {list})");
             l.kept(Instant::now());
             RESTING.store(true, Ordering::Release);
+            return;
+        }
+        if self.level.is_none() && (self.ready.is_some() || said == Some(false) && at_limit(&parts)) {
+            let now = Instant::now();
+            let fps = |k: usize| parts[k].0 as f64 / parts[k].1;
+            let without = (fps(0) + fps(3) + fps(4)) / 3.0;
+            match &mut self.ready {
+                Some(r) => r.no(said.map(|_| without), frames, now),
+                None => self.ready = Some(Ready::new(fps(0).max(fps(3)).max(fps(4)), frames, now)),
+            }
+            let limit = self.ready.as_ref().map_or(0.0, |r| r.limit);
+            crate::info!("searching threads: no more frames to be had here; ready for when the picture falls below {limit:.1} a second (fps without - and with +: {list})");
+            RESTING.store(false, Ordering::Release);
             return;
         }
         let wait = if said.is_some() { self.refused } else { LEAVE_ALONE };
@@ -482,8 +590,12 @@ impl Watch {
             self.judge();
         }
         self.try_on();
+        self.watch_rate(Instant::now());
         if !self.round() {
             TICK.saturating_sub(ticked.elapsed())
+        } else if self.ready.is_some() && self.trial.is_none() && self.learning.is_none() {
+            // (Nobody is looked at: only the rate.)
+            QUICK / 2
         } else if AT.load(Ordering::Relaxed) == 0 || !RESTING.load(Ordering::Relaxed) {
             Duration::from_micros(200)
         } else {
@@ -620,7 +732,8 @@ mod tests {
         let mut looks: Vec<_> = (0..10).flat_map(|k| thread(k, take, 20)).collect();
         looks.extend((10..13).flat_map(|k| thread(k, wait, 20)));
         let (place, who) = place_of(&looks, 0, code).unwrap();
-        assert_eq!((place, who.len()), (wait, 13));
+        assert_eq!(who.len(), 13);
+        assert!(place < wait && take + 37 * 19 < place + PLACE, "{place:#x}: room before the first and behind the last");
         assert!(spots(&looks, |_| false).starts_with("outside its code 260x"));
     }
 
@@ -700,6 +813,69 @@ mod tests {
         assert_eq!((l.best, l.gap), (34.0, 2 * REFUSED_LEAST));
         l.not_before = now;
         assert_eq!(ticks(&mut w, 34, 20), None);
+    }
+
+    #[test]
+    fn a_no_at_the_limit_is_told_from_one_below_it() {
+        let limit = |f: [u64; 6]| at_limit(&f.map(|n| (n, 0.5)));
+        assert!(limit([27, 30, 30, 30, 30, 30]), "the title film, 1099");
+        assert!(limit([15, 15, 15, 15, 15, 15]), "a film at 30");
+        assert!(!limit([22, 22, 23, 22, 23, 22]), "45: the card, or the work itself");
+        assert!(!limit([15, 30, 30, 15, 15, 30]), "they help");
+    }
+
+    /// Tried in the film, then play at 31: the rests begin within a second.
+    #[test]
+    fn ready_threads_rest_as_soon_as_the_picture_falls() {
+        let t0 = Instant::now();
+        let (mut ms, mut frames) = (0u64, 0f64);
+        // (The rate for some time: when the trial would begin, in milliseconds of it.)
+        let mut run = |r: &mut Ready, fps: f64, most: u64| {
+            (1..=most / 250).find_map(|n| {
+                ms += 250;
+                frames += fps / 4.0;
+                r.look(frames as u64, t0 + Duration::from_millis(ms)).map(|f| (250 * n, f.0 as f64 / f.1, t0 + Duration::from_millis(ms), frames as u64))
+            })
+        };
+        let mut r = Ready::new(60.0, 0, t0);
+        assert!(run(&mut r, 60.0, 60_000).is_none());
+        assert!(run(&mut r, 2.0, 20_000).is_none(), "loading");
+        assert!(run(&mut r, 60.0, 1000).is_none());
+        assert!(run(&mut r, 30.0, 250).is_none(), "one hitch");
+        assert!(run(&mut r, 60.0, 1000).is_none());
+        let (after, fps, now, n) = run(&mut r, 31.0, 5000).unwrap();
+        assert!(after == 500 && (28.0..34.0).contains(&fps), "{after} ms, {fps}");
+        // It brought nothing at 45: not asked again for 2 s, at far fewer at once.
+        r.no(Some(45.0), n, now);
+        let (after, _, now, n) = run(&mut r, 45.0, 5000).unwrap();
+        assert_eq!(after, 2000);
+        r.no(Some(45.0), n, now);
+        assert_eq!(run(&mut r, 31.0, 5000).unwrap().0, 500);
+        // A scene the card limits for long: ever more seldom, at most every five minutes.
+        r.below = Duration::from_secs(400);
+        r.no(Some(50.0), 0, t0);
+        assert_eq!(r.not_before, t0 + Duration::from_secs(100));
+        r.below = Duration::from_secs(9000);
+        r.no(Some(50.0), 0, t0);
+        assert_eq!(r.not_before, t0 + REFUSED);
+        // A film at 30, then a scene at 60: that is the limit.
+        let mut r = Ready::new(30.0, 0, t0);
+        for k in 1..=3 {
+            assert!(r.look(15 * k, t0 + QUICK * k as u32).is_none());
+        }
+        assert!(r.limit > 55.0);
+        // The watch: the fallen half second is the trial's first part, the second has the rests.
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        let mut w = Watch::new();
+        w.frames = || FRAMES.load(Ordering::SeqCst);
+        w.ready = Some(Ready::new(60.0, 0, t0));
+        for k in 1..=2 {
+            assert!(w.trial.is_none());
+            FRAMES.store(8 * k, Ordering::SeqCst);
+            w.watch_rate(t0 + QUICK * k as u32);
+        }
+        let t = w.trial.as_ref().unwrap();
+        assert!((t.part, t.parts[0]) == (1, (16, 0.5)) && WITH[1] && !WITH[0]);
     }
 
     #[test]
