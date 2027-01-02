@@ -4041,7 +4041,9 @@ static HOLES_NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static HOLES_LEAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Pages of holes that still had memory and were to lose it, lost it, kept it (the title has them
 /// again), and pages a placement asked for that the title has not (left without memory).
-pub static HOLE_PAGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Then placements over noted pages without an answer about the mappings: their table held by another
+/// thread, or changed at each of three looks; and the noted pages given memory so.
+pub static HOLE_PAGES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Takes the memory from pages of holes at least `DRAIN_FLIPS` flips after their backed bits were
 /// cleared (`without_memory`): no batch still running was recorded with them by then. As
@@ -4178,10 +4180,10 @@ pub fn take_back_holes_now() {
 /// The holes' pages in the status ("" before any).
 pub fn hole_pages_line() -> String {
     let v = HOLE_PAGES.each_ref().map(|c| c.load(Ordering::Relaxed));
-    if v == [0; 4] {
+    if v == [0; 7] {
         return String::new();
     }
-    format!("    pages of holes that still had card memory: {} to lose it, {} lost it, {} kept as the title has them again; asked for without the title having them: {}\n", v[0], v[1], v[2], v[3])
+    format!("    pages of holes that still had card memory: {} to lose it, {} lost it, {} kept as the title has them again; asked for without the title having them: {}\n    placements over such pages while the title's mappings were held: {}, changed at every look: {}; pages of holes given memory so: {}\n", v[0], v[1], v[2], v[3], v[4], v[5], v[6])
 }
 
 /// Whether no page of the mirror under guest [a, b) has card memory, nor is about to get any: reads
@@ -4192,7 +4194,9 @@ pub fn hole_pages_line() -> String {
 /// still has its memory.
 /// A yes lasts: the pages are noted in the same hold of the lock (`Backing::empty`), and only a
 /// placement of memory the title has there again gives them any. The helper's jobs, the rest of a
-/// neighbour's granule and a placement of a range declared over them leave them out.
+/// neighbour's granule and a placement of a range declared over them leave them out. One exception: a
+/// placement over them that can't ask the title's mappings gives them memory (`back_in_told`), and
+/// work bound past the hole before then may read old words there; counted (`HOLE_PAGES`).
 /// On a no the pages are on their way to lose what they have (`take_back_holes`): the title gave up
 /// that mapping (the caller looked), and some flips later the answer is yes (never for a hole that
 /// begins or ends inside a page with memory: that page is the title's too).
@@ -4496,8 +4500,12 @@ fn back_in_told(m: &Mirror, base: u64, len: u64, count: &AtomicU64, ask: bool) -
         Ok(())
     };
     let mut g = m.blocks.lock();
+    let unknown = !helper && title_has.is_none();
     if !helper {
         told(&g)?;
+        if unknown && (first..=last).any(|p| noted(&g, p)) {
+            HOLE_PAGES[if ask { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
+        }
     }
     restore_draining(&mut g, m, first / 64, last / 64);
     if !g.leaving.is_empty() {
@@ -4518,6 +4526,7 @@ fn back_in_told(m: &Mirror, base: u64, len: u64, count: &AtomicU64, ask: bool) -
             m.backed[w].fetch_or(bit, Ordering::AcqRel);
             CLAIMS.fetch_add(1, Ordering::Release);
             HOLE_PAGES[2].fetch_add(1, Ordering::Relaxed);
+            HOLE_PAGES[6].fetch_add(unknown as u64, Ordering::Relaxed);
         }
         // (The helper's job for a hole on its way out: as for an empty one.)
         if helper && (first..=last).any(|p| g.leaving.get(&((p / 64) as usize)).is_some_and(|l| l.0 & (1u64 << (p % 64)) != 0)) {
@@ -4550,6 +4559,7 @@ fn back_in_told(m: &Mirror, base: u64, len: u64, count: &AtomicU64, ask: bool) -
             g.page_mem.insert(p, (blk, at));
             g.claimed[w] |= bit;
             // (Only now: a claim that fails leaves the hole as it was noted.)
+            HOLE_PAGES[6].fetch_add((unknown && g.empty[w] & bit != 0) as u64, Ordering::Relaxed);
             g.empty[w] &= !bit;
             CLAIMS.fetch_add(1, Ordering::Release);
         }

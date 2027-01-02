@@ -108,7 +108,12 @@ fn a_range_over_a_hole_is_placed_while_the_mappings_are_held() {
     t.unmap();
     assert_eq!(t.run(t.second), [0, FAR, 0], "the hole");
     assert!(gpu::resident::all_noted_empty(a, b));
+    let given = || [4, 5, 6].map(|k: usize| gpu::resident::HOLE_PAGES[k].load(std::sync::atomic::Ordering::Relaxed));
+    let before = given();
     while_held(a, || gpu::resident::back(t.buf, 3 * PIECE)).expect("a range declared over the hole");
+    let after = given();
+    assert_eq!((after[0] - before[0], after[1] - before[1]), (1, 0), "placements without an answer");
+    assert!(after[2] > before[2], "the hole's pages given memory are counted");
     t.run(t.second);
     gpu::resident::take_back_holes_now();
     assert_eq!(t.again(), [0, FAR, 0], "a hole again");
