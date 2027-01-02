@@ -234,7 +234,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** in game, offline. Fighting Ground (arcade, versus, the tutorial) and World Tour, from its opening through the Avatar Creator into the city. Both modes are add-ons: their packages (`SF6DLC0000000001` Fighting Ground, `SF6DLC0000000002` World Tour) go into an Add-ons folder (docs/linux.md, Add-ons); without them the game answers "Cannot play as the required add-on content was not found". Training is not tried with the packages yet.
 - **Frame rate:** 60 fps in the menus, about 17 to 27 fps in a fight on the M4 Max (2027-01-01), held by the GPU.
-- **Known problems:** fights are slow; in some fights the nearby scenery turns black for single frames (seen on the jungle stage against Chun-Li, not against M. Bison); a character's first appearance stops the picture while its shaders are built.
+- **Known problems:** fights are slow; a character's first appearance stops the picture while its shaders are built.
 - **Linux and Windows:** not tried yet.
 
 ### Ghost of Yōtei

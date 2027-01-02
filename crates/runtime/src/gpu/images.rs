@@ -13770,6 +13770,37 @@ fn mark_note_pages(base: u64, len: u64) {
     }
 }
 
+/// Marks the pages where writes to the metadata of `key`, bound at `meta`, can start a clear: the
+/// start of every layer's, where its layers have their own (`meta_layer_bytes`), else of the one.
+/// With only the first layer's page marked, a write over a later layer's metadata alone was passed
+/// by (`may_note`) unless it was recognised as a fill: Street Fighter 6 clears each light's layer
+/// of its shadow array that way before it draws and keeps the standing shadows, so they held every
+/// character shown before, and the lights behind them went out.
+fn mark_meta_pages(meta: u64, key: &ImageKey) {
+    let per = meta_layer_bytes(key);
+    for layer in 0..per.map_or(1, |_| key.layers as u64) {
+        mark_note_pages(meta + layer * per.unwrap_or(0), 4);
+    }
+}
+
+#[test]
+fn a_write_over_any_layers_metadata_is_noted() {
+    let key = ImageKey { base: 0x20_4a00_0000, format: hal::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 20, levels: 1, ty3d: false, cube: false, samples: 1 };
+    let per = meta_layer_bytes(&key).expect("laid out layer by layer");
+    // (Inside the span, where the marks are exact; no other test's images come here.)
+    let meta = super::resident::MIRROR_END - 0x200_0000;
+    assert!(!may_note(&[(meta, 64 * per)]), "nothing bound there yet");
+    mark_meta_pages(meta, &key);
+    for layer in 0..20 {
+        assert!(may_note(&[(meta + layer * per, per)]), "the clear of layer {layer}");
+    }
+    assert!(!may_note(&[(meta + 20 * per, per)]), "past the last layer");
+    // One layer: its start only, as before.
+    let one = meta + 64 * per;
+    mark_meta_pages(one, &ImageKey { layers: 1, ..key });
+    assert!(may_note(&[(one, per)]) && !may_note(&[(one + per, per)]));
+}
+
 /// Whether `note_writes` may have something to do for these writes (false:
 /// certainly not; when a mark races a write, that write was not ordered
 /// after the image's indexing under the lock either).
@@ -17296,6 +17327,26 @@ impl Images {
         let imgs: Vec<(hal::Image, ImageKey)> = self.map.values().filter(|i| i.key.base == base && !pinned_image(&i.key)).map(|i| (i.image, i.key)).collect();
         let mut out = Vec::new();
         for (image, k) in imgs {
+            // A depth surface or its R32F view: each layer's mean, its largest value and the share
+            // of its texels that hold any depth, to compare the two with each other.
+            if matches!(k.format, hal::Format::D32_SFLOAT | hal::Format::D32_SFLOAT_S8_UINT) || k.format == hal::Format::R32_SFLOAT && !k.ty3d && k.layers > 1 {
+                let aspect = if is_depth(k.format) { hal::Aspects::DEPTH } else { hal::Aspects::COLOR };
+                let mut per = Vec::new();
+                for l in 0..k.layers {
+                    match self.read_back_slice(image, k.format, aspect, k.width, k.height, 0, l, 1, 1) {
+                        Ok(raw) => {
+                            let (mut sum, mut max, mut set, mut n) = (0f64, 0f32, 0usize, 0usize);
+                            for v in raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])) {
+                                (sum, max, set, n) = (sum + v as f64, max.max(v), set + (v != 0.0) as usize, n + 1);
+                            }
+                            per.push(format!("{l}: mean {:.4} max {max:.4} set {:.1}%", sum / n.max(1) as f64, 100.0 * set as f64 / n.max(1) as f64));
+                        }
+                        Err(e) => per.push(format!("{l}: {e}")),
+                    }
+                }
+                out.push(format!("{base:#x} {}x{}x{} {:?}: layers {}", k.width, k.height, k.layers, k.format, per.join("; ")));
+                continue;
+            }
             let bpp = texel_bytes(k.format) as u64;
             let half = matches!(k.format, hal::Format::R16G16B16A16_SFLOAT | hal::Format::R16G16_SFLOAT | hal::Format::R16_SFLOAT);
             let full = matches!(k.format, hal::Format::R32G32B32A32_SFLOAT | hal::Format::R32G32_SFLOAT | hal::Format::R32_SFLOAT);
@@ -17442,6 +17493,13 @@ impl Images {
         }).collect();
         for (image, k) in &imgs {
             if is_depth(k.format) {
+                let range = hal::Subresources { aspects: hal::Aspects::DEPTH, base_level: 0, levels: k.levels.max(1), base_layer: 0, layers: k.layers };
+                self.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE)], &[]);
+                    cmd.clear_depth_stencil_image(*image, hal::Layout::General, value, 0, &[range]);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE)], &[]);
+                });
                 continue;
             }
             let layers = if k.ty3d { 1 } else { k.layers };
@@ -20810,7 +20868,11 @@ impl Images {
             return;
         }
         for &(b, n) in writes {
-            for (meta, key, layers) in self.meta_reach(b, b.saturating_add(n), false) {
+            let reached = self.meta_reach(b, b.saturating_add(n), false);
+            if trace_clears() && reached.is_empty() && n >= 0x1000 {
+                crate::info!("trace clears: write {b:#x}+{n:#x} covers no metadata known here ({})", std::thread::current().name().unwrap_or("?"));
+            }
+            for (meta, key, layers) in reached {
                 // A later guest write is handled by the ordinary unknown-clear path.
                 self.native_dcc_unknown.remove(&meta);
                 // (Every binding of this range a marked one.)
@@ -21086,7 +21148,11 @@ impl Images {
         if self.meta_of.is_empty() {
             return;
         }
-        for (meta, key, layers) in self.meta_reach(base, base.saturating_add(len), true) {
+        let reached = self.meta_reach(base, base.saturating_add(len), true);
+        if trace_clears() && reached.is_empty() {
+            crate::info!("trace clears: fill {base:#x}+{len:#x} of {v:#x} covers no metadata known here ({})", std::thread::current().name().unwrap_or("?"));
+        }
+        for (meta, key, layers) in reached {
             if skip.is_some_and(|s| s.contains(&key)) {
                 continue;
             }
@@ -24692,7 +24758,7 @@ impl Images {
             }
         }
         if s.meta != 0 {
-            mark_note_pages(s.meta, 4);
+            mark_meta_pages(s.meta, &k);
         }
         #[cfg(target_os = "linux")]
         {
