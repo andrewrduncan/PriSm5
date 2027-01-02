@@ -97,6 +97,12 @@ pub fn look(k: usize) -> bool {
     }
 }
 
+/// Nanoseconds of processor time the whole process has used so far.
+pub fn process_ran() -> Option<u64> {
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    (unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) } == 0).then(|| t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64)
+}
+
 /// Nanoseconds a thread ran or stood ready to run so far. (The second too: where the searchers are
 /// more than the processors none of them gets 80 % of one.)
 pub fn wanted_to_run(tid: i32) -> Option<u64> {
