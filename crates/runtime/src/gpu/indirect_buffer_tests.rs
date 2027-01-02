@@ -243,6 +243,7 @@ fn a_bundle_of_draws_taken_by_the_gpu_draws_what_single_ones_do() {
     mem::reserve_guest_range().unwrap();
     // (The records' page is watched for writes once the mirror holds it: this thread's next write
     // to it faults, and the program's own handler lets it through.)
+    #[cfg(unix)]
     crate::platform::signals::install(2).unwrap();
     assert!(crate::sections::on());
     assert!(tune::set("par", 0));
