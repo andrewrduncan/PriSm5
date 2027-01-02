@@ -47,7 +47,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | 01.001.005 | **In game** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 16, Trask Outpost (RX 9070 XT) |
 | [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game** | 2027-01-01 | RX 9070 XT | With ray tracing: about 15 in the opening film, about 12 on the boat (RX 9070 XT) |
 | [Gran Turismo 7](#gran-turismo-7) | PPSA01317 | 01.710.000 | **In game** | 2026-12-26 | RX 9070 XT | 25 to 34, driving in Music Rally (RX 9070 XT) |
-| [SILENT HILL: The Short Message](#silent-hill-the-short-message) † | PPSA10112 | 01.000.001 | **In game** | 2027-01-01 | RX 9070 XT, Radeon 8060S | About 28, first room (RX 9070 XT) |
+| [SILENT HILL: The Short Message](#silent-hill-the-short-message) † | PPSA10112 | 01.000.001 | **In game** | 2027-01-02 | RX 9070 XT, Radeon 8060S | About 28, first room (RX 9070 XT) |
 | [Marvel's Spider-Man 2](#marvels-spider-man-2) † | PPSA08338 | 01.005.001 | **In game** | 2026-12-23 | RX 9070 XT | About 18, street (RX 9070 XT) |
 | [Resident Evil Requiem](#resident-evil-requiem) | PPSA31246 | 01.310.000 | **In game** | 2026-12-27 | RX 9070 XT, M4 Max | About 14 to 17, city street (RX 9070 XT) |
 | [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) | PPSA01649 | 01.113.000 | **In game** | 2026-12-27 | Radeon 8060S, RX 9070 XT | About 6, first mission (RX 9070 XT) |
@@ -162,8 +162,9 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the opening and the first room, where you can walk, look around and use the phone and its light.
 - **Frame rate:** about 39 fps in the first room on the RX 9070 XT with a new way of telling which objects are hidden, which is still being tested and off by default (2026-12-23); about 27 without it (2027-01-01).
-- **Known problems:** it has not been played past the first room.
-- **Builds:** development builds of 2026-12-22 and 2026-12-23.
+- **Known problems:** it has not been played past the first room. In some starts, small bright blocks show along the lower edge for a few seconds after the first room appears.
+- **What has improved:** with HDR on, red and blue are no longer swapped.
+- **Builds:** 0.2.21 and development builds since 2026-12-22.
 
 ### Marvel's Spider-Man 2
 

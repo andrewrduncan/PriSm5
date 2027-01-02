@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.21
+
+### SILENT HILL: The Short Message
+
+- **Red and blue are no longer swapped with HDR on.** The whole picture had them the wrong way round: yellow paper looked blue-green and skin looked blue. Without HDR the colors were already right.
+- Still wrong: in some starts, small bright blocks show along the lower edge of the picture for a few seconds after the first room appears. The cause is found.
+
+### Demon's Souls
+
+- **The game no longer keeps the processor busy for nothing.** In 0.2.20 and 0.2.19, a dozen of its threads kept looking for work at full speed while the game held 60 fps. That cost no frames that we know of, but it meant more heat, fan noise and power. The same 105 seconds of play now take about 6 minutes of processor time on a Ryzen 7 9800X3D, where 0.2.20 took up to 18.
+
+### All games
+
+- A little less work for the processor: shaders are no longer prepared early at a point where that turned out to gain nothing.
+
 ## 0.2.20
 
 ### Assassin's Creed Black Flag Resynced
