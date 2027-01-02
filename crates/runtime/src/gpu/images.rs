@@ -5038,17 +5038,15 @@ mod layout_tests {
             let Some(l) = super::img_layout(fmt).filter(|l| l.identity()) else { continue };
             let four = matches!(fmt, 50..=61 | 65..=77);
             let two = matches!(fmt, 14..=19 | 23..=29 | 62..=64);
-            if !four && !two {
+            // (Those with a BGRA twin on the host ask the card whether it can store to it: the card's
+            // own cases, `--conformance`.)
+            if !four && !two || matches!(l.format, F::A2B10G10R10_UNORM_PACK32 | F::R8G8B8A8_UNORM) {
                 continue;
             }
             seen += 1;
             // (X and Z swapped; X and Y swapped.)
             let sel = if four { 0xF2E } else { 0x225 };
-            let held = super::storage_order(l.format, sel);
-            match held {
-                Ok(F::B8G8R8A8_UNORM | F::A2R10G10B10_UNORM_PACK32) => assert_eq!(super::shader_order(fmt, sel), 0, "format {fmt}"),
-                _ => assert_eq!((held, super::shader_order(fmt, sel)), (Err(()), sel), "format {fmt} ({:?})", l.format),
-            }
+            assert_eq!((super::storage_order(l.format, sel), super::shader_order(fmt, sel)), (Err(()), sel), "format {fmt} ({:?})", l.format);
             // (Memory's own order, with constants for what the format lacks, needs nothing.)
             assert_eq!(super::shader_order(fmt, if four { 0xFAC } else { 0x22C }), 0, "format {fmt}");
         }
