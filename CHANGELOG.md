@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.19
+
+### Grand Theft Auto VI
+
+- Faster: about 3 ms a frame less on the boat in our side-by-side tests (at about 60 ms a frame, RX 9070 XT, Linux).
+
+### Assassin's Creed Black Flag Resynced
+
+- People's bodies no longer come and go in the first ship scene on Linux.
+- Still wrong on Linux: Edward's legs and the ship's deck can be missing, and the sound of the opening films and the menus cuts out ([#108](https://github.com/andrewrduncan/PriSm5/issues/108)). A repair for the sound is being tested.
+
+### Resident Evil Requiem
+
+- A dark block that could cover part of the picture in the opening, in some starts, is gone.
+
+### Demon's Souls
+
+- On Linux and Windows, three of the changes made only for this game are gone. Code that works for every game does the same job now: a game's threads that only look for work, over and over, are put to rest.
+
+### Known fault
+
+- Resident Evil Requiem: a lit banner in the first street can flicker between bright and dark. We have seen it on a Radeon 8060S and are looking for the cause.
+
 ## 0.2.18
 
 ### The app

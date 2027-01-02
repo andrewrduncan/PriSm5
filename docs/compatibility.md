@@ -210,7 +210,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **How far it gets:** the menus, the opening at sea, the wreck, swimming, and the shore after it on foot, played with a controller. Saving, loading and photo mode work.
 - **Frame rate:** on the M4 Max about 14 fps in Performance mode in the first ship scene (2026-12-30), and about 8 to 9 in Fidelity mode on the shore (2026-12-31). The game lowers its own render size while it is slow: most of both was drawn at 1280x720.
 - **Known problems:** too slow to really be played yet. Eyes can be red in close-ups and there are glitches under water and at the water's edge. It has lost the graphics card in a few test runs.
-- **Linux:** on the RX 9070 XT a new game reaches the first ship scene, at about 12 fps (2027-01-01). The opening films and notices no longer flash, and the loading page shows no old picture. People's bodies come and go from picture to picture in the ship scene, and the ship's deck can be missing.
+- **Linux:** on the RX 9070 XT a new game reaches the first ship scene, at about 12 fps (2027-01-01). The opening films and notices no longer flash, and the loading page shows no old picture. Edward's legs and the ship's deck can be missing in the ship scene, and the sound of the opening films and the menus cuts out ([#108](https://github.com/andrewrduncan/PriSm5/issues/108)).
 - **Windows:** not tried yet.
 
 ### Metal Gear Solid: Master Collection Vol. 1
