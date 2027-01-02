@@ -1421,7 +1421,7 @@ mod push_tests {
         let before = played(300);
         assert!(crate::gpu::tune::set("push_room", 1));
         let now = played(300);
-        assert!(crate::gpu::tune::set("push_room", 0));
+        assert!(crate::gpu::tune::set("push_room", 1));
         assert_eq!(now, 300, "with push_room; without it {before}");
         assert!(before < 300, "the fault this is about did not show: {before}");
     }
@@ -1454,7 +1454,7 @@ mod push_tests {
             assert_eq!((crate::audio::queued_grains(stream), room(h)), (most, on as u32), "push_room {on}, a push that blocks");
             unsafe { sceAudioOut2ContextDestroy(h) };
         }
-        assert!(crate::gpu::tune::set("push_room", 0));
+        assert!(crate::gpu::tune::set("push_room", 1));
     }
 }
 

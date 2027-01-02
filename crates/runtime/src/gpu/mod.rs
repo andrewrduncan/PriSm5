@@ -441,7 +441,7 @@ pub mod tune {
         Tunable { name: "alias_clears", env: "DS_ALIAS_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "rewind_marks", env: "DS_REWIND_MARKS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_reserve", env: "DS_MIRROR_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "push_room", env: "DS_PUSH_ROOM", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "push_room", env: "DS_PUSH_ROOM", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
