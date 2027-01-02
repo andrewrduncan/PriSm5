@@ -319,10 +319,14 @@ fn await_room(m: &Mixer, s: &mut parking_lot::MutexGuard<'_, Vec<Stream>>, id: u
     }
 }
 
+/// The tests share the mixer (every stream is mixed into every output): one at a time.
+#[cfg(test)]
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// For tests of the title's side: the queues without an output device, one test at a time.
 #[cfg(test)]
 pub(crate) fn without_device() -> std::sync::MutexGuard<'static, ()> {
-    let turn = movie_tests::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let _ = MIXER.set(Mixer { streams: Mutex::new(Vec::new()), cv: Condvar::new() });
     turn
 }
@@ -616,8 +620,7 @@ pub use host::{initialize, smoke_test};
 mod movie_tests {
     // The actual v1 queue and mixer, with no output device or sleeps. A 1024-frame device
     // consumption causes up to three 480-frame mixes before Bink's producer runs again.
-    /// The tests share the mixer (every stream is mixed into every output): one at a time.
-    pub(super) static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::TURN;
 
     #[test]
     fn movie_grains_survive_device_refill_bursts() {
