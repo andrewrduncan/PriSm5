@@ -313,63 +313,80 @@ fn cb_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
 /// Resident Evil Requiem's hair depth (a target without HTILE) never reached the depth image:
 /// the hair of an earlier camera stayed in it, a black mass over the first-person view
 /// (cs 0x2107c00c00, 2026-12-26).
-const SPLIT_FILL: &[&str] = &[
-    "s_inst_prefetch",
-    "v_lshl_add_u32",
-    "s_load_dwordx2",
-    "s_lshl_b32",
-    "s_waitcnt",
-    "s_load_dword",
-    "s_waitcnt",
-    "v_mov_b32",
-    "v_add3_u32",
-    "s_load_dwordx4",
-    "s_waitcnt",
-    "buffer_store_dword",
-    "buffer_store_dword",
-    "s_endpgm",
-];
-
-/// Whether a program is the split fill kernel (`SPLIT_FILL`) for groups of `lx` threads whose
-/// workgroup id X is in s`tgid_x`, its operands included.
+///
+/// Known by what it computes, not by its text: each game's compiler orders and allocates it anew
+/// (Street Fighter 6's cs 0x20638bf200 loads the V# first, over the workgroup id. Not known, its
+/// stencil kept the last frame's figure, cut out of whatever was drawn before it, 2027-01-01).
+///
+/// Whether a program is the split fill kernel for groups of `lx` threads whose workgroup id X is
+/// in s`tgid_x`: every instruction gives one of the values below, and the word is stored at both
+/// elements.
 fn is_split_fill(insts: &[rdna::Inst], tgid_x: u16, lx: u32) -> bool {
-    if !matches(insts, SPLIT_FILL) || !lx.is_power_of_two() || tgid_x < 4 {
+    /// What a register holds.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Is {
+        /// s0..s3: the two pointers.
+        User(u16),
+        Group,
+        GroupStart,
+        /// The pointer to the word, by dword.
+        At(u16),
+        Word,
+        /// The V#, by dword.
+        V(u16),
+        Thread,
+        /// The thread's element of the first half, and of the second.
+        First,
+        Second,
+    }
+    if insts.len() > SPLIT_FILL_MOST || !lx.is_power_of_two() || tgid_x < 4 {
         return false;
     }
-    let (ix, cb, hi, word, mov, ix2, vs) = (&insts[1], &insts[2], &insts[3], &insts[5], &insts[7], &insts[8], &insts[9]);
+    // (Few registers: the last write of each, scalar ones by number, vector ones from OP_VGPR0.)
+    let mut regs: Vec<(u16, Is)> = (0..4).map(|n| (n, Is::User(n))).chain([(tgid_x, Is::Group), (rdna::OP_VGPR0, Is::Thread)]).collect();
     let shift = 128 + lx.trailing_zeros() as u16 + 1;
     let plain = |i: &rdna::Inst| i.vop3_abs() == 0 && i.vop3_neg() == 0 && !i.vop3_clamp() && i.vop3_omod() == 0 && i.vop3_opsel() == 0;
-    let load = |i: &rdna::Inst, base: u16| i.smem_sbase() == base && i.smem_offset() == 0 && matches!(i.smem_soffset(), 128 | rdna::OP_NULL);
-    let store = |i: &rdna::Inst, at: u16| {
-        i.buf_srsrc() == vs.sdst() && i.vdst() == mov.vdst() && i.buf_vaddr() == at && i.buf_idxen() && !i.buf_offen() && i.buf_offset() == 0 && matches!(i.buf_soffset(), 128 | rdna::OP_NULL)
-    };
-    // (Registers written before a later read of them: the pointers and the workgroup id stay.)
-    let kept = |i: &rdna::Inst, n: u16| i.sdst() > tgid_x && !(i.sdst()..i.sdst() + n).contains(&hi.sdst());
-    plain(ix)
-        && plain(ix2)
-        && (ix.src(0), ix.src(1), ix.src(2)) == (tgid_x, shift, rdna::OP_VGPR0)
-        && (hi.ssrc0(), hi.ssrc1()) == (tgid_x, shift)
-        && (ix2.src(0), ix2.src(1), ix2.src(2)) == (hi.sdst(), rdna::OP_LITERAL, rdna::OP_VGPR0)
-        && ix2.lit == Some(lx)
-        && hi.sdst() > tgid_x
-        && load(cb, 0)
-        && load(word, cb.sdst())
-        && load(vs, 2)
-        && kept(cb, 2)
-        && kept(word, 1)
-        && kept(vs, 4)
-        && mov.src(0) == word.sdst()
-        // (v0, the thread id, is read by the second index: only that may replace it.)
-        && ix.vdst() != 0
-        && mov.vdst() != 0
-        && mov.vdst() != ix.vdst()
-        && mov.vdst() != ix2.vdst()
-        && ix.vdst() != ix2.vdst()
-        && store(&insts[11], ix.vdst())
-        && store(&insts[12], ix2.vdst())
+    let zero = |o: u16| matches!(o, 128 | rdna::OP_NULL);
+    let (mut first, mut second) = (0, 0);
+    for (n, i) in insts.iter().enumerate() {
+        let holds = |r: u16, v: Is| regs.iter().rev().find(|e| e.0 == r).is_some_and(|e| e.1 == v);
+        let load = |of: fn(u16) -> Is, from: u16| i.smem_offset() == 0 && zero(i.smem_soffset()) && (0..2).all(|k| holds(i.smem_sbase() + k, of(from + k)));
+        let vgpr = |r: u16| rdna::OP_VGPR0 + r;
+        let (to, gives): (u16, &[Is]) = match i.name() {
+            Some("s_inst_prefetch" | "s_waitcnt") => continue,
+            Some("s_endpgm") => return n + 1 == insts.len() && (first, second) == (1, 1),
+            Some("s_lshl_b32") if holds(i.ssrc0(), Is::Group) && i.ssrc1() == shift => (i.sdst(), &[Is::GroupStart]),
+            Some("s_load_dwordx2") if load(Is::User, 0) => (i.sdst(), &[Is::At(0), Is::At(1)]),
+            Some("s_load_dword") if load(Is::At, 0) => (i.sdst(), &[Is::Word]),
+            Some("s_load_dwordx4") if load(Is::User, 2) => (i.sdst(), &[Is::V(0), Is::V(1), Is::V(2), Is::V(3)]),
+            Some("v_mov_b32") if holds(i.src(0), Is::Word) => (vgpr(i.vdst()), &[Is::Word]),
+            Some("v_lshl_add_u32") if plain(i) && holds(i.src(0), Is::Group) && i.src(1) == shift && holds(i.src(2), Is::Thread) => (vgpr(i.vdst()), &[Is::First]),
+            Some("v_add3_u32") if plain(i) && holds(i.src(0), Is::GroupStart) && i.src(1) == rdna::OP_LITERAL && i.lit == Some(lx) && holds(i.src(2), Is::Thread) => (vgpr(i.vdst()), &[Is::Second]),
+            Some("buffer_store_dword") => {
+                let whole = i.buf_idxen() && !i.buf_offen() && i.buf_offset() == 0 && zero(i.buf_soffset());
+                if !whole || !holds(vgpr(i.vdst()), Is::Word) || !(0..4).all(|k| holds(i.buf_srsrc() + k, Is::V(k))) {
+                    return false;
+                }
+                if holds(vgpr(i.buf_vaddr()), Is::First) {
+                    first += 1;
+                } else if holds(vgpr(i.buf_vaddr()), Is::Second) {
+                    second += 1;
+                } else {
+                    return false;
+                }
+                continue;
+            }
+            _ => return false,
+        };
+        regs.extend(gives.iter().enumerate().map(|(k, &v)| (to + k as u16, v)));
+    }
+    false
 }
 
-/// The split fill kernel's V# and word (`SPLIT_FILL`), of groups of `lx` threads, read from guest
+/// More instructions than any split fill kernel seen has (13 and 14).
+const SPLIT_FILL_MOST: usize = 20;
+
+/// The split fill kernel's V# and word (`is_split_fill`), of groups of `lx` threads, read from guest
 /// memory when the dispatch is recorded, as `cb_fill_value`'s.
 fn split_fill(p: &Prepared, lx: u32) -> Option<(Vsharp, u32)> {
     let rsrc2 = p.tr.spec.cs_rsrc2;
@@ -384,10 +401,15 @@ fn split_fill(p: &Prepared, lx: u32) -> Option<(Vsharp, u32)> {
     (d.stride == 4 && !d.add_tid && d.raw[1] >> 30 == 0 && d.oob_select <= 1).then_some((d, v))
 }
 
-/// The threads a group of the split fill kernel has, from the shift of its index.
+/// The threads a group of the split fill kernel has, from the shift of its index; None: another
+/// program.
 fn split_fill_group(p: &Prepared) -> Option<u32> {
-    let shift = p.insts.get(1).filter(|_| matches(&p.insts, SPLIT_FILL))?.src(1);
-    (129..=138).contains(&shift).then(|| 1 << (shift - 129))
+    if p.insts.len() > SPLIT_FILL_MOST {
+        return None;
+    }
+    let shift = p.insts.iter().find(|i| i.name() == Some("v_lshl_add_u32"))?.src(1);
+    let lx = (129..=138).contains(&shift).then(|| 1 << (shift - 129))?;
+    is_split_fill(&p.insts, ((p.tr.spec.cs_rsrc2 >> 1) & 0x1F) as u16, lx).then_some(lx)
 }
 
 /// The counted fill kernel, word for word: element i = (workgroup id X << 6) + thread id X takes
@@ -501,8 +523,28 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
 
 /// A whole-buffer constant is known only if a direct, unstarted dispatch reaches every record.
 /// A shorter dispatch leaves some records unchanged, so its metadata must remain ordinary writes.
-pub fn whole_fill_value(p: &Prepared, plain: bool, threads_x: u64) -> Option<((u64, u64), u32)> {
-    fill_value(p).filter(|_| reaches_all(plain, threads_x, Vsharp::decode(&p.user[0..4]).num_records))
+/// `local_x`: the threads of a group.
+pub fn whole_fill_value(p: &Prepared, plain: bool, local_x: u32, threads_x: u64) -> Option<((u64, u64), u32)> {
+    fill_value(p).filter(|&((_, len), _)| covers(p, len, plain, local_x, threads_x))
+}
+
+/// Whether a dispatch of a known fill kernel stores all `len` bytes of its range, each kernel by
+/// what its threads store. The split and the counted fill have no V# in s[0:3] or end before its
+/// records, so their elements are the range's own; they index by a group size of their code.
+/// (Every split fill was refused by the record count read from its pointers: the RE Engine clears
+/// its stencil with one, and Street Fighter 6's kept the last frame's figure, cut out of what was
+/// drawn before it, 2027-01-01.)
+fn covers(p: &Prepared, len: u64, plain: bool, local_x: u32, threads_x: u64) -> bool {
+    let words = (len / 4).min(u32::MAX as u64) as u32;
+    if let Some(lx) = split_fill_group(p) {
+        // (Two elements a thread.)
+        return local_x == lx && reaches_all(plain, 2 * threads_x, words);
+    }
+    if is_counted_fill(&p.insts) {
+        // (Groups of 64 threads: the index's shift.)
+        return local_x == 64 && reaches_all(plain, threads_x, words);
+    }
+    reaches_all(plain, threads_x, Vsharp::decode(&p.user[0..4]).num_records)
 }
 
 fn reaches_all(plain: bool, threads_x: u64, records: u32) -> bool {
@@ -1076,8 +1118,8 @@ mod tests {
     /// v1 = (s5 << 6) + v0; v2 = s4; s[0:3][v1] = v2 (assembled here).
     const REG_FILL_CODE: [u32; 6] = [0xd746_0001, 0x0401_0c05, 0x7e04_0204, 0xe010_2000, 0x8000_0201, 0xbf81_0000];
 
-    #[test]
-    fn dispatch_bounds_regression_short_fill_leaves_metadata_unknown() {
+    /// A dispatch of `code` with `user` (its translation the register fill's: nothing here reads it).
+    fn prepared(code: &[u32], user: &[u32]) -> Prepared {
         use crate::gpu::shaders::{self, Found, Local, UserData};
         use std::sync::Arc;
         let hash = shaders::hash_words(&REG_FILL_CODE);
@@ -1085,22 +1127,48 @@ mod tests {
         spec.user_sgprs = 5;
         spec.cs_rsrc2 = (5 << 1) | (1 << 7);
         spec.resources = vec![rdna::translate::ResSpec::Buffer { format: 20, dst_sel: 4 }];
-        let tr = shaders::translate_code_unkept(&REG_FILL_CODE, hash, spec).unwrap();
-        let prepared = Prepared {
+        let mut tr = shaders::translate_code_unkept(&REG_FILL_CODE, hash, spec).unwrap();
+        tr.spec.cs_rsrc2 = ((user.len() as u32) << 1) | (1 << 7);
+        Prepared {
             stage: rdna::translate::Stage::Compute, addr: 0, code_hash: hash,
             found: Arc::new(Found {
-                insts: Arc::new(Local(Arc::new(decode(&REG_FILL_CODE)))), tr: Arc::new(Local(Arc::new(tr))),
+                insts: Arc::new(Local(Arc::new(decode(code)))), tr: Arc::new(Local(Arc::new(tr))),
                 resources: Vec::new(), res_addrs: Vec::new(), reads: Vec::new(), words: Vec::new(),
                 unread: Vec::new(), data_loads: Vec::new(), dim_checks: Vec::new(),
             }),
-            sgpr_data: Vec::new(), user: UserData::new(&[0x1000, 4 << 16, 1024, 4 | (20 << 12), 0x1234_5678]),
+            sgpr_data: Vec::new(), user: UserData::new(user),
             map_gen: 0, images_gen: 0, cmp_images: 0, cmp_depth: 0, ahead: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn dispatch_bounds_regression_short_fill_leaves_metadata_unknown() {
+        let prepared = prepared(&REG_FILL_CODE, &[0x1000, 4 << 16, 1024, 4 | (20 << 12), 0x1234_5678]);
         let value = fill_value(&prepared).expect("the synthetic constant-fill program is recognized");
         assert_eq!(value, ((0x1000, 4096), 0x1234_5678));
-        assert_eq!(whole_fill_value(&prepared, true, 1024), Some(value));
-        assert_eq!(whole_fill_value(&prepared, true, 1023), None, "the untouched last record is not a constant");
-        assert_eq!(whole_fill_value(&prepared, false, 1024), None, "indirect, started or partial groups have no whole-dispatch proof");
+        assert_eq!(whole_fill_value(&prepared, true, 64, 1024), Some(value));
+        assert_eq!(whole_fill_value(&prepared, true, 64, 1023), None, "the untouched last record is not a constant");
+        assert_eq!(whole_fill_value(&prepared, false, 64, 1024), None, "indirect, started or partial groups have no whole-dispatch proof");
+    }
+
+    #[test]
+    fn a_split_fill_covers_two_elements_a_thread() {
+        // Street Fighter 6's stencil clear: pointers in s[0:3], 2,211,840 words, 4,320 groups.
+        let p = prepared(&SPLIT_FILL_CODE, &[0x3540_81d8, 0x20, 0x3540_81e0, 0x20]);
+        let (len, threads) = (2_211_840 * 4, 4_320 * 256);
+        assert!(covers(&p, len, true, 256, threads));
+        assert!(!covers(&p, len, true, 256, threads - 256), "a group short");
+        assert!(!covers(&p, len, true, 128, threads), "another group size than its index's leaves gaps");
+        assert!(!covers(&p, len, false, 256, threads), "indirect, started or partial groups");
+    }
+
+    #[test]
+    fn a_counted_fill_covers_its_count() {
+        // 4,096 records in the V#, 1,000 counted in s8.
+        let p = prepared(&COUNTED_FILL, &[0x1000, 4 << 16, 4096, 4 | (20 << 12), 0, 0, 0, 0, 1000]);
+        assert!(covers(&p, 4000, true, 64, 1024));
+        assert!(!covers(&p, 4000, true, 64, 960));
+        assert!(!covers(&p, 4000, true, 32, 1024));
     }
 
     #[test]
@@ -1180,6 +1248,12 @@ mod tests {
         0xf408_0201, 0xfa00_0000, 0xbf8c_c07f, 0xe070_2000, 0x8042_0102, 0xe070_2000, 0x8042_0100, 0xbf81_0000,
     ];
 
+    /// Street Fighter 6's: the V# loaded first, over the workgroup id, the word's pointer in VCC.
+    const SPLIT_FILL_SF6: [u32; 21] = [
+        0xbfa0_0001, 0xd746_0001, 0x0401_1204, 0xf404_1a80, 0xfa00_0000, 0x8f00_8904, 0xf408_0101, 0xfa00_0000, 0xd76d_0000, 0x0401_fe00, 0x0000_0100, 0xbf8c_c07f, 0xf400_0035, 0xfa00_0000,
+        0xbf8c_c07f, 0x7e04_0200, 0xe070_2000, 0x8041_0201, 0xe070_2000, 0x8041_0200, 0xbf81_0000,
+    ];
+
     #[test]
     fn the_counted_fill_is_known_word_for_word() {
         let insts = decode(&COUNTED_FILL);
@@ -1205,6 +1279,17 @@ mod tests {
             c[at] = word;
             assert!(!is_word_copy(&decode(&c)), "word {at} = {word:#x}");
         }
+    }
+
+    #[test]
+    fn the_split_fill_is_known_in_another_order() {
+        assert!(is_split_fill(&decode(&SPLIT_FILL_SF6), 4, 256));
+        assert!(!is_split_fill(&decode(&SPLIT_FILL_SF6), 4, 128));
+        // The second index computed after the V# took the workgroup id's register.
+        let mut code = SPLIT_FILL_SF6.to_vec();
+        let shifted = code.remove(5);
+        code.insert(7, shifted);
+        assert!(!is_split_fill(&decode(&code), 4, 256));
     }
 
     #[test]
