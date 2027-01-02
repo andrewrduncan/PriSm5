@@ -735,7 +735,8 @@ fn init_inner() -> Result<(), String> {
         // driver may not turn into exclusive mode (`present`); HDR metadata for HDR10 output.
         let dev_exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
-        let sample_locations = if crate::gpu::sample_locs::enabled() && dev_has(ash::ext::sample_locations::NAME) {
+        // (As the stencil export: only where multisampled targets are on from the start.)
+        let sample_locations = if crate::gpu::tune::msaa_real() && dev_has(ash::ext::sample_locations::NAME) {
             let mut p = vk::PhysicalDeviceSampleLocationsPropertiesEXT::default();
             instance.get_physical_device_properties2(pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut p));
             dexts.push(ash::ext::sample_locations::NAME.as_ptr());

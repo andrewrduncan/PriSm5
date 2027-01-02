@@ -2232,7 +2232,7 @@ pub(crate) fn gfx_key_prepared(hkey: u64) -> bool {
 pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, state: &GfxState, keep_ok: bool, alive: &std::cell::Cell<bool>) -> Option<bool> {
     let key = GfxKey {
         #[cfg(gpu_vulkan)]
-        sample_locs: state.sample_locs,
+        sample_locs: state.sample_locs.and_then(|p| p.in_use()),
         vs: vs.0.key,
         ps: ps.map_or(0, |p| p.0.key),
         rect_gs: state
@@ -2291,7 +2291,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
 pub(crate) fn replay_gfx_for_test(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> Result<(), String> {
     let key = GfxKey {
         #[cfg(gpu_vulkan)]
-        sample_locs: state.sample_locs,
+        sample_locs: state.sample_locs.and_then(|p| p.in_use()),
         vs: vs.0.key,
         ps: ps.map_or(0, |p| p.0.key),
         rect_gs: state
@@ -2318,7 +2318,7 @@ pub(crate) fn replay_gfx_for_test(vs: StageTr, ps: Option<StageTr>, state: &GfxS
 pub(crate) fn gfx_ahead_rank(vs: u64, ps: u64, state: &GfxState) -> Option<u32> {
     let key = GfxKey {
         #[cfg(gpu_vulkan)]
-        sample_locs: state.sample_locs,
+        sample_locs: state.sample_locs.and_then(|p| p.in_use()),
         vs,
         ps,
         rect_gs: None,
@@ -2341,7 +2341,7 @@ pub(crate) fn gfx_ahead_rank(vs: u64, ps: u64, state: &GfxState) -> Option<u32> 
 pub(crate) fn gfx_live_ahead(vs: StageTr, ps: Option<StageTr>, state: &GfxState, alive: &std::cell::Cell<bool>) -> Option<bool> {
     let key = GfxKey {
         #[cfg(gpu_vulkan)]
-        sample_locs: state.sample_locs,
+        sample_locs: state.sample_locs.and_then(|p| p.in_use()),
         vs: vs.0.key,
         ps: ps.map_or(0, |p| p.0.key),
         rect_gs: state

@@ -186,6 +186,7 @@ fn relative_register_corpus_code_and_scratch() {
                     serde_json::from_value(item["blend"].clone()).unwrap();
                 let describe = || format!("local corpus {name} {mode}");
                 hal::build_graphics(&hal::GfxBuild {
+                    sample_locs: None,
                     stages: &stages,
                     bindings: &bindings,
                     push_mode: false,

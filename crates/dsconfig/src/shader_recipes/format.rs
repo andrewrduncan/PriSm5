@@ -334,8 +334,15 @@ fn state(v: &Value) -> Option<GraphicsState> {
             "topology",
             "depth_clamp",
             "fill",
+            "places",
         ],
     )?;
+    let fill = fill(m.get("fill")?)?;
+    let places = match m.get("places") {
+        // (Said only of a multisampled draw, and only when the title sets them.)
+        Some(v) => fixed(v, u).filter(|p| fill & 0x30 != 0 && *p != [0; 16])?,
+        None => [0; 16],
+    };
     Some(GraphicsState {
         rectangle: b(m.get("rectangle")?)?,
         colors: fixed(m.get("colors")?, |v| Some(n(v, i32::MAX as u64)? as u32))?,
@@ -344,7 +351,8 @@ fn state(v: &Value) -> Option<GraphicsState> {
         depth: n(m.get("depth")?, i32::MAX as u64)? as u32,
         topology: n(m.get("topology")?, 3)? as u8,
         depth_clamp: n(m.get("depth_clamp")?, 3)? as u8,
-        fill: fill(m.get("fill")?)?,
+        fill,
+        places,
     })
 }
 
@@ -572,7 +580,10 @@ fn record_value(r: &Record) -> Value {
             pixel,
             state: s,
         } => {
-            v["graphics"] = json!({"vertex":stage_value(vertex),"pixel":pixel.as_ref().map(stage_value),"state":{"rectangle":s.rectangle,"colors":s.colors,"blend":s.blend,"masks":s.masks,"depth":s.depth,"topology":s.topology,"depth_clamp":s.depth_clamp,"fill":s.fill}})
+            v["graphics"] = json!({"vertex":stage_value(vertex),"pixel":pixel.as_ref().map(stage_value),"state":{"rectangle":s.rectangle,"colors":s.colors,"blend":s.blend,"masks":s.masks,"depth":s.depth,"topology":s.topology,"depth_clamp":s.depth_clamp,"fill":s.fill}});
+            if s.places != [0; 16] {
+                v["graphics"]["state"]["places"] = json!(s.places);
+            }
         }
     }
     v
@@ -1002,6 +1013,7 @@ mod tests {
             topology: 2,
             depth_clamp: 1,
             fill: 0,
+            places: [0; 16],
         };
         let row = Record {
             recipe: Recipe::Graphics {
@@ -1027,6 +1039,16 @@ mod tests {
         for fill in [0, 2, 0x10, 0x20, 0xA0, 0xA2, 0x30] {
             assert_eq!(decode_line(&encode_line(&filled(fill)).unwrap()), Some(filled(fill)), "{fill:#x}");
         }
+        let placed = |fill: u8| {
+            let mut r = filled(fill);
+            let Recipe::Graphics { state, .. } = &mut r.recipe else { unreachable!() };
+            state.places = std::array::from_fn(|i| if i % 4 == 0 { 0x444c_c4cc } else { 0 });
+            r
+        };
+        let line = encode_line(&placed(0xA0)).unwrap();
+        assert_eq!(decode_line(&line), Some(placed(0xA0)));
+        assert!(encode_line(&placed(0)).is_none(), "one sample has no place");
+        assert!(!encode_line(&filled(0xA0)).unwrap().windows(6).any(|w| w == b"places"));
         for fill in [3, 0x23, 0x40, 0x60, 0x80] {
             assert!(encode_line(&filled(fill)).is_none(), "{fill:#x}");
         }

@@ -201,6 +201,9 @@ pub struct GraphicsState {
     pub topology: u8,
     pub depth_clamp: u8,
     pub fill: u8,
+    /// Where the title puts a multisampled draw's samples (PA_SC_AA_SAMPLE_LOCS_PIXEL_*: four words
+    /// a pixel, four pixels); all 0: the standard places.
+    pub places: [u32; 16],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

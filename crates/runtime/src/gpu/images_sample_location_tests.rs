@@ -117,8 +117,10 @@ fn program(stage: ExecutionModel) -> Vec<u32> {
 #[test]
 #[ignore = "requires a Vulkan GPU; diagnostic expected red without programmed sample locations; run under GPU lock"]
 fn quarter_sample_raster_locations_and_indexed_fetch() {
+    assert!(crate::sections::on(), "needs DS_SECTIONS=1: the card imports the test's memory");
     crate::mem::reserve_guest_range().unwrap();
     crate::hle::kernel::time::init();
+    assert!(super::super::tune::set("msaa_real", 1));
     super::super::vk::init().unwrap();
     let c = super::super::vk::ctx();
     let d = &c.device;
@@ -162,6 +164,9 @@ fn quarter_sample_raster_locations_and_indexed_fetch() {
         .dynamic_state(&vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic))], None).unwrap()[0] }
     };
     let mut words = [0;16]; for pixel in 0..4 { words[pixel*4] = 0x444cc4cc; }
+    super::super::tune::set("sample_locations", 0);
+    assert_eq!(crate::gpu::sample_locs::for_words(4, words), None, "off: the standard places");
+    super::super::tune::set("sample_locations", 1);
     let quarter = crate::gpu::sample_locs::for_words(4, words);
     let pipelines = [make_pipeline(None), make_pipeline(quarter)];
     let observed = with(|im| {

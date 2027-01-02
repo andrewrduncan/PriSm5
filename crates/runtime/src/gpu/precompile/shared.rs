@@ -427,6 +427,10 @@ fn graphics_record(
                 topology: s.topology_class,
                 depth_clamp: s.depth_clamp,
                 fill: s.fill,
+                #[cfg(gpu_vulkan)]
+                places: s.sample_locs.map_or([0; 16], |p| p.register_words()),
+                #[cfg(not(gpu_vulkan))]
+                places: [0; 16],
             },
         },
         runs: 1,

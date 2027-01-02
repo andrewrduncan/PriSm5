@@ -491,6 +491,8 @@ fn valid_state(s: &wire::GraphicsState) -> Option<crate::gpu::exec::GfxState> {
         return None;
     }
     Some(crate::gpu::exec::GfxState {
+        #[cfg(gpu_vulkan)]
+        sample_locs: crate::gpu::sample_locs::Locations::from_words(1 << (s.fill >> 4 & 3), s.places),
         rect: s.rectangle,
         colors: s.colors.map(|f| f as i32),
         blend: s.blend,
@@ -1527,8 +1529,17 @@ mod tests {
             topology: 2,
             depth_clamp: 0,
             fill: 0,
+            places: [0; 16],
         };
         assert!(valid_state(&s).is_some());
+        // (A multisampled draw's samples lie where its recipe says.)
+        #[cfg(gpu_vulkan)]
+        {
+            let set = std::array::from_fn(|i| if i % 4 == 0 { 0x444c_c4cc } else { 0 });
+            let placed = valid_state(&wire::GraphicsState { fill: 0xA0, places: set, ..s.clone() }).unwrap();
+            assert_eq!(placed.sample_locs.map(|p| (p.samples, p.register_words())), Some((4, set)));
+            assert!(valid_state(&wire::GraphicsState { fill: 0xA0, ..s.clone() }).unwrap().sample_locs.is_none());
+        }
         s.colors[0] = u32::MAX;
         assert!(valid_state(&s).is_none());
         s.colors[0] = crate::gpu::hal::Format::D32_SFLOAT.as_raw() as u32;

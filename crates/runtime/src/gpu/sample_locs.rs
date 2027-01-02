@@ -112,6 +112,17 @@ impl Locations {
             .sample_locations(positions)
     }
 
+    /// The registers' words again, those of all four pixels (`from_words` gives this pattern back).
+    pub fn register_words(self) -> [u32; 16] {
+        std::array::from_fn(|i| self.words[if self.grid == 1 { i % 4 } else { i }])
+    }
+
+    /// A recorded pattern where draws use theirs now: else a draw has the standard places
+    /// (the switch is off, or this device takes no such pattern).
+    pub fn in_use(self) -> Option<Self> {
+        for_words(self.samples, self.register_words())
+    }
+
     pub fn token(self) -> String {
         let words = (0..self.grid as usize * self.grid as usize)
             .flat_map(|p| {
@@ -175,8 +186,7 @@ impl Limits {
 }
 
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_SAMPLE_LOCATIONS").ok().as_deref() != Some("0"))
+    super::tune::sample_locations()
 }
 
 pub(crate) fn for_words(samples: u8, words: [u32; 16]) -> Option<Locations> {
@@ -247,6 +257,8 @@ mod tests {
         assert!(Locations::from_words(4, [0; 16]).is_none());
         assert_eq!(Locations::parse(&p.token()), Some(p));
         assert!(Locations::from_words(4, uniform(0x622ae6ae)).is_none());
+        assert_eq!(p.register_words(), uniform(0x444cc4cc));
+        assert_eq!(Locations::from_words(4, p.register_words()), Some(p));
     }
     #[test]
     fn distinct_pixel_patterns_and_device_limits_are_not_silently_collapsed() {
@@ -255,6 +267,7 @@ mod tests {
         let p = Locations::from_words(4, w).unwrap();
         assert_eq!(p.grid, 2);
         assert_eq!(p.positions().count(), 16);
+        assert_eq!(Locations::from_words(4, p.register_words()), Some(p));
         assert_eq!(Locations::parse(&p.token()), Some(p));
         let l = Limits {
             counts: 4,

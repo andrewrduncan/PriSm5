@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 378] = [
+    static ALL: [Tunable; 379] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -447,6 +447,7 @@ pub mod tune {
         Tunable { name: "push_room", env: "DS_PUSH_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "chunk_snaps", env: "DS_CHUNK_SNAPS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "import_beside", env: "DS_IMPORT_BESIDE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "sample_locations", env: "DS_SAMPLE_LOCATIONS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1161,6 +1162,14 @@ pub mod tune {
     const PICKS_SPAN: usize = 205;
     const TABLE_VIEWS: usize = 206;
     const LEARN_TABLES: usize = 207;
+
+    /// A multisampled draw's samples lie where the title sets them (`sample_locs`); 0: in the
+    /// device's standard places. Only with `msaa_real` on from the start. Live.
+    pub fn sample_locations() -> bool {
+        get(SAMPLE_LOCATIONS) != 0
+    }
+
+    const SAMPLE_LOCATIONS: usize = 378;
     const OPEN_LENGTHS: usize = 208;
     const STILL_READS: usize = 209;
     const KEEP_READ: usize = 279;
@@ -2625,6 +2634,7 @@ pub mod tune {
         assert_eq!(ALL[PICKS_SPAN].name, "picks_span");
         assert_eq!(ALL[TABLE_VIEWS].name, "table_views");
         assert_eq!(ALL[LEARN_TABLES].name, "learn_tables");
+        assert_eq!(ALL[SAMPLE_LOCATIONS].name, "sample_locations");
         assert_eq!(ALL[OPEN_LENGTHS].name, "open_lengths");
         assert_eq!(ALL[STILL_READS].name, "still_reads");
         assert_eq!(ALL[KEEP_READ].name, "keep_read");
