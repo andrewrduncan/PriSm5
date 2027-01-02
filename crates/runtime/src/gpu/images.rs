@@ -31178,7 +31178,17 @@ mod promote_tests {
                 let old = now - MoveOut::AGE;
                 im.map[&k].used.0.used.store(old, SeqCst);
                 im.map[&k].used.0.drawn.store(old << 16 | 1, SeqCst);
-                assert!(im.move_image(k, Way::Out).unwrap(), "moved out");
+                // (The stock's first piece may still be on its way: a game leaves the image in video
+                // memory until then and asks again in a later flip.)
+                let t0 = std::time::Instant::now();
+                let moved = loop {
+                    match im.move_image(k, Way::Out) {
+                        Err(e) if e.contains("in stock now") && t0.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(1)),
+                        r => break r.unwrap(),
+                    }
+                };
+                eprintln!("moved out after {:?}", t0.elapsed());
+                assert!(moved, "moved out");
                 let i = &im.map[&k];
                 assert!(i.image != image && <hal::B as hal::Backend>::in_system(&i.mem), "in system memory, not a slab's free room");
                 assert_eq!((i.write_gen, i.span, i.volume_guest_span, i.writer, i.block_gen), (7, size, size * 4, 5, 3));
