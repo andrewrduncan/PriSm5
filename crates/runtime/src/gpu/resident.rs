@@ -3242,7 +3242,7 @@ pub fn spare_line() -> String {
     let system = if sys_all == 0 { String::new() } else { format!("    the mirror's blocks in system memory for want of video memory: {} MiB now, {} MiB made in all; outside the card while it had room for them for over {} s: {} s, at most {} MiB\n", (sys * block_bytes()) >> 20, (sys_all * block_bytes()) >> 20, OUTSIDE_AFTER_MS / 1000, OUTSIDE[0].load(Ordering::Relaxed) / 1000, OUTSIDE[1].load(Ordering::Relaxed)) };
     let short = match PAGES_REFUSED[0].load(Ordering::Relaxed) {
         0 => String::new(),
-        n => format!("    mirror pages refused: {} pages in {n} placements, read as zeros until they are placed again\n", PAGES_REFUSED[1].load(Ordering::Relaxed)),
+        n => format!("    mirror pages refused: {} pages in {n} placements, their bindings go through the guest memory's import, which the page table names too\n", PAGES_REFUSED[1].load(Ordering::Relaxed)),
     };
     let system = system + &short;
     if made == 0 && refused == 0 {
@@ -3390,7 +3390,7 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
             } else {
                 let ta = std::time::Instant::now();
                 // (Refused: a page in system memory, slower to read, the data right. Without one
-                // the placement is bound as zeros: GTA VI's prologue on a 16 GB card, 2026-12-19,
+                // the placement goes through the guest memory's import, or as zeros without one: GTA VI's prologue on a 16 GB card, 2026-12-19,
                 // 210 placements in seconds with 2.4 GiB of the GTT to spare. The maps' bit pages,
                 // which every writing shader marks and which stay bound, only from video memory.)
                 let mem = match alloc_block_now(m) {

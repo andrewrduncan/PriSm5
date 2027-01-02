@@ -26274,7 +26274,7 @@ impl Exec {
         let backed = super::resident::back(lo, hi - lo);
         super::fe2::probe_ns(super::fe2::P_BACK_NS, pb);
         if let Err(e) = backed {
-            self.report_error("front end 2: no video memory for the mirror (bound as zeros)", || format!("{lo:#x}..{hi:#x}: {e}"));
+            self.report_error("front end 2: no video memory for the mirror (bound through the guest memory's import where there is one)", || format!("{lo:#x}..{hi:#x}: {e}"));
             super::images::ZERO_PLACEMENTS.fetch_add(1, Ordering::Relaxed);
             // (No pressure noted here: a real failure noted it (`vk::note_alloc_fail`), and a page
             // gone without while the spare block was made had renewed the spell, which kept pages
