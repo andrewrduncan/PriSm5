@@ -1262,17 +1262,6 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // Diagnosis: `passmap <flips>` (at most 4): the queues' passes in order (`gpu::passmap`).
                 crate::gpu::passmap::arm(parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1))
             }
-            "fgshot" => {
-                // `fgshot <name>`: frame generation's inputs of the next present as PNGs (diagnosis).
-                crate::gpu::upscale::framegen::shot(parts.next().unwrap_or("fg"));
-                Ok(())
-            }
-            "framegen" => {
-                // `framegen <n>`: frame generation's multiplier from now on (1 off; tests).
-                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2);
-                crate::gpu::upscale::framegen::set_test_choice(n);
-                Ok(())
-            }
             "viewdump" => {
                 // `viewdump <n>`: the main camera's view object for the next n title frames,
                 // written to the run folder (diagnosis: frame generation's camera constants).

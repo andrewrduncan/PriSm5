@@ -125,11 +125,6 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     if CAMDUMP_LEFT.load(Ordering::Relaxed) != 0 {
         camdump_once(rdi, rsi, j.frame);
     }
-    // The frame's camera for frame generation: the view constants it builds (`[rdi+0x40]`).
-    if crate::gpu::upscale::framegen::ready() {
-        let vc = unsafe { (::platform::guestspace::host(((rdi + 0x40)) as u64) as *const u64).read_volatile() };
-        crate::gpu::upscale::framegen::note_camera(j.frame, vc);
-    }
     let mut q = QUEUE.lock();
     // (One camera view a frame: a second call in the same frame replaces the first.)
     if q.back().is_some_and(|l| l.frame == j.frame) {

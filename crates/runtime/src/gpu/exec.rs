@@ -35458,25 +35458,6 @@ impl Exec {
         } else if let Err(e) = r { super::framegen::note("TAA lookup failed", e); }
     }
 
-    /// Frame generation (`upscale::framegen`) after the title's TAA dispatch: the frame's constants
-    /// and its depth and motion vectors (the TAA's inputs, at the render size) for Streamline, by
-    /// the title's frame. Nothing is bound (Streamline copies the images in its own commands).
-    fn taa_framegen(&mut self, p: &Prepared) {
-        if !super::upscale::framegen::active() {
-            return;
-        }
-        let frame = super::FRAMES.load(Ordering::Relaxed);
-        let [Some(Resolved::Image(tc)), Some(Resolved::Image(td)), Some(Resolved::Image(tv)), Some(Resolved::Image(to))] = TAA_RES.map(|i| p.resources.get(i)) else { return };
-        if !super::upscale::main_view(to.width, to.height, frame) {
-            return;
-        }
-        let Some(j) = crate::jitter::for_flip(frame) else { return };
-        let r = super::images::with(|im| -> Result<_, String> { Ok((im.upscale_tex(td, false, frame)?, im.upscale_tex(tv, false, frame)?)) });
-        let Ok((depth, velocity)) = r else { return };
-        let cmd = self.cmd();
-        super::upscale::framegen::scene(cmd, j.frame, depth, velocity, (tc.width, tc.height), (j.x, j.y));
-    }
-
     /// A step of Unreal's upscaler with MetalFX in its place (`gpu::tsr`). True: the step's own
     /// work is left out.
     #[cfg(gpu_metal)]
@@ -37704,7 +37685,6 @@ impl Exec {
         // Frame generation's inputs and the chosen upscaler after the title's TAA (`gpu::upscale`,
         // `gpu::upmerge`).
         if !batched && p.addr == TAA_CS && indirect.is_none() {
-            self.taa_framegen(&p);
             self.taa_upscale(&p, &bound);
             #[cfg(unix)]
             self.capture_framegen_inputs(&p);

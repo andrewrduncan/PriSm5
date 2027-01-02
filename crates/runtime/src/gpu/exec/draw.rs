@@ -3651,9 +3651,7 @@ impl Exec {
         // Real upscaling's stage B (`gpu::upcomp`): the title's composite drawn again at the
         // upscaler's size after its own draw, and the output pass reading that.
         let stage_b = (ps_now == super::super::upcomp::SCENE_COMPOSITE_PS || ps_now == super::super::uiscale::COMPOSITE_PS) && super::super::upcomp::size_for(crate::dispmode::render_size()).is_some();
-        // (Frame generation's output pass too: its frame is the one tagged last, in program order.)
-        let fg_output = ps_now == super::super::uiscale::COMPOSITE_PS && super::super::upscale::framegen::active();
-        if (stage_b || fg_output) && self.deferred {
+        if stage_b && self.deferred {
             // (A worker stops here: the command processor records the composite and the output
             // pass after the chunks before them, so the handovers follow program order.)
             self.stop("the composite or output pass of an upscaled frame");
@@ -3670,11 +3668,6 @@ impl Exec {
             if let Some(d) = super::super::upcomp::take_done().filter(|_| super::super::upcomp::size_for(crate::dispmode::render_size()).is_some()) {
                 self.output_up(cp, d);
             }
-        }
-        // Frame generation: the display buffer the output pass draws shows the frame tagged last.
-        if ps_now == super::super::uiscale::COMPOSITE_PS {
-            let cb0 = (ctx_reg(cp, 0x28C60) as u64) << 8 | ((ctx_reg(cp, 0x28E40) as u64 & 0xFF) << 40);
-            super::super::upscale::framegen::output(cb0);
         }
         // Menu & HUD Size: the interface layer scaled before the title composites it.
         if super::super::uiscale::scale() < 1.0 && ps_now == super::super::uiscale::COMPOSITE_PS {
@@ -3907,80 +3900,6 @@ impl Exec {
         upcomp::note_done(upcomp::Done { base: t0.key.base, view: cview, r, o });
         if upcomp::DRAWN.fetch_add(1, Ordering::Relaxed) == 0 {
             crate::info!("upscaler: the title's composite drawn again at {}x{} from the upscaler's output (render {}x{}; depth-of-field tiles {tw}x{th} to {otw}x{oth}; {} views of ours; the title's viewport {:?}, scissor {:?})", o.0, o.1, r.0, r.1, swapped.len(), vp, sc);
-        }
-        true
-    }
-
-    /// Frame generation's frame without the HUD (`upscale::framegen`): the output pass, just
-    /// recorded, drawn again with the same pipeline into our image of the display buffer's size and
-    /// format with an empty image in the interface layer's place (its pixel stage's resource 0, or
-    /// Menu & HUD Size's copy of it), then the layer's alpha copied. True when recorded: the
-    /// descriptors and dynamic state bound are then ours.
-    #[allow(clippy::too_many_arguments)]
-    fn output_hudless(&mut self, bounds: &mut [super::Bound], layout: hal::PipelineLayout, set_layout: hal::BindLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: hal::Viewport, sc: (i32, i32, i32, i32)) -> bool {
-        use super::super::upscale::framegen;
-        let (Some(t0), Some(ps)) = (colors[0], ps) else { return false };
-        let Some(frame) = framegen::scene_frame() else { return false };
-        let once = |what: &str| {
-            static N: AtomicU64 = AtomicU64::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 2 {
-                crate::warn!("upscaler: frame generation's frame without the HUD: {what} (generated without it)");
-            }
-        };
-        if depth.is_some() || colors[1..].iter().any(Option::is_some) || a.index.is_some() || bounds.len() < 2 {
-            once("the output pass draws with other attachments or indices than expected");
-            return false;
-        }
-        let fr = super::super::FRAMES.load(Ordering::Relaxed);
-        let Some(super::Resolved::Image(t)) = ps.resources.first() else {
-            once("the output pass's first resource is not the interface layer");
-            return false;
-        };
-        let Ok(tex) = super::super::images::with(|im| im.upscale_tex(t, false, fr)) else { return false };
-        // (Menu & HUD Size binds its scaled copy in the layer's place.)
-        let layer_view = self.ui_sub.map_or(tex.view, |(_, sub)| sub);
-        let Some(i) = bounds[1].imgs.iter().position(|e| hal::binding_view(&e.2) == layer_view) else {
-            once("the interface layer is not among the output pass's bindings");
-            return false;
-        };
-        self.end_rendering();
-        let cmd = self.cmd();
-        let Some(tg) = framegen::output_targets(cmd, frame, ash::vk::Format::from_raw(t0.format.as_raw()), t0.width, t0.height) else { return false };
-        let old = bounds[1].imgs[i].2;
-        hal::set_binding_view(&mut bounds[1].imgs[i].2, tg.empty_view, true);
-        let set = if push {
-            None
-        } else {
-            match self.alloc_set(set_layout) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    bounds[1].imgs[i].2 = old;
-                    once(&e);
-                    return false;
-                }
-            }
-        };
-        if let Some(s) = set {
-            self.write_set(s, bounds);
-        }
-        {
-            super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, bounds, &mut super::PushedSet::default(), true);
-            super::push_sgpr_bases(cmd, layout, hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, bounds);
-            let att = [Some(hal::ColorAttachment { view: tg.hudless_view, load: hal::LoadOp::Clear, clear: hal::ClearColor::Float([0.0; 4]) })];
-            hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: t0.width, height: t0.height }, layers: 1 });
-            hal::Cmd::raw(cmd).set_viewport(vp);
-            let (x0, y0, x1, y1) = sc;
-            hal::Cmd::raw(cmd).set_scissor(hal::Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 });
-            hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance);
-            hal::Cmd::raw(cmd).end_rendering();
-        }
-        bounds[1].imgs[i].2 = old;
-        framegen::capture_alpha(cmd, &tg, layer_view, old);
-        // (The pipeline stays bound; the descriptors and dynamic state are ours now.)
-        self.dyncache = Default::default();
-        static DRAWN: AtomicU64 = AtomicU64::new(0);
-        if DRAWN.fetch_add(1, Ordering::Relaxed) == 0 {
-            crate::info!("upscaler: frame generation: the output pass drawn again without the HUD at {}x{} ({:?})", t0.width, t0.height, t0.format);
         }
         true
     }
@@ -6259,12 +6178,6 @@ impl Exec {
             }
             None => false,
         };
-        // Frame generation's frame without the HUD: the output pass drawn again with an empty
-        // interface layer, and the layer's alpha (`upscale::framegen`).
-        let redone = redone || (ps_addr == super::super::uiscale::COMPOSITE_PS && super::super::upscale::framegen::active() && {
-            let bv = a.base_vertex.unwrap_or(indx_offset(cp));
-            self.output_hudless(&mut bounds, layout, set_layout, push, &colors, &depth, a, bv, ps.as_ref(), vp, (x0, y0, x1, y1))
-        });
         // Another draw like it can be recorded on the state this one left
         // (`draw_repeat`): GPU-read arguments, indices and arguments in
         // homes, no buffer writes, no timestamps around it.

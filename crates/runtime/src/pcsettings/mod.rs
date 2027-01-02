@@ -175,13 +175,6 @@ pub fn graphics_items() -> Vec<Item> {
             tooltip: s("Changes the finished picture only. Off is the original."),
             kind: ItemKind::Choice(vec![s("Off"), s("25%"), s("50%"), s("75%"), s("100%")], 0),
         },
-        #[cfg(windows)]
-        Item {
-            id: s("FrameGeneration"),
-            label: s("Frame Generation"),
-            tooltip: s("Shows generated frames between the game's on RTX 40 and 50 cards. 3x and 4x need an RTX 50."),
-            kind: ItemKind::Choice(vec![s("Off"), s("2x"), s("3x"), s("4x")], 0),
-        },
         Item {
             id: s("MouseMotionBlur"),
             label: s("Motion Blur Fix"),
@@ -234,11 +227,6 @@ pub fn graphics_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("Off"), s("Frame Rate"), s("Full")], 0),
         },
     ];
-    // (Frame Generation only where the game has it: `framegen::enabled`, not in 0.1.10.)
-    // (Linux keeps its own FSR3 row, `crate::gpu::framegen`; the filter is for the Streamline one.)
-    #[cfg(windows)]
-    return items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::gpu::upscale::framegen::enabled()).collect();
-    #[cfg(not(windows))]
     items
 }
 
@@ -483,10 +471,6 @@ pub fn apply() {
     // frames").
     let factor = UPSCALE_FACTORS.get(get("UpscaleMode").unwrap_or(1) as usize).copied().unwrap_or(150);
     crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
-    // Frame Generation (`upscale::framegen`): Off or the multiplier (the card's largest at most).
-    if crate::gpu::upscale::framegen::enabled() {
-        crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);
-    }
     // The window: applied when it changes (the window opens with it, `window_mode`).
     // `DS_FULLSCREEN` (0, 1 or 2; test runs) holds over the setting for the whole run, not only
     // at the window's opening: until 2026-12-01 the first application here turned a test's
@@ -691,15 +675,6 @@ mod frame_generation_tests {
         let rows: Vec<_> = super::graphics_items().into_iter().filter(|i| i.id == "FrameGeneration").collect();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].label.contains("Experimental"));
-    }
-    /// Frame generation is left out of 0.1.10: no row for it unless `DS_FRAMEGEN` puts it in the
-    /// game (`framegen::enabled`).
-    #[test]
-    #[cfg(windows)]
-    fn frame_generation_row_only_with_the_switch() {
-        if std::env::var_os("DS_FRAMEGEN").is_none() {
-            assert!(super::graphics_items().iter().all(|i| i.id != "FrameGeneration"));
-        }
     }
 }
 

@@ -594,7 +594,7 @@ fn vblank_thread() {
         #[cfg(unix)]
         let generating = crate::gpu::framegen::enabled();
         #[cfg(windows)]
-        let generating = crate::gpu::upscale::framegen::active();
+        let generating = false;
         // (Paused, the panel over the last picture moves as the player does.)
         let paused = crate::userpause::held() || crate::gpu::buildfirst::held();
         if tick

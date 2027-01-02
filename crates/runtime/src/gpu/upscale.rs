@@ -74,29 +74,3 @@ pub static HELPER: AtomicBool = AtomicBool::new(false);
 pub fn free_retired() {}
 pub fn note_sizes(_render: (u32, u32), _out: (u32, u32)) {}
 pub fn streamline_loaded() -> bool { false }
-
-/// Streamline's frame generation: none (see above).
-pub mod framegen {
-    use crate::gpu::hal;
-    use super::Tex;
-    use ash::vk;
-
-    pub fn active() -> bool { false }
-    pub fn enabled() -> bool { false }
-    pub fn ready() -> bool { false }
-    pub fn note_camera(_frame: u64, _vc: u64) {}
-    pub fn set_player_choice(_n: u32) {}
-    pub fn set_test_choice(_n: u32) {}
-    pub fn scene(_cmd: hal::CmdBuffer, _frame: u64, _depth: Tex, _mvec: Tex, _extent: (u32, u32), _jitter: (f32, f32)) {}
-    pub fn scene_frame() -> Option<u64> { None }
-    pub fn output(_buffer: u64) {}
-    pub fn shot(_name: &str) {}
-    /// The output pass's targets (never made).
-    pub struct OutputTargets {
-        pub hudless_image: hal::Image,
-        pub hudless_view: hal::ImageView,
-        pub empty_view: hal::ImageView,
-    }
-    pub fn output_targets(_cmd: hal::CmdBuffer, _frame: u64, _format: vk::Format, _w: u32, _h: u32) -> Option<OutputTargets> { None }
-    pub fn capture_alpha(_cmd: hal::CmdBuffer, _t: &OutputTargets, _layer: hal::ImageView, _bound: hal::ImageBinding) {}
-}
