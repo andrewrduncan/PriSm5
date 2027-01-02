@@ -59,6 +59,21 @@ struct Context {
     levels: [u64; 9],
     gaps: [u64; 7],
     stretch: Stretch,
+    /// Its last push waited for room behind its grain (`tune push_room`).
+    waits: bool,
+    /// Grains advanced and not pushed yet; pushes that waited so, and grains advanced over one not
+    /// pushed yet, whose samples are then lost (status).
+    advanced: u32,
+    waited: u64,
+    lost: u64,
+}
+
+impl Context {
+    /// Grains its queue takes beyond the title's depth. One more where a push waits for room: as
+    /// much sound is queued when it returns as where it does not.
+    fn beyond(&self) -> u32 {
+        slack(self.num_grains) + self.stretch.grains + self.waits as u32
+    }
 }
 
 /// Grains a context's queue takes beyond the title's depth and the PC's `slack` while the title
@@ -389,6 +404,7 @@ pub fn status() -> String {
                 "    AudioOut2 context {h}: {} pushes ({} frames each, queue depth {}, {} more while frames are slow); the queue each found (grains 0..8+): {:?}; gaps between pushes (<2, <6, <12, <25, <50, <100 ms, longer): {:?}\n",
                 c.pushes, c.num_grains, c.queue_depth, c.stretch.grains, c.levels, c.gaps
             ));
+            out.push_str(&format!("    AudioOut2 context {h}: {} pushes waited for room behind them (tune push_room); {} grains advanced over one not pushed yet\n", c.waited, c.lost));
         }
     }
     if let Some(o) = ENERGY_OBJ.lock().as_ref() {
@@ -878,7 +894,7 @@ sysv! {
         let depth = if *p.add(3) == 0 { 4 } else { *p.add(3) };
         let grains = if *p.add(4) == 0 { 512 } else { *p.add(4) };
         let h = NEXT.fetch_add(1, Ordering::Relaxed);
-        CONTEXTS.lock().get_or_insert_with(HashMap::new).insert(h, Context { num_grains: grains, queue_depth: depth, stream: crate::audio::new_stream(), pushes: 0, last_push: None, levels: [0; 9], gaps: [0; 7], stretch: Stretch::default() });
+        CONTEXTS.lock().get_or_insert_with(HashMap::new).insert(h, Context { num_grains: grains, queue_depth: depth, stream: crate::audio::new_stream(), pushes: 0, last_push: None, levels: [0; 9], gaps: [0; 7], stretch: Stretch::default(), waits: false, advanced: 0, waited: 0, lost: 0 });
         crate::info!("sceAudioOut2ContextCreate -> {h} ({grains} samples/grain, queue depth {depth}, max ports {}, objects {})", *p, *p.add(1));
         *out = h;
         0
@@ -907,12 +923,22 @@ sysv! {
         for p in PORTS.lock().get_or_insert_with(HashMap::new).values_mut().filter(|p| p.ctx == ctx) {
             p.latch();
         }
+        if let Some(c) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get_mut(&ctx) {
+            c.lost += (c.advanced > 0) as u64;
+            c.advanced += 1;
+        }
         0
     }
     /// (The push blocks past the title's depth and the PC's slack, `slack`.)
+    /// With `tune push_room` a blocking push returns only once there is room for another grain.
+    /// Wwise's output thread pushes, then wakes the thread that renders, and that one renders as many
+    /// grains as `ContextGetQueueLevel` says there is room for. A push that returned with the queue
+    /// just full had it find no room and sleep, with nobody left to wake it but the title's next
+    /// frame: in Black Flag's films and menus the sound was missing for up to 2.5 s at a time. When
+    /// the console's push returns is not measured; this is what that engine relies on.
     fn sceAudioOut2ContextPush(ctx: u32, blocking: u32) -> i32 {
         audio_thread_qos();
-        let Some((n, depth, stream)) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get_mut(&ctx).map(|c| {
+        let Some((n, depth, stream, waits)) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get_mut(&ctx).map(|c| {
             c.pushes += 1;
             // (Diagnostics: the queue this push found and the gap since the last one; a push
             // that found it empty came late.)
@@ -933,7 +959,10 @@ sysv! {
                 }
             }
             c.last_push = Some(now);
-            (c.num_grains as usize, c.queue_depth + slack(c.num_grains) + c.stretch.grains, c.stream)
+            c.advanced = c.advanced.saturating_sub(1);
+            c.waits = blocking != 0 && crate::gpu::tune::push_room();
+            c.waited += c.waits as u64;
+            (c.num_grains as usize, c.queue_depth + c.beyond(), c.stream, c.waits)
         }) else {
             return ERR_INVALID_PARAM;
         };
@@ -1021,6 +1050,9 @@ sysv! {
         // Blocks while `depth` grains are queued (the title's pacing).
         let t = std::time::Instant::now();
         crate::audio::push_stream_ch(stream, mix, och, depth as usize);
+        if waits {
+            crate::audio::wait_for_room(stream, n, depth as usize);
+        }
         PUSH_TIMES[0].fetch_add(1, Ordering::Relaxed);
         PUSH_TIMES[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         0
@@ -1028,7 +1060,7 @@ sysv! {
     /// The title's own view: at most its depth queued, room until the depth and the PC's slack
     /// are full (`slack`), at most its depth.
     fn sceAudioOut2ContextGetQueueLevel(ctx: u32, level: *mut u32, available: *mut u32) -> i32 {
-        let (depth, stream, slack) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get(&ctx).map(|c| (c.queue_depth, c.stream, slack(c.num_grains) + c.stretch.grains)).unwrap_or((4, usize::MAX, 512));
+        let (depth, stream, slack) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get(&ctx).map(|c| (c.queue_depth, c.stream, c.beyond())).unwrap_or((4, usize::MAX, 512));
         let q = crate::audio::queued_grains(stream) as u32;
         // (The slack's grains are not told: a producer that only tops up to its depth, as Bink's
         // sound thread does, would never fill them, and the device takes 21 ms at once.)
@@ -1314,6 +1346,115 @@ mod stretch_tests {
         s.pushed(at(40_300), false, 10.0, 6, grain);
         s.pushed(at(60_400), false, 10.0, 6, grain);
         assert_eq!(s.grains, 0);
+    }
+}
+
+#[cfg(test)]
+mod push_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    fn context(depth: u32, grain: u32) -> (u32, usize) {
+        let (mut p, mut h) = ([0u32; 16], 0u32);
+        (p[3], p[4]) = (depth, grain);
+        assert_eq!(unsafe { sceAudioOut2ContextCreate(p.as_ptr(), 0, 0, &mut h) }, 0);
+        (h, CONTEXTS.lock().as_ref().unwrap()[&h].stream)
+    }
+
+    fn room(h: u32) -> u32 {
+        let mut n = 0u32;
+        assert_eq!(unsafe { sceAudioOut2ContextGetQueueLevel(h, std::ptr::null_mut(), &mut n) }, 0);
+        n
+    }
+
+    /// Grains the device gets, up to `most`, from a title with Wwise's two threads: one renders as
+    /// many as there is room for and sleeps until the other, which pushes them, wakes it. Ends early
+    /// once none has come for half a second.
+    fn played(most: usize) -> usize {
+        let (h, stream) = context(4, 256);
+        let (grain, grains) = mpsc::channel::<()>();
+        let (wake, woken) = mpsc::channel::<bool>();
+        let (back, over) = (wake.clone(), Arc::new(AtomicBool::new(false)));
+        let end = over.clone();
+        let pusher = std::thread::spawn(move || {
+            while grains.recv().is_ok() {
+                assert_eq!(unsafe { sceAudioOut2ContextPush(h, 1) }, 0);
+                let _ = back.send(true);
+            }
+        });
+        let renderer = std::thread::spawn(move || {
+            while !end.load(Ordering::Relaxed) {
+                for _ in 0..room(h) {
+                    let _ = grain.send(());
+                }
+                // (An event flag: many signals before the wait are one.)
+                let _ = woken.recv();
+                while woken.try_recv().is_ok() {}
+            }
+        });
+        let (mut n, mut last) = (0, Instant::now());
+        while n < most && last.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(1));
+            if crate::audio::take_grain(stream) {
+                (n, last) = (n + 1, Instant::now());
+            }
+        }
+        over.store(true, Ordering::Relaxed);
+        let _ = wake.send(false);
+        while !(pusher.is_finished() && renderer.is_finished()) {
+            crate::audio::take_grain(stream);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (pusher.join().unwrap(), renderer.join().unwrap());
+        unsafe { sceAudioOut2ContextDestroy(h) };
+        n
+    }
+
+    /// Black Flag's films: nobody but the pushing thread wakes the rendering one. With `push_room`
+    /// the sound goes on for good, without it it ends with the first full queue.
+    #[test]
+    fn a_title_woken_by_its_pushes_alone_keeps_playing() {
+        let _turn = crate::audio::without_device();
+        assert!(crate::gpu::tune::set("push_room", 0));
+        let before = played(300);
+        assert!(crate::gpu::tune::set("push_room", 1));
+        let now = played(300);
+        assert!(crate::gpu::tune::set("push_room", 0));
+        assert_eq!(now, 300, "with push_room; without it {before}");
+        assert!(before < 300, "the fault this is about did not show: {before}");
+    }
+
+    /// As much sound is queued when a push returns with the switch as without it, and pushes that do
+    /// not block find the same room.
+    #[test]
+    fn as_much_sound_is_queued_either_way() {
+        let _turn = crate::audio::without_device();
+        let most = (4 + slack(256)) as usize;
+        for on in [0, 1] {
+            assert!(crate::gpu::tune::set("push_room", on));
+            let (h, stream) = context(4, 256);
+            while unsafe { sceAudioOut2ContextPush(h, 0) } == 0 {
+                assert!(crate::audio::queued_grains(stream) <= most, "push_room {on}");
+            }
+            assert_eq!((crate::audio::queued_grains(stream), room(h)), (most, 0), "push_room {on}, pushes that do not block");
+            // (The device takes grains until this one is through.)
+            let done = Arc::new(AtomicBool::new(false));
+            let d = done.clone();
+            let t = std::thread::spawn(move || {
+                let r = unsafe { sceAudioOut2ContextPush(h, 1) };
+                d.store(true, Ordering::Relaxed);
+                r
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!done.load(Ordering::Relaxed), "push_room {on}: a push into a full queue waits");
+            crate::audio::take_grain(stream);
+            assert_eq!(t.join().unwrap(), 0);
+            assert_eq!((crate::audio::queued_grains(stream), room(h)), (most, on as u32), "push_room {on}, a push that blocks");
+            unsafe { sceAudioOut2ContextDestroy(h) };
+        }
+        assert!(crate::gpu::tune::set("push_room", 0));
     }
 }
 

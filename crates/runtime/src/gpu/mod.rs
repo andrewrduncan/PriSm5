@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 374] = [
+    static ALL: [Tunable; 375] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -443,6 +443,7 @@ pub mod tune {
         // (On: where a title sends such packets, 5.1 ms a frame shorter, 7 of 7 pairs in two starts;
         // no effect in two titles without any it can take, 2027-01-02. Not on macOS: never run there.)
         Tunable { name: "bundle_draws", env: "DS_BUNDLE_DRAWS", default: if cfg!(target_os = "macos") { 0 } else { 3 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "push_room", env: "DS_PUSH_ROOM", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -562,6 +563,14 @@ pub mod tune {
         get(FILLED_WAYS)
     }
     const FILLED_WAYS: usize = 370;
+
+    /// A blocking push of sound (`sceAudioOut2ContextPush`) returns once the title's queue has room
+    /// again, not as soon as its grain is in. 0: as before. Live.
+    #[inline]
+    pub fn push_room() -> bool {
+        get(PUSH_ROOM) != 0
+    }
+    const PUSH_ROOM: usize = 374;
 
     /// Each lane of a store marks its own words in the written-bit map, after a look whether they
     /// are marked (`rdna::translate::Spec::marks_lean`); 0: the subgroup's lanes combine theirs.
@@ -2583,6 +2592,7 @@ pub mod tune {
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
         assert_eq!(ALL[FILLED_WAYS].name, "filled_ways");
+        assert_eq!(ALL[PUSH_ROOM].name, "push_room");
         assert_eq!(ALL[MARKS_LEAN].name, "marks_lean");
         assert_eq!(ALL[KEEP_PART_HASHES].name, "keep_part_hashes");
         assert_eq!(ALL[SHARE_CHECKS].name, "share_checks");

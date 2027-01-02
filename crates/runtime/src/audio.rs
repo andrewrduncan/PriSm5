@@ -266,13 +266,33 @@ fn push_while(id: usize, grain: Vec<f32>, channels: usize, depth: usize, stands:
     let m = mixer();
     let mut s = m.streams.lock();
     ensure(&mut s, id);
+    let own = std::time::Duration::from_micros((grain.len() / channels.max(1)) as u64 * 1_000_000 / RATE as u64).max(std::time::Duration::from_millis(1));
+    await_room(m, &mut s, id, depth, own, stands);
+    s[id].pushed += (grain.len() / channels.max(1)) as u64;
+    let peak = grain.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if peak > s[id].peak {
+        s[id].peak = peak;
+    }
+    s[id].grains.push_back((channels.max(1), grain));
+}
+
+/// Waits until stream `id` holds fewer than `depth` grains, each `frames` long.
+pub fn wait_for_room(id: usize, frames: usize, depth: usize) {
+    let m = mixer();
+    let mut s = m.streams.lock();
+    ensure(&mut s, id);
+    let own = std::time::Duration::from_micros(frames as u64 * 1_000_000 / RATE as u64).max(std::time::Duration::from_millis(1));
+    await_room(m, &mut s, id, depth, own, crate::hle::kernel::time::stands_still);
+}
+
+/// Waits until stream `id` holds fewer than `depth` grains; `own`: a grain's own time.
+fn await_room(m: &Mixer, s: &mut parking_lot::MutexGuard<'_, Vec<Stream>>, id: usize, depth: usize, own: std::time::Duration, stands: impl Fn() -> bool) {
     let _w = if s[id].grains.len() >= depth.max(1) { Some(crate::thread::waiting("audio output queue", id as u64, None)) } else { None };
     // (A device that stops taking sound must not stop the title: its mixing thread sat here for
     // good when the display changed mode under a run and the sink went with it, and the whole
     // game waited for that thread (GTA VI, 2026-12-19, logs/hang-wv1). After half a second
     // without room the oldest grain is let go unheard, and from then on one a grain's own time,
     // so the title keeps its pace; the device taking sound again ends it.)
-    let own = std::time::Duration::from_micros((grain.len() / channels.max(1)) as u64 * 1_000_000 / RATE as u64).max(std::time::Duration::from_millis(1));
     // (While the title's time stands still, and the sound with it, its mixing thread waits too, and
     // the half second counts from its end. It went on unheard: 71 s of GTA VI's sound were lost in
     // the 103 s that its first start stood still for shaders, 2026-12-29.)
@@ -280,7 +300,7 @@ fn push_while(id: usize, grain: Vec<f32>, channels: usize, depth: usize, stands:
     while s[id].grains.len() >= depth.max(1) {
         let patience = if DEVICE_STALLED.load(Ordering::Relaxed) { own } else { std::time::Duration::from_millis(500) };
         let left = patience.saturating_sub(since.elapsed()).clamp(std::time::Duration::from_millis(1), std::time::Duration::from_millis(20));
-        if !m.cv.wait_for(&mut s, left).timed_out() {
+        if !m.cv.wait_for(s, left).timed_out() {
             DEVICE_STALLED.store(false, Ordering::Relaxed);
             since = std::time::Instant::now();
         } else if stands() {
@@ -297,12 +317,23 @@ fn push_while(id: usize, grain: Vec<f32>, channels: usize, depth: usize, stands:
             since = std::time::Instant::now();
         }
     }
-    s[id].pushed += (grain.len() / channels.max(1)) as u64;
-    let peak = grain.iter().fold(0f32, |m, v| m.max(v.abs()));
-    if peak > s[id].peak {
-        s[id].peak = peak;
-    }
-    s[id].grains.push_back((channels.max(1), grain));
+}
+
+/// For tests of the title's side: the queues without an output device, one test at a time.
+#[cfg(test)]
+pub(crate) fn without_device() -> std::sync::MutexGuard<'static, ()> {
+    let turn = movie_tests::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = MIXER.set(Mixer { streams: Mutex::new(Vec::new()), cv: Condvar::new() });
+    turn
+}
+
+/// The device's part in such a test: takes the oldest grain of stream `id`, if there is one.
+#[cfg(test)]
+pub(crate) fn take_grain(id: usize) -> bool {
+    let m = mixer();
+    let had = m.streams.lock().get_mut(id).is_some_and(|s| s.grains.pop_front().is_some());
+    m.cv.notify_all();
+    had
 }
 
 /// One line per stream for status reports.
@@ -586,7 +617,7 @@ mod movie_tests {
     // The actual v1 queue and mixer, with no output device or sleeps. A 1024-frame device
     // consumption causes up to three 480-frame mixes before Bink's producer runs again.
     /// The tests share the mixer (every stream is mixed into every output): one at a time.
-    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn movie_grains_survive_device_refill_bursts() {
