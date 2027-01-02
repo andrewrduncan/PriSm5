@@ -14829,6 +14829,41 @@ mod span_lookup_tests {
         }
     }
 
+    /// A worker's copy of a small buffer, taken before an earlier chunk's write to it was in any
+    /// list, has the chunk recorded again (`tune chunk_snaps`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_workers_copy_of_what_an_earlier_chunk_writes_drops_the_chunk() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        super::super::vk::init().unwrap();
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, PAGE, PAGE, 3).unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let at = crate::mem::MMAP_BASE + 0x7100_0000;
+        MEM.lock().map(at, PAGE, VmaKind::Direct, prot, phys, 0, "chunk snapshot test").unwrap();
+        let mut worker = super::Exec::new("chunk-snaps").unwrap();
+        worker.deferred = true;
+        worker.begin();
+        let mut writes = super::super::ranges::Ranges::default();
+        writes.insert(at + 64, 16);
+        assert!(!worker.chunk_snaps_over(&writes));
+        for _ in 0..2 {
+            // (The second time the batch's first copy serves again: noted all the same.)
+            assert!(worker.snapshot(at, 256, 4096).is_some(), "no list has the write: the copy is made");
+            assert!(worker.chunk_snaps_over(&writes), "the copy is older than the write");
+            worker.chunk_snaps.clear();
+        }
+        assert!(worker.snapshot_exact(at, 64).is_some());
+        assert!(!worker.chunk_snaps_over(&writes), "a copy beside the write is right");
+        assert!(worker.snapshot_exact(at, 128).is_some());
+        assert!(super::super::tune::set("chunk_snaps", 0));
+        assert!(!worker.chunk_snaps_over(&writes), "switched off: as before");
+        assert!(super::super::tune::set("chunk_snaps", 1));
+        worker.close();
+        worker.discard_closed();
+    }
+
     /// A CMASK marked drawn (`Exec::expand_cmasks`) counts as written by the batch: a reader bound
     /// after it is given no copy of guest memory taken now or at the batch's start, which would
     /// hold the title's clear codes, and the mark is what the card leaves there.
@@ -21887,6 +21922,10 @@ pub struct Exec {
     /// step 3), checked at the chunk's turn against the earlier chunks' writes: a write recorded
     /// later by another worker throws the slot out only for what is placed after it.
     pub chunk_slot_reads: Vec<(u64, u64)>,
+    /// A parallel worker's executor: the buffers bound from copies made before the chunk's turn:
+    /// by the CPU for its commands (`snapshot_as`), by an earlier batch (`pre_copy`'s shared ones);
+    /// checked at the chunk's turn (`tune chunk_snaps`).
+    pub chunk_snaps: Vec<(u64, u64)>,
     /// Diagnosis (`gpu::parstale`): the same by program, and what a run's part wrote.
     pub stale_reads: Vec<super::parstale::Read>,
     pub stale_writes: Vec<super::parstale::Write>,
@@ -23847,6 +23886,7 @@ impl Exec {
                 chunk_staged: Vec::new(),
                 images_at: 0,
                 chunk_slot_reads: Vec::new(),
+                chunk_snaps: Vec::new(),
                 stale_reads: Vec::new(),
                 stale_writes: Vec::new(),
                 past_stale: Vec::new(),
@@ -27535,6 +27575,8 @@ impl Exec {
                     // (Taken before; checked when held work settles.)
                     self.held_reads.push((base, size));
                     self.note_kinds(0, 1);
+                } else if self.deferred {
+                    self.chunk_snaps.push((base, size));
                 }
                 self.copy_wait = self.copy_wait.max(made);
                 let buf = chunk.buf;
@@ -32238,6 +32280,10 @@ impl Exec {
         if super::backend::pending_raw_write(al, (bias + size).next_multiple_of(4)) {
             return None;
         }
+        if self.deferred && !self.held {
+            // (An earlier chunk's write may be recorded after this, by another worker.)
+            self.chunk_snaps.push((base, size));
+        }
         if let (true, Some(&(buf, at))) = (reuse, self.snaps.get(&(base, size))) {
             SNAPS_REUSED.fetch_add(1, Ordering::Relaxed);
             return Some((buf, at, bias));
@@ -33445,6 +33491,11 @@ impl Exec {
     /// Whether the CPU copied for the chunk, when it was recorded, what `writes` writes.
     pub fn chunk_staged_over(&self, writes: &super::ranges::Ranges) -> bool {
         self.chunk_staged.iter().any(|&(a, n)| writes.overlaps(a, n))
+    }
+
+    /// Whether the chunk reads a buffer that `writes` writes from a copy made before its turn.
+    pub fn chunk_snaps_over(&self, writes: &super::ranges::Ranges) -> bool {
+        super::tune::chunk_snaps() && self.chunk_snaps.iter().any(|&(a, n)| writes.overlaps(a, n))
     }
 
     /// Whether the chunk read from a slot what `writes` writes.

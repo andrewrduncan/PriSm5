@@ -4313,6 +4313,7 @@ impl Cp {
             e.chunk_reads.clear();
             e.chunk_staged.clear();
             e.chunk_slot_reads.clear();
+            e.chunk_snaps.clear();
             e.stale_reads.clear();
             e.stale_writes.clear();
         }
@@ -5020,6 +5021,8 @@ impl Cp {
             Some("copies of earlier writes")
         } else if e.chunk_slot_reads_over(writes) {
             Some("slot reads of earlier writes")
+        } else if e.chunk_snaps_over(writes) {
+            Some("small copies of earlier writes")
         } else if e.chunk_reads_over(writes) {
             if gfx_handshakes() && !self.compute {
                 // (Indirect draws' arguments, by their size: `HS_ARG_PAGES`.)
