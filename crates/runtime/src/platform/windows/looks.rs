@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, GetSystemTimes, GetThreadTimes, OpenThread, ResumeThread, SetThreadPriority, SuspendThread, THREAD_GET_CONTEXT, THREAD_PRIORITY_HIGHEST, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetSystemTimes, GetThreadTimes, OpenThread, ResumeThread, SetThreadPriority, SuspendThread, THREAD_GET_CONTEXT, THREAD_PRIORITY_HIGHEST, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE,
     WaitForSingleObject,
 };
 
@@ -157,6 +157,15 @@ pub fn alive(tid: i32) -> bool {
 
 fn ns(t: FILETIME) -> u64 {
     (((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64) * 100
+}
+
+/// Nanoseconds of processor time the whole process has used so far.
+pub fn process_ran() -> Option<u64> {
+    unsafe {
+        let mut t: [FILETIME; 4] = std::mem::zeroed();
+        let [a, b, kernel, user] = &mut t;
+        (GetProcessTimes(GetCurrentProcess(), a, b, kernel, user) != 0).then(|| ns(*kernel) + ns(*user))
+    }
 }
 
 /// Nanoseconds a thread ran so far. (How long it stood ready Windows does not tell: `share`.)

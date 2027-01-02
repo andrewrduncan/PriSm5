@@ -18,8 +18,11 @@
 //!    then twice that, and so on; or until the frames fall well below what they were then. Kept
 //!    rests are tried again once the frames have fallen well below what they were (`Level`), and go
 //!    only if they now cost frames (`costs`).
-//!    A no found at the limit of the picture's rate (`at_limit`) is none: more frames were not to be
-//!    had. The threads stay known, nobody is looked at, and as soon as the frames fall, half a
+//!    At the limit of the picture's rate (`at_limit`) more frames are not to be had. There the rests
+//!    are kept if they cost none and every pair of parts shows clearly less processor time with them
+//!    (`spares`): a thread at work needs as much for its work either way, only searching gets less.
+//!    (Demon's Souls at 60, 2027-01-02: 4.5 times the processor time for the same frames.) Else the no
+//!    found there is none: the threads stay known, nobody is looked at, and as soon as the frames fall, half a
 //!    second of that is the next trial's first part and the rests begin (`Ready`). (Demon's Souls:
 //!    tried at 60 fps in the title film, then 8 s of play at 31 before the rests came, 1099.)
 //!    What is asked there is less: the picture is under its limit, and rests that do no good do no
@@ -46,7 +49,7 @@ mod looks;
 #[cfg(windows)]
 #[path = "platform/windows/looks.rs"]
 mod looks;
-use looks::{look, wanted_to_run};
+use looks::{look, process_ran, wanted_to_run};
 
 /// Searching threads it takes for anything to happen.
 const LEAST: usize = 4;
@@ -269,12 +272,32 @@ fn costs(parts: &[(u64, f64); 6]) -> bool {
 
 const COSTS: f64 = 1.04;
 
+/// At the picture's limit: as many frames with the rests as without (one in thirty may be chance),
+/// and less processor time in every pair of parts, a fifth in all. `ran`: nanoseconds in each part
+/// (0: not known, which is a no).
+fn spares(parts: &[(u64, f64); 6], ran: &[u64; 6]) -> bool {
+    if ran.contains(&0) || parts.iter().any(|p| p.0 == 0 || p.1 <= 0.0) {
+        return false;
+    }
+    let sum = |with: bool, of: &dyn Fn(usize) -> f64| (0..6).filter(|&k| WITH[k] == with).map(of).sum::<f64>();
+    let rate = |k: usize| parts[k].0 as f64 / parts[k].1;
+    let load = |k: usize| ran[k] as f64 / 1e9 / parts[k].1;
+    let each = (0..3).all(|i| {
+        let (a, b) = (load(2 * i), load(2 * i + 1));
+        if WITH[2 * i] { a < b } else { b < a }
+    });
+    each && sum(true, &load) <= 0.8 * sum(false, &load) && sum(true, &rate) >= 0.97 * sum(false, &rate)
+}
+
 struct Trial {
     part: usize,
     began: Instant,
     /// The frame count as the part began.
     from: u64,
     parts: [(u64, f64); 6],
+    /// The process' time as the part began, and what each part took of it (`spares`).
+    ran_from: Option<u64>,
+    ran: [u64; 6],
 }
 
 pub struct Slot {
@@ -546,7 +569,7 @@ impl Watch {
 
     fn try_from_here(&mut self, now: Instant) {
         RESTING.store(WITH[0], Ordering::Release);
-        self.trial = Some(Trial { part: 0, began: now, from: (self.frames)(), parts: [(0, 0.0); 6] });
+        self.trial = Some(Trial { part: 0, began: now, from: (self.frames)(), parts: [(0, 0.0); 6], ran_from: process_ran(), ran: [0; 6] });
     }
 
     /// Ready, and the picture falls below its limit: what it showed meanwhile is the trial's first
@@ -561,7 +584,8 @@ impl Watch {
         let mut parts = [(0, 0.0); 6];
         parts[0] = fallen;
         RESTING.store(WITH[1], Ordering::Release);
-        self.trial = Some(Trial { part: 1, began: now, from: frames, parts });
+        // (The first part's processor time is not known: below the limit nobody asks for it.)
+        self.trial = Some(Trial { part: 1, began: now, from: frames, parts, ran_from: process_ran(), ran: [0; 6] });
     }
 
     /// The trial goes on to its next part, or ends with the verdict.
@@ -574,13 +598,15 @@ impl Watch {
         looks::let_go();
         let frames = (self.frames)();
         t.parts[t.part] = (frames.saturating_sub(t.from), took.as_secs_f64());
+        let ran = process_ran();
+        t.ran[t.part] = ran.zip(t.ran_from).map_or(0, |(now, then)| now.saturating_sub(then));
         t.part += 1;
         if let Some(&with) = WITH.get(t.part) {
             RESTING.store(with, Ordering::Release);
-            (t.from, t.began) = (frames, Instant::now());
+            (t.from, t.began, t.ran_from) = (frames, Instant::now(), ran);
             return;
         }
-        let parts = t.parts;
+        let (parts, ran) = (t.parts, t.ran);
         let said = verdict(&parts);
         let list = parts.iter().zip(WITH).map(|(p, w)| format!("{}{:.1}", if w { "+" } else { "-" }, p.0 as f64 / p.1)).collect::<Vec<_>>().join(" ");
         self.trial = None;
@@ -596,9 +622,16 @@ impl Watch {
             }
         }
         self.asked = Asked::default();
-        if keep {
+        let spared = !keep && said == Some(false) && self.level.is_none() && at_limit(&parts) && spares(&parts, &ran);
+        if keep || spared {
             self.kept = AT.load(Ordering::Relaxed);
-            crate::info!("searching threads: the rests bring frames and are kept (fps without - and with +: {list})");
+            let why = if spared {
+                let busy = |k: usize| ran[k] as f64 / 1e9 / parts[k].1;
+                format!("cost no frames at the picture's limit and spare {:.1} of {:.1} busy processors: they", (busy(0) + busy(3) + busy(4) - busy(1) - busy(2) - busy(5)) / 3.0, (busy(0) + busy(3) + busy(4)) / 3.0)
+            } else {
+                "bring frames and".to_string()
+            };
+            crate::info!("searching threads: the rests {why} are kept (fps without - and with +: {list})");
             self.refused = REFUSED;
             self.refused_at = None;
             self.ready = None;
@@ -891,6 +924,33 @@ mod tests {
         assert!(limit([15, 15, 15, 15, 15, 15]), "a film at 30");
         assert!(!limit([22, 22, 23, 22, 23, 22]), "45: the card, or the work itself");
         assert!(!limit([15, 30, 30, 15, 15, 30]), "they help");
+    }
+
+    /// The same frames either way: searching threads need far less with the rests, a pool at work as
+    /// much as before.
+    #[test]
+    fn at_the_limit_rests_stay_that_spare_the_processors() {
+        let p = |f: [f64; 6]| f.map(|n| ((n / 2.0).round() as u64, 0.5));
+        let ran = |busy: [f64; 6]| busy.map(|n| (n * 0.5e9) as u64);
+        // (Demon's Souls' title film: the frames as its log of 2027-01-02 has them.)
+        let film = [54.0, 60.0, 60.0, 60.0, 58.0, 62.0];
+        assert!(at_limit(&p(film)) && verdict(&p(film)) == Some(false));
+        let searchers = ran([13.0, 3.0, 2.5, 12.5, 13.0, 3.0]);
+        assert!(spares(&p(film), &searchers));
+        assert!(!spares(&p(film), &ran([7.0, 7.1, 6.9, 7.0, 7.2, 7.0])), "at work: as much either way");
+        assert!(!spares(&p(film), &ran([13.0, 3.0, 2.5, 12.5, 2.0, 3.0])), "not in every pair");
+        assert!(!spares(&p(film), &ran([7.0, 6.5, 6.5, 7.0, 7.0, 6.5])), "too little");
+        assert!(!spares(&p([60.0, 52.0, 52.0, 60.0, 60.0, 52.0]), &searchers), "they cost frames");
+        let mut unknown = searchers;
+        unknown[0] = 0;
+        assert!(!spares(&p(film), &unknown));
+        // (The clock runs, and tells work from none.)
+        let t = process_ran().unwrap();
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(20) {
+            std::hint::spin_loop();
+        }
+        assert!(process_ran().unwrap() > t);
     }
 
     /// Tried in the film, then play at 31: the rests begin within a second.
