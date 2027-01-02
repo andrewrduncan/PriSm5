@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 375] = [
+    static ALL: [Tunable; 376] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -444,6 +444,7 @@ pub mod tune {
         // no effect in two titles without any it can take, 2027-01-02. Not on macOS: never run there.)
         Tunable { name: "bundle_draws", env: "DS_BUNDLE_DRAWS", default: if cfg!(target_os = "macos") { 0 } else { 3 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "push_room", env: "DS_PUSH_ROOM", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "volume_reloads", env: "DS_VOLUME_RELOADS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2097,6 +2098,8 @@ pub mod tune {
     const SEARCH_PLACE: usize = 366;
     const FILL_KIN: usize = 369;
     const REWIND_MARKS: usize = 372;
+    const MIRROR_RESERVE: usize = 373;
+    const VOLUME_RELOADS: usize = 375;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
     /// for it first. Live.
@@ -2683,6 +2686,7 @@ pub mod tune {
         assert_ne!(ALL[SEARCH_REST].default, 0, "Demon's Souls' workers have no other rest");
         assert_eq!(ALL[LINEAR_GIVEBACK].name, "linear_giveback");
         assert_eq!(ALL[FILL_KIN].name, "fill_kin");
+        assert_eq!(ALL[VOLUME_RELOADS].name, "volume_reloads");
         assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
@@ -3810,6 +3814,14 @@ pub mod tune {
     /// filling goes by the memory that is free. 0: as until 2027-01-01.
     pub fn stock_apart() -> bool {
         get(STOCK_APART) != 0
+    }
+
+    /// A GPU-written volume whose memory a buffer write covers takes its contents from there at its
+    /// next use, as a flat image does (`Images::note_overwrites_marked`). 0: only fills known as
+    /// such reach a volume, as until 2027-01-02; any other write over it is lost. Live.
+    #[inline]
+    pub fn volume_reloads() -> bool {
+        get(VOLUME_RELOADS) != 0
     }
 
     /// Two more builds of the fill kernels are buffer fills too: the pattern fill with its count

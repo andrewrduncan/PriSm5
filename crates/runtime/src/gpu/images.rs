@@ -10496,9 +10496,12 @@ pub struct Images {
     /// GPU-owned images with a known guest span, by address (see
     /// `note_overwrites`), and how many are marked.
     owned: SpanIndex<ImageKey>,
-    /// GPU-written volumes with a known guest extent: found by fills alone (`filled_images`). Other
-    /// buffer writes don't mark them, a volume having no reload from its `layout`.
+    /// GPU-written volumes with a known guest extent: found by fills (`filled_images`), and by other
+    /// buffer writes with `tune volume_reloads`.
     owned_volumes: SpanIndex<ImageKey>,
+    /// The T# and guest extent of each of them, for its reload (an image's `layout` and `span` are
+    /// a flat one's).
+    volume_layouts: HashMap<ImageKey, (Tsharp, u64)>,
     pending_overwrites: usize,
     /// Images marked overwritten (with `pending_clears`' keys: the set
     /// `pending_hit` reads), and a count of changes to both (published at
@@ -16790,7 +16793,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, applied_fills: Default::default(), stencil_held: Default::default(), clear_stamps: HashMap::default(), layer_stores: Default::default(), first_clears: Default::default(), plain_made: Default::default(), drawn_as: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), zero_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default(), depth_mem: HashMap::default() }
+        Images { qp, volume_layouts: HashMap::default(), applied_fills: Default::default(), stencil_held: Default::default(), clear_stamps: HashMap::default(), layer_stores: Default::default(), first_clears: Default::default(), plain_made: Default::default(), drawn_as: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), zero_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default(), depth_mem: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -21974,6 +21977,7 @@ impl Images {
             return;
         }
         let Some(span) = guest_size(t).filter(|&n| n > 0 && k.base.checked_add(n).is_some()) else { return };
+        self.volume_layouts.insert(k, (*t, span));
         if self.owned_volumes.insert(k.base, span, k) {
             mark_note_pages(k.base, span);
             self.note_gen += 1;
@@ -22039,7 +22043,8 @@ impl Images {
             return;
         }
         self.note_recent_writes(writes);
-        if writes.is_empty() || self.owned.is_empty() {
+        let volumes = super::tune::volume_reloads() && !self.owned_volumes.is_empty();
+        if writes.is_empty() || self.owned.is_empty() && !volumes {
             return;
         }
         // (Covering an image, and not a much larger range that happens to contain it, a pool or
@@ -22048,6 +22053,9 @@ impl Images {
         for &(b, n) in writes {
             keys.clear();
             self.owned.covered(b, n, |k| keys.push(k));
+            if volumes {
+                self.owned_volumes.covered(b, n, |k| keys.push(k));
+            }
             // (A borrowed texture shows its memory: a write over part of it counts too.)
             for (k, _) in self.borrowed.iter() {
                 let span = self.map.get(k).map_or(0, |i| i.span);
@@ -22057,7 +22065,7 @@ impl Images {
             }
             for &k in &keys {
                 let Some(img) = self.map.get_mut(&k).filter(|i| i.gpu_written) else { continue };
-                let span = img.span;
+                let span = self.volume_layouts.get(&k).map_or(img.span, |v| v.1);
                 self.single_later.remove(&k);
                 if traced_key(k.base, k.width) {
                     trace_image_event(&k, format_args!("GPU buffer write {b:#x}+{n:#x} covers it (overwritten {})", img.overwritten));
@@ -23834,6 +23842,7 @@ impl Images {
         }
         self.owned.remove(k.base, k);
         self.owned_volumes.remove(k.base, k);
+        self.volume_layouts.remove(k);
         self.overwritten_keys.remove(k);
         if img.overwritten {
             self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
@@ -24204,7 +24213,7 @@ impl Images {
                 self.note_reloaded(k, false);
                 continue;
             }
-            let (span, layout) = (img.span, img.layout);
+            let (span, layout) = self.volume_layouts.get(k).map_or((img.span, img.layout), |v| (v.1, Some(v.0)));
             self.unplace(k, false, "overwritten");
             let Some(image) = self.map.get(k).map(|i| i.image) else { continue };
             if !super::cp::guest_readable(k.base, span) {
@@ -31309,6 +31318,9 @@ mod refresh_completion_tests {
         assert_eq!(im.lookup(&view, false), Some((view, "exact")));
     }
 
+    /// (`tune volume_reloads` belongs to the whole process: one of its tests at a time.)
+    static VOLUME_SWITCH: Mutex<()> = Mutex::new(());
+
     /// A fog volume an engine zeroes each frame with a compute fill of its memory (160x90x64 texels
     /// of 4 bytes in render-target blocks: 8 MiB, its rows and columns padded to 128): the fill
     /// finds it, another buffer write doesn't mark it (nothing reloads a volume).
@@ -31335,9 +31347,43 @@ mod refresh_completion_tests {
         assert_eq!(im.zero_fill_targets(base, size).len(), 1);
         assert!(im.filled_images(base, size / 2).is_empty(), "half of it");
         assert!(im.filled_images(base + size, size).is_empty(), "its neighbour's fill");
+        let _alone = VOLUME_SWITCH.lock();
         im.note_overwrites(&[(base, size)]);
-        assert!(!im.map[&key].overwritten);
+        assert_eq!(im.map[&key].overwritten, super::super::tune::volume_reloads());
         assert_eq!(im.zero_filled(base, size).len(), 1);
+        assert!(!im.map[&key].overwritten && im.pending_overwrites == 0, "the fill cleared it");
+    }
+
+    /// The same volume with `tune volume_reloads`: any buffer write that covers it marks it for a
+    /// reload from its own T# and whole guest extent; part of it doesn't. Without the switch such
+    /// a write was lost, and the volume kept what the frames before had left.
+    #[test]
+    fn a_buffer_write_marks_the_volume_it_covers() {
+        let base = 0x20_0dfd_0000u64;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.width, t.height, t.depth, t.sw_mode, t.ty) = (base, 36, 160, 90, 64, 27, 10);
+        let (key, size) = (Images::key_of(&t).unwrap(), guest_size(&t).unwrap());
+        let marked = |on: bool, n: u64| {
+            let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+            im.map.insert(key, Image {
+                key, image: hal::Image::default(), views: Default::default(), gpu_written: true, source: None,
+                hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0,
+                gpu_parts: vec![], part_gens: Vec::new(), layer_gens: None, mip_gens: vec![], span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
+            });
+            im.note_layout(key, &t);
+            let (layout, span) = im.volume_layouts[&key];
+            assert_eq!((layout.base, layout.depth, span), (base, 64, size));
+            assert!(super::super::tune::set("volume_reloads", on as u64));
+            im.note_overwrites(&[(base, n)]);
+            (im.map[&key].overwritten, im.overwrites_pending(&[key]), im.pending_overwrites)
+        };
+        let _alone = VOLUME_SWITCH.lock();
+        let was = super::super::tune::volume_reloads();
+        assert_eq!(marked(true, size), (true, true, 1));
+        assert_eq!(marked(true, size / 2), (false, false, 0), "half of it");
+        assert_eq!(marked(false, size), (false, false, 0), "as before");
+        super::super::tune::set("volume_reloads", was as u64);
     }
 
     #[test]
