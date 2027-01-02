@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 377] = [
+    static ALL: [Tunable; 378] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -446,6 +446,7 @@ pub mod tune {
         Tunable { name: "volume_reloads", env: "DS_VOLUME_RELOADS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "push_room", env: "DS_PUSH_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "chunk_snaps", env: "DS_CHUNK_SNAPS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "import_beside", env: "DS_IMPORT_BESIDE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2225,6 +2226,14 @@ pub mod tune {
         get(CHUNK_SNAPS) != 0
     }
 
+
+    /// An import next to a large listed window ends at it instead of importing it again with the new
+    /// pages (`exec::window_beside`). 0: joined, as before. Live.
+    pub fn import_beside() -> bool {
+        get(IMPORT_BESIDE) != 0
+    }
+
+    const IMPORT_BESIDE: usize = 377;
     /// A layer cleared by its metadata alone and read where the cache has another image of the
     /// card's in its place: that image is cleared first (`Images::alias_clear`). 0: its old
     /// contents are read as the layer. Live.
@@ -2699,6 +2708,7 @@ pub mod tune {
         assert_eq!(ALL[VOLUME_RELOADS].name, "volume_reloads");
         assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
         assert_eq!(ALL[CHUNK_SNAPS].name, "chunk_snaps");
+        assert_eq!(ALL[IMPORT_BESIDE].name, "import_beside");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[REWIND_MARKS].name, "rewind_marks");
