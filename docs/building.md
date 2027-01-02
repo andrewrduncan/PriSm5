@@ -5,8 +5,7 @@
 For the experimental Linux native bootstrap, see [Linux build and limitations](linux.md). The steps below build the Windows release.
 
 1. Install Rust with rustup (the x86_64-pc-windows-msvc toolchain) and the Visual Studio Build Tools with the C++ workload.
-2. Run `scripts\upscalers.ps1` once. It downloads the upscalers' libraries (FSR, XeSS and NVIDIA Streamline) with their licenses into `local-data\upscalers` and checks their signatures. NVIDIA's own DLSS file is never packaged.
-3. Run `scripts\package.ps1`. It builds both programs (the game's runner, `prism5.exe`, and the app, `prism5-os.exe`) with the release settings and writes `dist\PriSm5-<version>.zip`. `-NoUpscalers` leaves the upscalers out.
+2. Run `scripts\package.ps1`. It builds both programs (the game's runner, `prism5.exe`, and the app, `prism5-os.exe`) with the release settings and writes `dist\PriSm5-<version>.zip`.
 
 `scripts\cargo.ps1 build --release` builds the programs without packaging them. The game itself is never part of the build. The programs read it from the games folder you choose in [the PriSm5 app](prism5-os.md).
 
@@ -14,7 +13,7 @@ For the experimental Linux native bootstrap, see [Linux build and limitations](l
 
 | System | Package | Contents |
 | --- | --- | --- |
-| Windows | `PriSm5-<version>.zip` (`scripts/package.ps1`; on a release `PriSm5-<version>-windows-x86_64.zip`) | `prism5-os.exe`, `prism5.exe`, `README.txt`, `upscalers\` |
+| Windows | `PriSm5-<version>.zip` (`scripts/package.ps1`; on a release `PriSm5-<version>-windows-x86_64.zip`) | `prism5-os.exe`, `prism5.exe`, `README.txt` |
 | macOS | `PriSm5-<version>-macos.dmg` (`scripts/package-unix.sh macos`; on a release `-macos-arm64.dmg`) | `PriSm5.app`: `Contents/MacOS/prism5-os` (arm64), `Contents/MacOS/prism5` (arm64, Metal backend; games' code is recompiled, no Rosetta), `Contents/Resources/` README, LICENSE, notices |
 | Linux | `PriSm5-<version>-linux-x86_64.tar.gz` (`scripts/package-unix.sh linux`) | `prism5-os`, `prism5`, `lib/libSDL3.so.0` (found by their `$ORIGIN/lib` rpath), README, LICENSE, notices |
 

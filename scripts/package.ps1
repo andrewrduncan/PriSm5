@@ -1,5 +1,5 @@
 # Builds the player package:
-#   dist\PriSm5-<version>\     prism5-os.exe (the app), prism5.exe, README.txt, upscalers\
+#   dist\PriSm5-<version>\     prism5-os.exe (the app), prism5.exe, README.txt
 #   dist\PriSm5-<version>.zip  (the same files, no top folder)
 # (prism5.exe is the runtime the build names prism5.exe.)
 # README.txt is the player README (with the port's copyright and license notice), then the
@@ -11,15 +11,14 @@
 # programs as built (dist\symbols\<package>-<build id>, the id the game's log names): never in
 # the package.
 # Only the files listed here go in (an allowlist): nothing of the game, no keys, saves, caches
-# or logs, and not NVIDIA's nvngx_dlss.dll (players add their own copy).
-#   .\scripts\package.ps1 [-NoBuild] [-Pgo <profile.profdata>] [-NoUpscalers] [-Upscalers <dir>]
+# or logs.
+#   .\scripts\package.ps1 [-NoBuild] [-Pgo <profile.profdata>] [-NoUpscalers]
 # -Pgo: prism5.exe built with that profile (profile-guided optimization from scripts\pgo.ps1;
 # PriSm5 without it).
-# The "upscalers" folder: XeSS, NVIDIA Streamline and FSR as their makers ship them, with their
-# license texts, from local-data\upscalers (scripts\upscalers.ps1); each DLL must carry a valid
-# signature. -NoUpscalers leaves it out.
+# -NoUpscalers: taken and without effect (the release workflow passes it); no package holds the
+# vendors' upscalers any more.
 # Note: do not use ErrorActionPreference=Stop here; cargo writes progress to stderr.
-param([switch]$NoBuild, [string]$Pgo, [switch]$NoUpscalers, [string]$Upscalers)
+param([switch]$NoBuild, [string]$Pgo, [switch]$NoUpscalers)
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
 $ver = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
@@ -93,27 +92,6 @@ foreach ($f in $programs.Keys) {
   Copy-Item $src (Join-Path $out $f) -ErrorAction Stop
   if ((Get-FileHash $src).Hash -ne (Get-FileHash (Join-Path $out $f)).Hash) { Write-Host "$f was not copied whole"; exit 1 }
 }
-# The upscalers' libraries and their licenses (an allowlist of names). DLSS itself,
-# nvngx_dlss.dll, and its frame generation, nvngx_dlssg.dll, are not among them: they are under
-# NVIDIA's own license, so players add their own (PriSm5 downloads DLSS's on consent).
-# Streamline's frame generation plugins (sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll) are left out
-# while the game leaves frame generation out (0.1.10: the game's framegen::enabled).
-$upNames = @(
-  'libxess.dll', 'libxess.license.txt', 'libxess.third-party-programs.txt',
-  'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'streamline.license.txt', 'streamline.3rd-party-licenses.md',
-  'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll', 'fidelityfx.license.md'
-)
-if (-not $NoUpscalers) {
-  $upSrc = if ($Upscalers) { $Upscalers } else { Join-Path $root 'local-data\upscalers' }
-  $upOut = Join-Path $out 'upscalers'
-  New-Item -ItemType Directory -Force $upOut | Out-Null
-  foreach ($f in $upNames) {
-    $src = Join-Path $upSrc $f
-    if (-not (Test-Path $src)) { Write-Host "missing $src (run scripts\upscalers.ps1)"; exit 1 }
-    Copy-Item $src $upOut -ErrorAction Stop
-    if ($f.EndsWith('.dll') -and (Get-AuthenticodeSignature (Join-Path $upOut $f)).Status -ne 'Valid') { Write-Host "$f has no valid signature; not packaged"; exit 1 }
-  }
-}
 # Paths and names of this machine must not be in the executables. The computer's name counts as
 # a whole word only (a short one is found inside other text: PCV in the translator's "VopcVop3"),
 # and outside machine code (a call's displacement once read "pcV", 2026-11-14): names come into a
@@ -170,7 +148,7 @@ $player[1] = '=' * $player[0].Length
 $readme = ($player -join "`n") + "`n`n`n$rule`nThird-party notices`n$rule`n`n" + (& $read (Join-Path $root 'THIRD_PARTY_NOTICES.txt')) + "`n`n`n$rule`nLicense: GNU General Public License, version 3`n$rule`n`n" + (& $read $license) + "`n"
 [IO.File]::WriteAllText((Join-Path $out 'README.txt'), $readme.Replace("`n", "`r`n"), (New-Object Text.UTF8Encoding $true))
 # Allowlist: nothing else may be in the package.
-$allowed = @($programs.Keys) + @('README.txt') + @($upNames | ForEach-Object { "upscalers\$_" })
+$allowed = @($programs.Keys) + @('README.txt')
 $extra = @(Get-ChildItem -Recurse -File $out | Where-Object { $allowed -notcontains $_.FullName.Substring($out.Length + 1) })
 if ($extra.Count -gt 0) { Write-Host "unexpected files in the package: $($extra.FullName -join ', ')"; exit 1 }
 # The symbols: the programs as built and their PDBs, beside the package (tools\symbolize.ps1 reads

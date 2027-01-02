@@ -52,26 +52,6 @@ Their notices are in `THIRD_PARTY_NOTICES.txt` (made by `scripts/notices.py`), a
 package's `README.txt` carries them after the player instructions, followed by the text of the
 GPL.
 
-## Shipped beside the programs (the player package's `upscalers` folder)
-
-Loaded by `prism5.exe` at run time for the Anti-Aliasing setting, unmodified, from the vendors'
-release archives (`scripts/upscalers.ps1`). They are not under the GPL: the port's license adds a
-section 7 permission to link with and ship them under their own terms (README, License).
-
-| Component | Files | License (shipped beside them) |
-| --- | --- | --- |
-| Intel XeSS 3.0.2 | libxess.dll | Intel Simplified Software License (libxess.license.txt, with its third-party notices in libxess.third-party-programs.txt) |
-| NVIDIA Streamline 2.14.16 | sl.interposer.dll, sl.common.dll, sl.dlss.dll | MIT (streamline.license.txt, with its third-party notices in streamline.3rd-party-licenses.md) |
-| AMD FSR SDK 2.4.0 | amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll | MIT (fidelityfx.license.md, which lists the files under each license) |
-
-Not shipped: NVIDIA DLSS itself (`nvngx_dlss.dll`, under NVIDIA's RTX SDKs license). Players
-who want DLSS put their own copy in the folder. `prism5.exe` uses it through Streamline after
-checking that it carries NVIDIA's signature. The section 7 permission covers linking with it.
-
-NVIDIA DLSS and NVIDIA Streamline are trademarks and/or registered trademarks of NVIDIA
-Corporation. Intel XeSS is a trademark of Intel Corporation. AMD FSR and FidelityFX are
-trademarks of Advanced Micro Devices, Inc.
-
 ## Used from Windows at run time (not redistributed)
 
 Vulkan (`vulkan-1.dll`, installed with the graphics driver), WASAPI, XInput, Raw Input, the
@@ -93,3 +73,4 @@ The only source adjustment bounds native shader compiler workers. The source arc
 `docs/license.md` is copied beside the built libraries as `fsr-framegen-LICENSE.md`; retain
 it when distributing them. No SDK or prebuilt vendor binary is checked into this repository.
 See [integration details](docs/linux-frame-generation.md).
+AMD FSR and FidelityFX are trademarks of Advanced Micro Devices, Inc.

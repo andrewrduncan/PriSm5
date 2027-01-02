@@ -67,7 +67,7 @@ Put your add-on packages in an `Add-ons` folder inside your games folder and the
 | --- | --- | --- |
 | macOS | `~/Applications/<Game name>.app` | A bundle with the game (`Contents/Resources/game.zar`, or the folder `game`), its own copy of `prism5`, a `launch` script and the game's icon. Everything is inside, so dragging the app to the Trash removes it. |
 | Linux | `~/.local/share/PriSm5/Games/<TITLE ID>/` | The game, `prism5`, its `lib/` and `icon.png`, plus an entry in the desktop's app menu (`~/.local/share/applications/prism5-<titleid>.desktop`). |
-| Windows | `%LOCALAPPDATA%\Programs\PriSm5\<Game name>\` | The game, `prism5.exe`, its `upscalers\` and `icon.ico`, plus a Start menu shortcut `PriSm5\<Game name>`. |
+| Windows | `%LOCALAPPDATA%\Programs\PriSm5\<Game name>\` | The game, `prism5.exe` and `icon.ico`, plus a Start menu shortcut `PriSm5\<Game name>`. |
 
 The game goes in as **Compact** (a `.zar` archive, about two thirds of the folder; the default) or a **Folder copy**. A `.zar` is copied as it is, and a `.pkg` always goes in Compact. The page shows the room needed and refuses when it does not fit (1 GB is kept free). The install is made beside its target with progress and Cancel, moved into place when complete, then checked with the game's check; a cancel or a failure removes all of it. Your copy is only read. Settings and saves stay in PriSm5's shared folders, so the installed game and the PriSm5 app share them.
 
@@ -119,7 +119,7 @@ Install downloads the package into `updates/` in PriSm5's cache folder, with its
 
 | System | How the update goes in |
 | --- | --- |
-| Windows | The zip is unpacked into `.prism5-update\` in PriSm5's folder. Each file of the package replaces its namesake: the old one is renamed `<name>.old` (a running program can be), the new one moved in. Files that are not in the package (your `nvngx_dlss.dll`) are never touched. The next start removes the `.old` files it lists in `.prism5-update-old`. |
+| Windows | The zip is unpacked into `.prism5-update\` in PriSm5's folder. Each file of the package replaces its namesake: the old one is renamed `<name>.old` (a running program can be), the new one moved in. Files that are not in the package (any you added) are never touched. The next start removes the `.old` files it lists in `.prism5-update-old`. |
 | Linux | The same, from the tar.gz (its top folder left out, `lib/` and the programs' permissions kept). |
 | macOS | The disk image is attached read-only (not shown in Finder), its PriSm5.app copied beside the running one as `.PriSm5.app.new`, and the image detached; the running bundle is renamed `.PriSm5.app.old`, the new one takes its name, and the new PriSm5 removes the old bundle when it starts. PriSm5 must run from its own app bundle in a folder of yours (Applications), not from the disk image. |
 
