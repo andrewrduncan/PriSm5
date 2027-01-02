@@ -54,7 +54,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Assassin's Creed Black Flag Resynced](#assassins-creed-black-flag-resynced) | PPSA28183 | 01.006.038 | **In game** | 2027-01-01 | M4 Max, RX 9070 XT | About 14, first ship scene, in Performance mode (M4 Max) |
 | [Metal Gear Solid: Master Collection Vol. 1](#metal-gear-solid-master-collection-vol-1) | PPSA14363 | 03.000.000 | **In game** | 2027-01-01 | RX 9070 XT | 60, the first area (RX 9070 XT) |
 | [Jak and Daxter: The Lost Frontier](#jak-and-daxter-the-lost-frontier) | PPSA14325 | 01.000.002 | **In game** | 2026-12-29 | M4 Max | 30, the first area; the game's own rate (M4 Max) |
-| [Street Fighter 6](#street-fighter-6) | PPSA02633 | 01.000.034 | **Menus** | 2026-12-29 | M4 Max | About 54, from the start to mode select (M4 Max) |
+| [Street Fighter 6](#street-fighter-6) | PPSA02633 | 01.000.034 | **In game** | 2027-01-01 | M4 Max | About 17 to 27 in a fight, 60 in the menus (M4 Max) |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **In game** | 2027-01-01 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
 | [SAROS](#saros) † | PPSA07631 | 01.005.002 | **Menus** | 2026-12-23 | RX 9070 XT | 60, language screen (RX 9070 XT) |
 
@@ -233,9 +233,9 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 ### Street Fighter 6
 
-- **How far it gets:** the opening, the title screen and mode select, offline. World Tour and Fighting Ground answer "Cannot play as the required add-on content was not found": the game loads `re_dlc_000.pak` from each add-on installed, and our copy came without the add-ons. PriSm5 can open them (docs/linux.md, Add-ons); not tried with this game's yet.
-- **Frame rate:** about 54 fps on average from the start to mode select on the M4 Max (2026-12-29).
-- **Known problems:** the opening movie is choppy and has no sound.
+- **How far it gets:** in game, offline. Fighting Ground (arcade, versus, the tutorial) and World Tour, from its opening through the Avatar Creator into the city. Both modes are add-ons: their packages (`SF6DLC0000000001` Fighting Ground, `SF6DLC0000000002` World Tour) go into an Add-ons folder (docs/linux.md, Add-ons); without them the game answers "Cannot play as the required add-on content was not found". Training is not tried with the packages yet.
+- **Frame rate:** 60 fps in the menus, about 17 to 27 fps in a fight on the M4 Max (2027-01-01), held by the GPU.
+- **Known problems:** fights are slow; a character's first appearance stops the picture while its shaders are built.
 - **Linux and Windows:** not tried yet.
 
 ### Ghost of Yōtei

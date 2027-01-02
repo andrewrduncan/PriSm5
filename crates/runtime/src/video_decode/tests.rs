@@ -115,10 +115,10 @@ fn decode_failure_replays_delayed_pictures_without_duplicates() {
     }
 }
 
-#[cfg(all(target_os = "linux", target_endian = "little"))]
+#[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
-#[ignore = "requires a VA-API AMD/Intel render node under gpu.lock"]
-fn vaapi_matches_openh264_frame_hashes() {
+#[cfg_attr(target_os = "linux", ignore = "requires a VA-API AMD/Intel render node under gpu.lock")]
+fn the_hardware_matches_openh264_frame_hashes() {
     let units = units();
     compare_hardware(Layout::VideoDec2, &units);
 
@@ -150,7 +150,7 @@ fn vaapi_matches_openh264_frame_hashes() {
     );
 }
 
-#[cfg(all(target_os = "linux", target_endian = "little"))]
+#[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64")))]
 fn compare_hardware(layout: Layout, units: &[Vec<u8>]) {
     let baseline = pictures(Decoder::with_software(layout).unwrap(), &units);
     // Exercise normal backend selection and check the backend after decode
@@ -185,7 +185,7 @@ fn compare_hardware(layout: Layout, units: &[Vec<u8>]) {
             );
         }
         eprintln!(
-            "frame {i}: OpenH264 {:016x}, VA-API {:016x}",
+            "frame {i}: OpenH264 {:016x}, {HARDWARE} {:016x}",
             hashes.0, hashes.1
         );
     }

@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 379] = [
+    static ALL: [Tunable; 380] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -448,6 +448,7 @@ pub mod tune {
         Tunable { name: "chunk_snaps", env: "DS_CHUNK_SNAPS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "sample_locations", env: "DS_SAMPLE_LOCATIONS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_orders", env: "DS_STORE_ORDERS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "queue_depth", env: "DS_QUEUE_DEPTH", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2151,6 +2152,16 @@ pub mod tune {
         get(FIRST_FEEDS) != 0
     }
 
+    const QUEUE_DEPTH: usize = 379;
+    /// A compute queue's store through a view of a depth plane takes the layers it stores to from
+    /// the surface first and gives them back right behind the dispatch (`Exec::depth_stored`), as
+    /// one memory would have them. 0: neither; the graphics queue takes them at its next draw
+    /// there, and what reads the plane before that finds the view's other layers stale. Live.
+    #[inline]
+    pub fn queue_depth() -> bool {
+        get(QUEUE_DEPTH) != 0
+    }
+
     const DEPTH_LOOKS: usize = 352;
     /// A recorder in parallel looks itself whether depth images have layers to take from memory
     /// (`Images::depth_looked`), and goes on where none has; 0: it gives its run up to the recorder
@@ -2693,6 +2704,7 @@ pub mod tune {
         assert_eq!(ALL[STENCIL_SIDES].name, "stencil_sides");
         assert_eq!(ALL[PICKED_NULL].name, "picked_null");
         assert_eq!(ALL[FIRST_FEEDS].name, "first_feeds");
+        assert_eq!(ALL[QUEUE_DEPTH].name, "queue_depth");
         assert_eq!(ALL[WHOLE_ARRAYS].name, "whole_arrays");
         assert_eq!(ALL[TWO_STENCILS].name, "two_stencils");
         assert_eq!(ALL[MAP_RUN_MEMO].name, "map_run_memo");

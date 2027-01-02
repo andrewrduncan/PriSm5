@@ -3050,8 +3050,10 @@ mod joined_tests {
         put(away + 0x400, &function(2, 13));
         let q = shaders::prepare_compute(&command(code, [away, away + 0x400], code), false).unwrap();
         assert_eq!(q.code_hash, p.code_hash);
-        // One of them within reach.
-        let near = guest(code + (1 << 28));
+        // One of them within reach: in the program's own page. (Memory asked for near it can lie
+        // out of reach, where other tests hold what is between.)
+        let near = code + crate::mem::PAGE / 2;
+        assert!(4 * main_program(true).len() as u64 <= crate::mem::PAGE / 2);
         put(near, &function(2, 13));
         let n = shaders::prepare_compute(&command(code, [far, near], code), false).unwrap();
         assert!(n.code_hash != p.code_hash && farkept::kept(n.code_hash).is_none(), "named by an address");

@@ -651,10 +651,18 @@ pub fn without_own_writes(words: &[u32]) -> Option<Vec<u32>> {
     without_writes(words, &[StorageClass::PhysicalStorageBuffer, StorageClass::StorageBuffer])
 }
 
-/// Whether a pixel stage has its tests before it runs, or gives its own depth.
-pub fn tests_early_or_gives_depth(words: &[u32]) -> bool {
-    use rspirv::spirv::ExecutionMode;
-    instructions(words).any(|(_, op, i)| op == Op::ExecutionMode as u32 && [ExecutionMode::EarlyFragmentTests as u32, ExecutionMode::DepthReplacing as u32].contains(&i[2]))
+/// Whether a pixel stage has its tests before it runs.
+pub fn tests_early(words: &[u32]) -> bool {
+    has_mode(words, rspirv::spirv::ExecutionMode::EarlyFragmentTests)
+}
+
+/// Whether a pixel stage gives its own depth.
+pub fn gives_depth(words: &[u32]) -> bool {
+    has_mode(words, rspirv::spirv::ExecutionMode::DepthReplacing)
+}
+
+fn has_mode(words: &[u32], mode: rspirv::spirv::ExecutionMode) -> bool {
+    instructions(words).any(|(_, op, i)| op == Op::ExecutionMode as u32 && i[2] == mode as u32)
 }
 
 /// A pixel stage with its depth and stencil tests before it runs.

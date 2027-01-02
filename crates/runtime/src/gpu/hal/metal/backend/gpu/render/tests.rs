@@ -21,6 +21,8 @@ const PV_CORNERS: &[u8] = include_bytes!("pv_corners.spv");
 const CUT_VS: &[u8] = include_bytes!("cut_vs.spv");
 const CUT_FS: &[u8] = include_bytes!("cut_fs.spv");
 const CUT_COLOUR_FS: &[u8] = include_bytes!("cut_colour_fs.spv");
+/// `noted.frag`: gives its own depth; is tested early.
+const NOTED_FS: [&[u8]; 2] = [include_bytes!("noted_depth_fs.spv"), include_bytes!("noted_early_fs.spv")];
 const CLIP_VS: &[u8] = include_bytes!("clip_vs.spv");
 
 fn words(b: &[u8]) -> Vec<u32> {
@@ -668,6 +670,48 @@ fn a_depth_pass_with_notes_leaves_the_depth_an_equal_test_finds() {
     assert!(covered > 100_000, "{covered} pixels drawn");
     assert_eq!(lost, 0, "of {covered} pixels");
     assert!(notes > 50_000, "{notes} notes");
+}
+
+/// Programs that give their own depth or are tested early draw the same colours and depths with their
+/// notes taken out (`notes`), and the notes still come.
+#[test]
+fn notes_taken_from_a_program_with_its_own_depth_or_early_tests_change_nothing_drawn() {
+    let (w, h) = (640, 360);
+    let vs = words(CUT_VS);
+    let bindings = [BindingDesc { binding: 0, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::FRAGMENT }];
+    let (cf, df) = ([Format::R8G8B8A8_UNORM], Format::D32_SFLOAT);
+    for (fs, what) in NOTED_FS.iter().zip(["its own depth", "early tests"]) {
+        let fs = words(fs);
+        let run = |writes| {
+            let p = gfx_that(writes, &[(StageKind::Vertex, &vs), (StageKind::Fragment, &fs)], &cf, &[no_blend()], df, &bindings, 0);
+            let (color, depth) = (target(cf[0], w, h), target(df, w, h));
+            let notes = host(16);
+            let (mut cb, mut db) = (None, None);
+            one_shot(|c| {
+                color_pass(c, &color, [0.0; 4], Some((&depth, 0.0, 0)));
+                M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
+                M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });
+                M::set_topology(c, Topology::TriangleList);
+                M::set_depth_test(c, true);
+                M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
+                M::push_bindings(c, BindPoint::Graphics, p.layout, &[(0, DescKind::StorageBuffer, M::buffer_range(notes.buffer, 0, notes.size))], &[]);
+                M::set_depth_write(c, true);
+                M::set_depth_compare(c, CompareOp::GreaterOrEqual);
+                M::draw(c, 64 * 64 * 6, 1, 0, 0);
+                M::end_rendering(c);
+                cb = Some(color.read_back(c, Aspects::COLOR, 4));
+                db = Some(depth.read_back(c, Aspects::DEPTH, 4));
+            });
+            (read::<u32>(&cb.unwrap()), read::<u32>(&db.unwrap()), read::<u32>(&notes)[0])
+        };
+        // (Whose writes they are is not known: they stay.)
+        let (inside, apart) = (run(None), run(Some([false; 2])));
+        println!("{what}: {} notes in the program, {} apart", inside.2, apart.2);
+        assert!(inside.0.iter().filter(|c| **c != 0).count() > 100_000, "{what}: little drawn");
+        assert!(inside.0 == apart.0, "{what}: other colours");
+        assert!(inside.1 == apart.1, "{what}: other depths");
+        assert!(inside.2 > 50_000 && apart.2 > 50_000, "{what}: {} and {} notes", inside.2, apart.2);
+    }
 }
 
 /// A mesh stage made from a vertex stage keeps the mark that has Metal compute its positions as the

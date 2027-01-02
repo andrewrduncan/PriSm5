@@ -29,14 +29,22 @@ impl Layout {
     }
 }
 
-#[cfg(any(all(target_os = "linux", target_endian = "little"), test))]
+#[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"), test))]
+// (VideoToolbox reads the macroblock data's parameters itself.)
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod h264;
 #[cfg(all(target_os = "linux", target_endian = "little"))]
 mod va_sys;
 #[cfg(all(target_os = "linux", target_endian = "little"))]
 mod vaapi;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod videotoolbox;
 
-#[cfg(any(all(target_os = "linux", target_endian = "little"), test))]
+/// The host's hardware decoder, for the log.
+#[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"), test))]
+const HARDWARE: &str = if cfg!(target_os = "macos") { "VideoToolbox" } else { "VA-API" };
+
+#[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"), test))]
 mod replay;
 
 pub(crate) struct Decoder {
@@ -46,7 +54,7 @@ pub(crate) struct Decoder {
 
 enum Backend {
     Software(Software),
-    #[cfg(any(all(target_os = "linux", target_endian = "little"), test))]
+    #[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"), test))]
     Hardware {
         decoder: Box<dyn HardwareDecoder + Send>,
         replay: replay::Replay,
@@ -58,13 +66,13 @@ struct Software {
     skip: usize,
 }
 
-#[cfg(any(all(target_os = "linux", target_endian = "little"), test))]
+#[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"), test))]
 struct HardwarePicture {
     picture: Picture,
     gop: u64,
 }
 
-#[cfg(any(all(target_os = "linux", target_endian = "little"), test))]
+#[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"), test))]
 trait HardwareDecoder {
     fn decode(&mut self, access_unit: &[u8], gop: u64, tag: u64) -> Result<Vec<HardwarePicture>, String>;
     fn drain(&mut self) -> Vec<HardwarePicture>;
@@ -161,11 +169,17 @@ impl Decoder {
                 .map(|decoder| Box::new(decoder) as Box<dyn HardwareDecoder + Send>);
             Self::select(layout, hardware)
         }
-        #[cfg(not(all(target_os = "linux", target_endian = "little")))]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let hardware = videotoolbox::Decoder::new(layout)
+                .map(|decoder| Box::new(decoder) as Box<dyn HardwareDecoder + Send>);
+            Self::select(layout, hardware)
+        }
+        #[cfg(not(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"))))]
         Self::with_software(layout)
     }
 
-    #[cfg(any(all(target_os = "linux", target_endian = "little"), test))]
+    #[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"), test))]
     fn select(
         layout: Layout,
         hardware: Result<Box<dyn HardwareDecoder + Send>, String>,
@@ -175,7 +189,7 @@ impl Decoder {
             Err(err) => {
                 static WARNED: std::sync::Once = std::sync::Once::new();
                 WARNED.call_once(|| {
-                    crate::info!("video decode: VA-API unavailable, using OpenH264 ({err})")
+                    crate::info!("video decode: {HARDWARE} unavailable, using OpenH264 ({err})")
                 });
                 Self::with_software(layout)
             }
@@ -189,7 +203,7 @@ impl Decoder {
         })
     }
 
-    #[cfg(any(all(target_os = "linux", target_endian = "little"), test))]
+    #[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"), test))]
     fn with_hardware(layout: Layout, decoder: Box<dyn HardwareDecoder + Send>) -> Self {
         Self {
             backend: Backend::Hardware {
@@ -207,7 +221,7 @@ impl Decoder {
     pub(crate) fn decode_tagged(&mut self, access_unit: &[u8], tag: u64) -> Result<Vec<Picture>, String> {
         match &mut self.backend {
             Backend::Software(software) => software.decode(access_unit, self.layout, tag),
-            #[cfg(any(all(target_os = "linux", target_endian = "little"), test))]
+            #[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"), test))]
             Backend::Hardware { decoder, replay } => {
                 let recorded = replay.record_tagged(access_unit, tag);
                 let recorded_unit = recorded.is_ok();
@@ -216,7 +230,7 @@ impl Decoder {
                     Ok(pictures) => Ok(replay.output(pictures)),
                     Err(err) => {
                         crate::warn!(
-                            "video decode: VA-API failed, replaying with OpenH264 ({err})"
+                            "video decode: {HARDWARE} failed, replaying with OpenH264 ({err})"
                         );
                         let mut software = Software::new()?;
                         let mut pictures = replay.restart(&mut software, self.layout);
@@ -238,7 +252,7 @@ impl Decoder {
     pub(crate) fn drain(&mut self) -> Result<Vec<Picture>, String> {
         match &mut self.backend {
             Backend::Software(software) => software.drain(self.layout),
-            #[cfg(any(all(target_os = "linux", target_endian = "little"), test))]
+            #[cfg(any(all(target_os = "linux", target_endian = "little"), all(target_os = "macos", target_arch = "aarch64"), test))]
             Backend::Hardware { decoder, replay } => Ok(replay.output(decoder.drain())),
         }
     }
