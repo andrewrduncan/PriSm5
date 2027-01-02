@@ -117,8 +117,8 @@ fn program(stage: ExecutionModel) -> Vec<u32> {
 #[test]
 #[ignore = "requires a Vulkan GPU; diagnostic expected red without programmed sample locations; run under GPU lock"]
 fn quarter_sample_raster_locations_and_indexed_fetch() {
-    assert!(crate::sections::on(), "needs DS_SECTIONS=1: the card imports the test's memory");
     crate::mem::reserve_guest_range().unwrap();
+    assert!(crate::sections::on(), "needs DS_SECTIONS=1: the card imports the test's memory");
     crate::hle::kernel::time::init();
     assert!(super::super::tune::set("msaa_real", 1));
     super::super::vk::init().unwrap();
