@@ -439,7 +439,7 @@ pub mod tune {
         // (Off: nothing for it to do in most titles, and a little slower in GTA VI by turns,
         // +0.33 ms a frame (+-0.22), 2027-01-01. For the packs that need it.)
         Tunable { name: "alias_clears", env: "DS_ALIAS_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "rewind_marks", env: "DS_REWIND_MARKS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "rewind_marks", env: "DS_REWIND_MARKS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_reserve", env: "DS_MIRROR_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
@@ -2236,7 +2236,8 @@ pub mod tune {
 
     /// 1: a REWIND the title had marked valid before the synchronization epoch now began ends no
     /// other one (`rewinds`), on every queue, and at one not marked yet the epoch ends after the wait
-    /// for it; 0: each REWIND of the graphics queue ends one, those of compute queues none. Off until measured.
+    /// for it; 0: each REWIND of the graphics queue ends one, those of compute queues none.
+    /// (GTA VI on the still boat: 58 to 56 ms a frame. Not measured on macOS, so off there.)
     #[inline]
     pub fn rewind_marks() -> bool {
         get(REWIND_MARKS) != 0
