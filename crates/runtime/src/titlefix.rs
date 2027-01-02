@@ -169,7 +169,12 @@ const FIXES: &[Fix] = &[
     // list is logged) ...
     // The job threads' reads of the culled index counts (`cmp dword ptr [r10+rbx*4], 0`,
     // `cullread`): a read waits for the GPU work in flight that writes the counts (the intro's
-    // sky flashes, walls missing for a frame) ...
+    // sky flashes, walls missing for a frame). On Metal only: the title waits for a label of the
+    // culls' before it reads (eboot+0xab6107, +0xab6155), which we passed on before its results
+    // where a command processor of ours waited on it too; since 2027-01-01 it comes with them
+    // (`tune fe2_cpw_waited`). From the start into the game, such labels without their results: 157
+    // in the old order (3), 0 as they go now. Metal has not been tried ...
+    #[cfg(gpu_metal)]
     Fix {
         name: "culling results read after the GPU's writes",
         offset: 0xad91de,
@@ -801,8 +806,8 @@ mod tests {
         let none: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| false)).collect();
         let inherited: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| true)).collect();
         assert_eq!(none, inherited);
-        // (The title's own waits before these walks are enough where labels come with their results.)
-        let metal_only = ["view masks walked after the GPU's writes (draws)", "decal masks walked after the GPU's writes"];
+        // (The title's own waits before these reads and walks are enough where labels come with their results.)
+        let metal_only = ["culling results read after the GPU's writes", "view masks walked after the GPU's writes (draws)", "decal masks walked after the GPU's writes"];
         for name in metal_only {
             assert_eq!(FIXES.iter().any(|f| f.name == name), cfg!(gpu_metal), "{name}");
         }
@@ -814,6 +819,7 @@ mod tests {
         for name in ["gameplay camera noted", "the self-play's opening wait ended once in play", "culling results read (diagnosis)"] {
             assert!(!FIXES.iter().find(|f| f.name == name).unwrap().enabled(Purpose::Player, |_| true));
         }
+        #[cfg(gpu_metal)]
         assert!(FIXES.iter().find(|f| f.name.starts_with("culling results read after")).unwrap().enabled(Purpose::Player, |_| true));
         // (Only censuses read what the engine map's hooks note; the bound of open bindings comes
         // from the engine's own records, `engine::record_extent`.)

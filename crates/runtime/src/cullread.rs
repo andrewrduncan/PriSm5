@@ -14,7 +14,8 @@
 //! went missing for a frame, showing black or the beams behind them (the user's videos,
 //! 2026-11-15). The wait (`read_wait`, 2026-11-15): a read waits until the GPU work submitted
 //! so far that writes the array has completed (an inline check of two counters; the call only
-//! while a writer is in flight).
+//! while a writer is in flight). Since 2027-01-01 the title's label comes with its results
+//! (`tune fe2_cpw_waited`) and the wait is Metal's alone (`titlefix`).
 //!
 //! Until 2027-01-01 a hold stood beside the wait: a blank record (the clear's state) read non-zero
 //! within the last two flips read as non-zero, for culls not yet submitted at the read. With the
@@ -569,6 +570,7 @@ pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
 /// sets them; the red zone stepped over): the wait (`read_wait`, called with every caller-saved
 /// register and the SSE state kept, only when r10 is not the known array or a batch writing it
 /// has not completed). `counter` counts those calls.
+#[cfg_attr(not(gpu_metal), allow(dead_code))] // (Metal's title fix.)
 pub fn wait_code(counter: u64) -> Vec<u8> {
     use iced_x86::code_asm::*;
     let (array, array_seq, done) = (&ARRAY as *const AtomicU64 as u64, &ARRAY_SEQ as *const AtomicU64 as u64, crate::gpu::exec::done_atomic_addr());
