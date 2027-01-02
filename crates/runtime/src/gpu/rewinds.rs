@@ -12,7 +12,7 @@
 use guest_gpu::opcodes::op;
 use guest_gpu::pm4::{Framing, Header};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Packets looked at in one look at most: by the queue's own recorder, and by a worker, whose part
 /// of a run is short.
@@ -34,8 +34,18 @@ pub enum Read {
     Branch,
 }
 
-/// Those passed, by kind, on the graphics queue and on compute queues. (The last two end an
-/// epoch each with `tune rewind_marks`, once their word is read: `Cp::end_scope_after_read`.)
+/// Whether a REWIND's mark was ever seen ahead.
+static SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether a REWIND may pass without ending an epoch: from the first mark seen ahead on. Until then
+/// each ends its own, as ever, and no other packet has to stand in for one. (Galactic Racer passes
+/// two branches a frame and not one REWIND.)
+pub fn in_use() -> bool {
+    SEEN.load(Ordering::Relaxed)
+}
+
+/// Those passed, by kind, on the graphics queue and on compute queues. (The last two end an epoch
+/// each while `in_use`, once their word is read: `Cp::end_scope_after_read`.)
 static READS: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
 
 pub fn note_read(what: Read, compute: bool) {
@@ -130,6 +140,9 @@ impl Marks {
             at = next;
         }
         COUNTS[2].fetch_add(packets as u64, Ordering::Relaxed);
+        if !self.ahead.is_empty() && !in_use() {
+            SEEN.store(true, Ordering::Relaxed);
+        }
         // (The marks are read before the epoch's number moves and any page is asked for writes.)
         std::sync::atomic::fence(Ordering::SeqCst);
     }
@@ -186,6 +199,8 @@ mod tests {
         // A branch ends the look, and so does a buffer that cannot be read.
         assert!(seen(&[(A, [packet(op::INDIRECT_BUFFER, &[0; 13]), rewind(true)].concat())]).ahead.is_empty());
         assert!(seen(&buffers(0)[..1]).ahead.is_empty());
+        // From the first mark seen on, other packets that read end epochs too.
+        assert!(in_use());
     }
 
     fn known<const N: usize>(at: [u64; N]) -> Marks {

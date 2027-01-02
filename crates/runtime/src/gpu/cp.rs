@@ -4805,10 +4805,11 @@ impl Cp {
     }
 
     /// After a word of memory was read that decides what runs (COND_EXEC, a branch): the title's CPU
-    /// may have written data before it set the word. With `tune rewind_marks` an epoch ends here;
-    /// without, the REWINDs around such a packet end enough of them. (GTA VI: one a frame.)
+    /// may have written data before it set the word. Where REWINDs pass without ending an epoch
+    /// (`tune rewind_marks`, `rewinds::in_use`) one ends here; else the REWINDs around such a packet
+    /// end enough of them. (GTA VI: one a frame.)
     fn end_scope_after_read(&mut self) {
-        if super::tune::rewind_marks() {
+        if super::tune::rewind_marks() && super::rewinds::in_use() {
             super::precache::end_scope(2);
             self.fe2_sync(None);
         }
