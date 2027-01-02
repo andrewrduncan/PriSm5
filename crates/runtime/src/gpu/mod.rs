@@ -429,9 +429,9 @@ pub mod tune {
         // bytes of the place such threads stand in (0: its own size).
         Tunable { name: "search_rest", env: "DS_SEARCH_REST", default: 1000, value: AtomicU64::new(UNSET) },
         Tunable { name: "search_place", env: "DS_SEARCH_PLACE", default: 0, value: AtomicU64::new(UNSET) },
-        // (0: with 512 a placement was refused while the mappings were held, and read as zeros: a ray
-        // tree program of Galactic Racer looped until the watchdog, 36 instead of 47 fps, 2027-01-01.)
-        Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 0, value: AtomicU64::new(UNSET) },
+        // (512 since a placement over a hole is never refused while the mappings are held: refused, it
+        // read as zeros, and a ray tree program of Galactic Racer looped until the watchdog, 2027-01-02.)
+        Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 512, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_kin", env: "DS_FILL_KIN", default: 1, value: AtomicU64::new(UNSET) },
         // (8: GTA VI on the still boat by turns, +0.10 ms of 58.9, and the pairs do not agree, 2027-01-02.)
