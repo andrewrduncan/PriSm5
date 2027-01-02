@@ -4904,7 +4904,6 @@ mod still;
 pub mod swizzle_tables;
 pub mod tiling;
 #[cfg_attr(gpu_metal, path = "hal/metal/upscale.rs")]
-#[cfg_attr(all(unix, not(gpu_metal)), path = "../platform/unix/upscale.rs")]
 pub mod upscale;
 #[cfg_attr(gpu_metal, path = "hal/metal/upmerge.rs")]
 pub mod upmerge;

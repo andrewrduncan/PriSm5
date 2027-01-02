@@ -282,8 +282,8 @@ fn parse_args() -> Config {
     }
     if safe_mode {
         // The GPU front end's cautious fallbacks (no arming of GPU-written pages, no held
-        // pages) and no upscaler library loaded: set before any thread starts or reads them.
-        for (k, v) in [("DS_FE2_ARM_GPU", "0"), ("DS_C4", "0"), ("DS_UPSCALER", "off")] {
+        // pages): set before any thread starts or reads them.
+        for (k, v) in [("DS_FE2_ARM_GPU", "0"), ("DS_C4", "0")] {
             // SAFETY: still the only thread (parse_args runs before any is started).
             unsafe { set_unless_given(k, v) };
         }
@@ -785,9 +785,7 @@ pub fn shutdown(code: i32) -> ! {
     hle::libs::videoout::wait_shots();
     gpu::shutdown();
     // (A clean end: faults the driver took itself were not crashes, `pcache::note_crash_suspect`.)
-    // (Nor did Streamline end the start, `upscale::streamline_settled`.)
     gpu::pcache::clear_crash_suspects();
-    gpu::upscale::streamline_trial_end();
     // (The exact key specs still queued: written, the session's last ones.)
     gpu::precompile::exact_flush();
     gpu::aside::flush_at_end();
@@ -810,18 +808,6 @@ fn main() {
     if let Err(e) = gpu_backend::select(std::env::var("DS_BACKEND").ok().as_deref(), None) {
         eprintln!("{e}");
         std::process::exit(1);
-    }
-    // `--probe-streamline <dir>`: a start's separate check that Streamline loads (`gpu::upscale::
-    // probe_streamline`), before anything else: no log, no window, no error popups.
-    {
-        let mut args = std::env::args().skip(1);
-        if args.next().as_deref() == Some("--probe-streamline") {
-            unsafe {
-                use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
-                SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-            }
-            gpu::upscale::probe_streamline(std::path::Path::new(&args.next().unwrap_or_default()));
-        }
     }
     // `--probe-mirror`: a start's separate check that front end 2's mirror can be made
     // (`gpu::mirror_probe`, issue #7), before anything else as above.
@@ -849,7 +835,6 @@ fn main() {
                 SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
             }
         }
-        // (The helper processes load no Streamline: `upscale::HELPER`.)
         if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
             gpu::upscale::HELPER.store(true, std::sync::atomic::Ordering::Relaxed);
         }

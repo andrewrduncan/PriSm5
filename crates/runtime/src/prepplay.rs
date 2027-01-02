@@ -330,12 +330,8 @@ pub fn setup(stage: Stage, cfg: &mut crate::Config) {
     }
     crate::audio::SILENT.store(true, Relaxed);
     crate::input::SYSTEM_OFF.store(true, Relaxed);
-    // The game's TAA, whatever upscaler the copied settings choose: DLSS's Streamline needs to see
-    // every frame's present and a self-play run presents nothing, and XeSS or FSR would spend GPU
-    // time on frames no one sees. (Until 2026-11-25 a saved upscaler never took effect at a
-    // start, so this did not come up.) The libraries still load as in play: the device must
-    // enable what a play session's does, or the pipeline binaries made here might not be taken
-    // there (`DS_UPSCALER=off` would have loaded none: the review of 2026-11-25).
+    // The game's TAA, whatever upscaler is chosen (Metal alone has one): it would spend GPU time
+    // on frames no one sees.
     crate::gpu::upscale::pin_taa("a self-play run presents nothing");
     // The self-play's own pacing, whatever the player's Frame Rate Limit (their PC settings are
     // copied: at 30 FPS the levels' frame-counted waits took twice their time, Uncapped would

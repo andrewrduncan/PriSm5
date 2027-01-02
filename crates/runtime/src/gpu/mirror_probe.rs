@@ -376,7 +376,7 @@ mod win {
             std::thread::sleep(std::time::Duration::from_secs(PROBE_SECS));
             unsafe { TerminateProcess(GetCurrentProcess(), TIMED_OUT) };
         });
-        // (Also: no Streamline in it.)
+        // (`step` speaks in this process.)
         crate::gpu::upscale::HELPER.store(true, std::sync::atomic::Ordering::Relaxed);
         let say = step;
         let end = |code: u32| -> ! {
