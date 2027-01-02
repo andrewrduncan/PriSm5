@@ -14238,12 +14238,22 @@ struct ZeroFill {
 pub static APPLIED_FILLS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The metadata blocks with a fill kept so, the address of the image it was applied to, the frame
-/// of that and the image's `applied_shape`, by `Filled`'s hash: a target's bind looks for one without the cache's lock. A block another
-/// displaced is not found by a target (a read asks the cache itself).
-static APPLIED_AT: [[std::sync::atomic::AtomicU64; 4]; 256] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 256];
+/// of that and the image's `applied_shape`, by `Filled`'s hash: a target's bind looks for one
+/// without the cache's lock. A block that others displaced is not found by a target (a read asks
+/// the cache itself), so a hash has several places (`tune filled_ways`), the oldest given up.
+/// Changed under the cache's lock alone.
+static APPLIED_AT: [[[std::sync::atomic::AtomicU64; 4]; APPLIED_WAYS]; 256] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; APPLIED_WAYS] }; 256];
 
-fn applied_slot(meta: u64) -> &'static [std::sync::atomic::AtomicU64; 4] {
-    &APPLIED_AT[((meta >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize]
+const APPLIED_WAYS: usize = 4;
+
+fn applied_places(meta: u64) -> &'static [[std::sync::atomic::AtomicU64; 4]] {
+    let set = ((meta >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+    &APPLIED_AT[set][..(super::tune::filled_ways() as usize).clamp(1, APPLIED_WAYS)]
+}
+
+/// The place of `meta`, if it has one.
+fn applied_slot(meta: u64) -> Option<&'static [std::sync::atomic::AtomicU64; 4]> {
+    applied_places(meta).iter().find(|s| meta != 0 && s[0].load(std::sync::atomic::Ordering::Acquire) == meta)
 }
 
 /// How many fills `Images::applied_fills` keeps.
@@ -14361,8 +14371,8 @@ fn an_image_of_another_size_or_format_is_another_image() {
 /// (`other_image`, `Images::applied_fills`), in this frame or the last.
 pub(super) fn applied_elsewhere(meta: u64, key: &ImageKey) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
-    let s = applied_slot(meta);
-    meta != 0 && s[0].load(Acquire) == meta && other_image((s[1].load(Relaxed), s[3].load(Relaxed)), (key.base, applied_shape(key))) && super::FRAMES.load(Relaxed).saturating_sub(s[2].load(Relaxed)) <= 1
+    let Some(s) = applied_slot(meta) else { return false };
+    other_image((s[1].load(Relaxed), s[3].load(Relaxed)), (key.base, applied_shape(key))) && super::FRAMES.load(Relaxed).saturating_sub(s[2].load(Relaxed)) <= 1
 }
 
 /// Guest ranges mapped anew, each with `WRITE_ORDER` then, and that number of the newest one left
@@ -19642,7 +19652,10 @@ impl Images {
         let fill = LooseFill { word, len: 4, frame: now, doubted: false };
         self.applied_fills.insert(meta, AppliedFill { fill, by, order: WRITE_ORDER.load(Relaxed) });
         APPLIED_KEPT.store(self.applied_fills.len() as u64, Release);
-        let s = applied_slot(meta);
+        // (Its own place, a free one, or that of the oldest fill.)
+        let s = applied_slot(meta).unwrap_or_else(|| applied_places(meta).iter().min_by_key(|s| if s[0].load(Relaxed) == 0 { 0 } else { s[2].load(Relaxed) + 1 }).unwrap());
+        // (No block's while its words change: a look in between finds none.)
+        s[0].store(0, Release);
         s[1].store(by.base, Relaxed);
         s[2].store(now, Relaxed);
         s[3].store(applied_shape(&by), Relaxed);
@@ -19651,10 +19664,12 @@ impl Images {
 
     /// The kept fill of `meta` holds no longer: taken, or its block written.
     fn drop_applied(&mut self, meta: u64) {
-        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        use std::sync::atomic::Ordering::Release;
         self.applied_fills.remove(&meta);
-        APPLIED_KEPT.store(self.applied_fills.len() as u64, std::sync::atomic::Ordering::Release);
-        let _ = applied_slot(meta)[0].compare_exchange(meta, 0, AcqRel, Relaxed);
+        APPLIED_KEPT.store(self.applied_fills.len() as u64, Release);
+        if let Some(s) = applied_slot(meta) {
+            s[0].store(0, Release);
+        }
     }
 
     /// Image `k` goes, last written at `order`: a kept fill of its metadata block from before that
@@ -31031,20 +31046,26 @@ mod promote_tests {
         let far = ImageKey { base: by.base + 0x10000, ..by };
         let metas: Vec<u64> = (0..300u64).map(|i| 0x7c00_0000 + i * 0x1000).collect();
         let found = || metas.iter().filter(|&&m| applied_elsewhere(m, &far)).count();
-        let slots = || metas.iter().filter(|&&m| applied_slot(m)[0].load(SeqCst) == m).count();
-        with(|im| {
-            metas.iter().for_each(|&m| im.keep_applied(m, 0, by));
-            assert!(found() > 0 && found() == slots());
-            assert!(!metas.iter().any(|&m| applied_elsewhere(m, &by)), "its own image looks for none");
-            super::super::FRAMES.fetch_add(2, SeqCst);
-            assert_eq!(found(), 0, "too old to count, still kept");
-            assert!(im.applied_fills.len() >= 256 && slots() > 0);
-            im.keep_applied(0x7f00_0000, 0, by);
-            assert_eq!((im.applied_fills.len(), slots()), (1, 0), "the old ones and their places are gone");
-            assert!(applied_elsewhere(0x7f00_0000, &far));
-            im.drop_applied(0x7f00_0000);
-            assert!(!applied_elsewhere(0x7f00_0000, &far));
-        });
+        let slots = || metas.iter().filter(|&&m| applied_slot(m).is_some()).count();
+        for ways in [1, 8] {
+            assert!(super::super::tune::set("filled_ways", ways));
+            with(|im| {
+                metas.iter().for_each(|&m| im.keep_applied(m, 0, by));
+                // (One place a hash: others of a block's hash displace it, and nobody looks for it.)
+                let all = found() == metas.len() && slots() == metas.len();
+                assert_eq!(all, ways > 1, "{ways} places: none displaced by another of its hash");
+                assert!(!metas.iter().any(|&m| applied_elsewhere(m, &by)), "its own image looks for none");
+                super::super::FRAMES.fetch_add(2, SeqCst);
+                assert_eq!(found(), 0, "too old to count, still kept");
+                assert!(im.applied_fills.len() >= 256 && slots() > 0);
+                im.keep_applied(0x7f00_0000, 0, by);
+                assert_eq!((im.applied_fills.len(), slots()), (1, 0), "the old ones and their places are gone");
+                assert!(applied_elsewhere(0x7f00_0000, &far));
+                im.drop_applied(0x7f00_0000);
+                assert!(!applied_elsewhere(0x7f00_0000, &far));
+            });
+        }
+        assert!(super::super::tune::set("filled_ways", 1));
     }
 
     /// A block view whose stores go into its texture (`placed`) is moved out of video memory and
