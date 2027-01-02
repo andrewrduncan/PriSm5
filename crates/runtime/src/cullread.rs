@@ -6,8 +6,8 @@
 //!
 //! Each frame the GPU clears the records (`cs_memset32`) and the culls (237 dispatches a frame
 //! on the graphics queue at Forlorn Outpost, recorded in parallel chunks) add the counts. The
-//! title submits them earlier in the frame and reads them without a fence: the console's GPU has
-//! run them by then. Ours runs behind and its write-backs land batch by batch, so a read could
+//! title submits them earlier in the frame and waits for a label of the culls' before it reads
+//! them (eboot+0xab6107 and +0xab6155). Ours runs behind and its write-backs land batch by batch, so a read could
 //! find the clear's zeros or part of the counts, and a visible object read 0 for one frame: in
 //! the intro cutscene the enclosing box missed the depth pre-pass, its colour pass (depth
 //! EQUAL) drew nothing and the sky flashed (FINDINGS 2026-11-14); at Forlorn Outpost wall pieces
@@ -25,14 +25,15 @@
 //! The view masks (2026-11-15): the title's frustum culling also runs on the GPU. Per object set
 //! a dispatch (eboot+0xa1f930) writes four bit masks (a bit an object) and publishes them in the
 //! set's block of the render context's table (slots 0-3; shadow views use slots 4+ and 0x18+).
-//! The CPU then walks them without a fence: the index culls (eboot+0xa1f560: a dispatch and an
+//! The CPU then waits for the pass's label and walks them: the index culls (eboot+0xa1f560: a dispatch and an
 //! argument record per set bit, in bit order), the reads above (eboot+0xa1f020, the same
-//! numbering) and the draws (eboot+0xa1f290). The console's GPU has run that small dispatch long
-//! before; ours writes the masks back a batch later, so a walk could find part of a mask and bits
+//! numbering) and the draws (eboot+0xa1f290). Ours passed such a label on before the masks where a
+//! command processor of ours waited on it too (until 2027-01-01, `tune fe2_cpw_waited`), so a walk could find part of a mask and bits
 //! landed during or after it: the culls numbered fewer objects than the reads and draws (records
 //! past them blank, later ones shifted), and walls went missing for a frame or were drawn with
-//! other objects' triangles (the user's 0.1.0 videos 3 and 4). Each walk now first waits for the
-//! GPU work in flight that writes the masks it reads (`wait_masks`).
+//! other objects' triangles (the user's 0.1.0 videos 3 and 4). The culls' and the reads' walks
+//! first wait for the GPU work in flight that writes the masks they read (`wait_masks`); the
+//! draws' only on Metal, the label being enough since (`titlefix`).
 //!
 //! One array is read (0x1008a9ea10) where this was measured.
 //!
@@ -532,6 +533,7 @@ pub extern "sysv64" fn mask_wait_read(regs: *const u64, _arg: u32) {
 }
 
 guest! {
+#[cfg_attr(not(gpu_metal), allow(dead_code))] // (Metal's title fix and the Mac's native title code.)
 /// The title's draws of one object set's pass (eboot+0xa1f290, its entry: rdi the set, rsi the
 /// render context, rdx the draw pass's descriptor): the pass's view mask and, with GPU culling,
 /// the cull pass's.

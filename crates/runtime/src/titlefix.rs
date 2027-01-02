@@ -194,8 +194,8 @@ const FIXES: &[Fix] = &[
     // The title's CPU walks of its GPU frustum culling masks (`cullread`, the view masks): the
     // index culls per object set (eboot+0xa1f560, `cmp qword ptr [rdi+38h],0`), the culling reads
     // per set (eboot+0xa1f020, `push rbp; mov rbp,rsp; push r15`) and the draws per set
-    // (eboot+0xa1f290, `push r14; push rbx; mov rax,rdi`) first wait for the GPU's writes of the
-    // masks they walk ...
+    // (eboot+0xa1f290, `push r14; push rbx; mov rax,rdi`; on Metal only) first wait for the GPU's
+    // writes of the masks they walk ...
     Fix {
         name: "view masks walked after the GPU's writes (culls)",
         offset: 0xa1f560,
@@ -216,6 +216,12 @@ const FIXES: &[Fix] = &[
         only_with: None,
         tool_only: false,
     },
+    // (The title itself waits for a label behind the culling's write-back before the draws walk. We
+    // passed that label on before its results where a command processor of ours waited on it too;
+    // since 2027-01-01 it comes with them (`tune fe2_cpw_waited`). Behind the equipment menu, label
+    // writes without their results: 2,157 of 2,878 in the old order (3), 0 of 15,014 as they go now.
+    // The culls' and reads' labels had none in either order, so their waits stay. Metal: not tried.)
+    #[cfg(gpu_metal)]
     Fix {
         name: "view masks walked after the GPU's writes (draws)",
         offset: 0xa1f290,
@@ -789,7 +795,9 @@ mod tests {
         let none: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| false)).collect();
         let inherited: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| true)).collect();
         assert_eq!(none, inherited);
-        assert_eq!(none.iter().filter(|&&on| on).count(), if cfg!(target_os = "macos") { 27 } else { 24 });
+        assert_eq!(none.iter().filter(|&&on| on).count(), if cfg!(target_os = "macos") { 27 } else { 24 } - !cfg!(gpu_metal) as usize);
+        // (The title's own wait before its draws' mask walks is enough where labels come with their results.)
+        assert_eq!(FIXES.iter().any(|f| f.name.ends_with("(draws)")), cfg!(gpu_metal));
         for (fix, &on) in FIXES.iter().zip(&none) {
             assert_eq!(on, !fix.tool_only, "{}", fix.name);
         }
