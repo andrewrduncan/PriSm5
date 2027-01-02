@@ -125,7 +125,7 @@ pub mod tune {
         Tunable { name: "skip_copies", env: "DS_SKIP_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "zero_fill_clears", env: "DS_ZERO_FILL_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "flip_async", env: "DS_FLIP_ASYNC", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "wait_ahead", env: "DS_WAIT_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "wait_ahead", env: "DS_WAIT_AHEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "marks_unlocked", env: "DS_MARKS_UNLOCKED", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lock_relief", env: "DS_LOCK_RELIEF", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "prep_pool", env: "DS_PREP_POOL", default: 2, value: AtomicU64::new(UNSET) },
@@ -3455,8 +3455,13 @@ pub mod tune {
     /// `ahead::prepare_here`; compute queue 0x50 waits ~40 ms per frame on
     /// graphics labels, then records ~800 commands the graphics command
     /// processor waits for), checked when used as any preparation made
-    /// ahead (`ahead::take`): 1 the compute queues' command processors, 2
-    /// the graphics one too (it wakes later from its waits, ~0.3 ms).
+    /// ahead (`ahead::take`): 0 none (since 2027-01-02), 1 the compute
+    /// queues' command processors, 2 the graphics one too (it wakes later
+    /// from its waits, ~0.3 ms). Measured by turns with 1 against 0: no
+    /// difference in an open world, driving (two starts, within 0.4 ms of 73)
+    /// or standing (0.0 of 56); 83 % of the stages were let go unused there as their
+    /// run went to the parallel workers, which prepare their own. In a title
+    /// that used 98 % of them they took 0.08 ms a frame and the scan 0.07.
     #[inline]
     pub fn wait_ahead_for(compute: bool) -> bool {
         match get(WAIT_AHEAD) {
