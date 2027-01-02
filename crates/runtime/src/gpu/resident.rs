@@ -3244,11 +3244,6 @@ pub fn spare_line() -> String {
         0 => String::new(),
         n => format!("    mirror pages refused: {} pages in {n} placements, read as zeros until they are placed again\n", PAGES_REFUSED[1].load(Ordering::Relaxed)),
     };
-    #[cfg(gpu_vulkan)]
-    let system = match super::vk::MIRROR_FROM_RESERVE.load(Ordering::Relaxed) {
-        0 => system,
-        n => system + &format!("    the mirror's blocks given out of the reserve of the PC's memory: {n} ({} MiB in all)\n", n * block_bytes() >> 20),
-    };
     let system = system + &short;
     if made == 0 && refused == 0 {
         return system;

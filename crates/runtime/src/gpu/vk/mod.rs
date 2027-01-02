@@ -3107,37 +3107,6 @@ pub fn system_can_take(size: u64) -> bool {
 const SYSTEM_CAP: u64 = 8 << 30;
 const SYSTEM_SPARE: u64 = 2 << 30;
 
-/// What a heap of `budget` bytes keeps free of the fallback's memory: `SYSTEM_SPARE` or an eighth,
-/// the larger; for a page of the mirror `reserve` less (`tune mirror_reserve`), but never under
-/// 1.5 GiB. (Not further: with 790 MiB left a submission failed and the card was lost, 2026-12-13;
-/// with 1.4 GiB left what the kernel moved out of video memory filled the rest, 2026-12-18.)
-fn system_spare(budget: u64, reserve: Option<u64>) -> u64 {
-    const LEAST: u64 = 1536 << 20;
-    let spare = SYSTEM_SPARE.max(budget / 8);
-    reserve.map_or(spare, |r| spare.saturating_sub(r).max(LEAST))
-}
-
-/// Blocks the mirror got from that reserve, where an image would have been refused (status).
-pub static MIRROR_FROM_RESERVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[cfg(test)]
-mod system_spare_tests {
-    #[test]
-    fn a_page_of_the_mirror_takes_a_bounded_part_of_the_spare() {
-        use super::system_spare;
-        let mib = 1u64 << 20;
-        // (As before without it, whatever the heap.)
-        assert_eq!([8192, 13600, 24576].map(|b| system_spare(b * mib, None)), [2048 * mib, 2048 * mib, 3072 * mib]);
-        assert_eq!(system_spare(13600 * mib, Some(0)), 2048 * mib);
-        // (GTA VI's refusal: 11,974 of 13,600 MiB used, 8 asked.)
-        let fits = |used: u64, reserve| (used + 8) * mib + system_spare(13600 * mib, reserve) <= 13600 * mib;
-        assert!(!fits(11974, None) && fits(11974, Some(512 * mib)));
-        // (Never under 1.5 GiB, however much is asked for.)
-        assert!(fits(12056, Some(512 * mib)) && !fits(12057, Some(512 * mib)) && !fits(12057, Some(4096 * mib)));
-        assert_eq!(system_spare(24576 * mib, Some(512 * mib)), 2560 * mib);
-    }
-}
-
 /// The PC's memory free when first asked, before the title has taken its own (0: not known).
 fn free_at_start() -> u64 {
     static FREE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -3632,7 +3601,6 @@ impl Ctx {
         }
         let held = SYSTEM_STATS[0].load(Relaxed);
         let mut room = held + size <= SYSTEM_CAP;
-        let mut from_reserve = false;
         if limit::now() != 0 && !limit::system_takes(class, held, size, free_at_start(), SYSTEM_CAP, super::exec::commit_left().map(|c| c.0)) {
             room = false;
             SYSTEM_FULL_MS.store(gate_clock_ms(), Relaxed);
@@ -3644,9 +3612,7 @@ impl Ctx {
         // 8 GB of GTT got no fallback past 4 GB of GTT in use, and Demon's Souls no HUD for 70 s.)
         if let Some((dev, host, sizes, granted)) = if room { self.heap_budgets() } else { None } {
             if let Some((used, budget)) = host {
-                let fits = |reserve| used + size + system_spare(budget, reserve) <= budget;
-                from_reserve = mirror && !fits(None) && fits(Some(super::tune::mirror_reserve()));
-                room = fits(None) || from_reserve;
+                room = used + size + SYSTEM_SPARE.max(budget / 8) <= budget;
                 if !room {
                     note_system_no(mirror, "the host heap's spare", used, budget, size);
                 }
@@ -3673,9 +3639,6 @@ impl Ctx {
         match r {
             Ok(m) => {
                 track_mem(m, Some("system memory for want of video memory"), std::panic::Location::caller(), size, self.is_local(ty));
-                if from_reserve && MIRROR_FROM_RESERVE.fetch_add(1, Relaxed) == 0 {
-                    crate::info!("resident: the mirror's first block from the reserve of the PC's memory (tune mirror_reserve)");
-                }
                 Some((m, ty))
             }
             Err(e) => {

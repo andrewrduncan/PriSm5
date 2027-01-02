@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 374] = [
+    static ALL: [Tunable; 373] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -440,7 +440,6 @@ pub mod tune {
         // +0.33 ms a frame (+-0.22), 2027-01-01. For the packs that need it.)
         Tunable { name: "alias_clears", env: "DS_ALIAS_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "rewind_marks", env: "DS_REWIND_MARKS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
-        Tunable { name: "mirror_reserve", env: "DS_MIRROR_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2077,7 +2076,6 @@ pub mod tune {
     const SEARCH_PLACE: usize = 366;
     const FILL_KIN: usize = 369;
     const REWIND_MARKS: usize = 372;
-    const MIRROR_RESERVE: usize = 373;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
     /// for it first. Live.
@@ -2664,7 +2662,6 @@ pub mod tune {
         assert_eq!(ALL[LINEAR_GIVEBACK].name, "linear_giveback");
         assert_eq!(ALL[FILL_KIN].name, "fill_kin");
         assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
-        assert_eq!(ALL[MIRROR_RESERVE].name, "mirror_reserve");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[REWIND_MARKS].name, "rewind_marks");
@@ -3798,15 +3795,6 @@ pub mod tune {
     #[inline]
     pub fn fill_kin() -> bool {
         get(FILL_KIN) != 0
-    }
-
-    /// MiB of what the card's part of the PC's memory keeps free (`vk::system_spare`) that a page of
-    /// the mirror may take, at most 512: refused, the page is read as zeros (GTA VI's film, 6 of 25
-    /// starts of 2027-01-01, some seconds each). An image refused is only made again or drawn from
-    /// elsewhere, so the images keep off it. 0: the mirror too. Live.
-    #[inline]
-    pub fn mirror_reserve() -> u64 {
-        get(MIRROR_RESERVE).min(512) << 20
     }
 
     /// Microseconds such a worker sleeps before each further look
