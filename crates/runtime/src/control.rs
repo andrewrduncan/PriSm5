@@ -99,9 +99,16 @@ pub const COMMANDS: &[&str] = &[
 
 /// `n` bytes of this process's own memory at `a` that is not the title's (a title thread's
 /// stack, which is an allocation of ours); None: not all of it is there.
+#[cfg(unix)]
 fn host_bytes(a: u64, n: usize) -> Option<Vec<u8>> {
     let mut b = vec![0u8; n];
     (unsafe { ::platform::sys::read_memory(a, b.as_mut_ptr().cast(), n) } == n as isize).then_some(b)
+}
+
+/// (Windows: not read; the file keeps a hole there.)
+#[cfg(not(unix))]
+fn host_bytes(_: u64, _: usize) -> Option<Vec<u8>> {
+    None
 }
 
 /// `memsave`: guest memory [a, a+n) to the run directory, 64 KiB at a time (holes in the file where
