@@ -6608,43 +6608,6 @@ fn import_union() -> bool {
     *ON.get_or_init(|| std::env::var("DS_IMPORT_UNION").ok().as_deref() != Some("0"))
 }
 
-/// The window `want` of an import for `binding`, cut where a listed window of more than `large`
-/// bytes begins or ends that the binding does not reach into: still one window per page, and the
-/// large one is not imported again. A pool that grows a little at a time had all of it, 750 MiB,
-/// imported again at each step, its last pages sharing a window with the new ones (Modern
-/// Warfare 4: 406 times in 116 s, 49 s of them in the driver, 2027-01-02). Smaller windows are
-/// joined as before, so that they stay few.
-fn window_beside(listed: &[(u64, u64)], binding: (u64, u64), want: (u64, u64), large: u64) -> (u64, u64) {
-    listed.iter().filter(|&&(s, e)| e - s > large).fold(want, |(lo, hi), &(s, e)| {
-        if e <= binding.0 {
-            (lo.max(e), hi)
-        } else if binding.1 <= s {
-            (lo, hi.min(s))
-        } else {
-            (lo, hi)
-        }
-    })
-}
-
-/// Imports whose window was cut beside a large one (`window_beside`).
-static IMPORTS_BESIDE: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(test)]
-#[test]
-fn a_pool_that_grows_is_not_imported_again_from_its_start() {
-    const M: u64 = 1 << 20;
-    let large = 16 * M;
-    // The pool so far ends in the middle of a 16 MiB block; the new buffer lies behind its end.
-    assert_eq!(window_beside(&[(0, 740 * M)], (741 * M, 742 * M), (736 * M, 752 * M), large), (740 * M, 752 * M));
-    // In front of a large one likewise, and between two.
-    assert_eq!(window_beside(&[(8 * M, 100 * M)], (M, 2 * M), (0, 16 * M), large), (0, 8 * M));
-    assert_eq!(window_beside(&[(0, 34 * M), (40 * M, 99 * M)], (35 * M, 36 * M), (32 * M, 48 * M), large), (34 * M, 40 * M));
-    // A buffer across its end needs one window over both.
-    assert_eq!(window_beside(&[(0, 740 * M)], (739 * M, 742 * M), (736 * M, 752 * M), large), (736 * M, 752 * M));
-    // A small window is joined, as before.
-    assert_eq!(window_beside(&[(736 * M, 740 * M)], (741 * M, 742 * M), (736 * M, 752 * M), large), (736 * M, 752 * M));
-}
-
 /// Windows imported over the same pages before one (start..end, the last listed) that
 /// contains them: replaced by it, dropped as cold windows are (`drop_cold_imports`; their pages
 /// are mapped by the new window, which covers them: `reimport_dropped` buries them once no
@@ -6925,15 +6888,6 @@ fn import_once(base: u64, size: u64, window: u64, narrow: bool) -> Option<Option
     // stale block data, at random by which window each binding found first, 2026-12-08).
     let union = import_union() && (window == window_bytes() || narrow);
     if union {
-        // (A large one the binding itself does not reach is left as it is: the new window ends at it.)
-        if super::tune::import_beside() {
-            let listed: Vec<(u64, u64)> = spans_read().iter().filter(|s| s.valid && s.start < hi && lo < s.end).map(|s| (s.start, s.end)).collect();
-            let beside = window_beside(&listed, (base, base + size), (lo, hi), window_bytes());
-            if beside != (lo, hi) {
-                IMPORTS_BESIDE.fetch_add(1, Ordering::Relaxed);
-                (lo, hi) = beside;
-            }
-        }
         loop {
             let (l, h) = spans_read().iter().filter(|s| s.valid && s.start < hi && lo < s.end).fold((lo, hi), |(l, h), s| (l.min(s.start), h.max(s.end)));
             if (l, h) == (lo, hi) {
@@ -38349,10 +38303,9 @@ pub fn status() -> String {
         )
         + &format!("    {}\n", crate::mem::commit_census())
         + &format!(
-            "    guest memory imports: {} ({} MiB), {} cut beside a large window (`tune import_beside`), {} over several mappings, {} dropped after remapping ({} freed, {} MiB; {} waiting); memory: {}\n",
+            "    guest memory imports: {} ({} MiB), {} over several mappings, {} dropped after remapping ({} freed, {} MiB; {} waiting); memory: {}\n",
             IMPORTS.load(Ordering::Relaxed),
             IMPORT_BYTES.load(Ordering::Relaxed) >> 20,
-            IMPORTS_BESIDE.load(Ordering::Relaxed),
             IMPORTS_MULTI.load(Ordering::Relaxed),
             IMPORTS_STALE.load(Ordering::Relaxed),
             SPANS_FREED[0].load(Ordering::Relaxed),

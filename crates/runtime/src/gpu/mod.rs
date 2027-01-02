@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 380] = [
+    static ALL: [Tunable; 379] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -446,7 +446,6 @@ pub mod tune {
         Tunable { name: "volume_reloads", env: "DS_VOLUME_RELOADS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "push_room", env: "DS_PUSH_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "chunk_snaps", env: "DS_CHUNK_SNAPS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "import_beside", env: "DS_IMPORT_BESIDE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "sample_locations", env: "DS_SAMPLE_LOCATIONS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_orders", env: "DS_STORE_ORDERS", default: 1, value: AtomicU64::new(UNSET) },
     ];
@@ -1170,7 +1169,7 @@ pub mod tune {
         get(SAMPLE_LOCATIONS) != 0
     }
 
-    const SAMPLE_LOCATIONS: usize = 378;
+    const SAMPLE_LOCATIONS: usize = 377;
     const OPEN_LENGTHS: usize = 208;
     const STILL_READS: usize = 209;
     const KEEP_READ: usize = 279;
@@ -2227,7 +2226,7 @@ pub mod tune {
 
     const ALIAS_CLEARS: usize = 371;
     const CHUNK_SNAPS: usize = 376;
-    const STORE_ORDERS: usize = 379;
+    const STORE_ORDERS: usize = 378;
 
     /// Image stores follow the T#'s channel order in the integer and signed formats too
     /// (`images::storage_order`). 0: those are stored in memory's order, as before 2027-01-02.
@@ -2245,14 +2244,6 @@ pub mod tune {
         get(CHUNK_SNAPS) != 0
     }
 
-
-    /// An import next to a large listed window ends at it instead of importing it again with the new
-    /// pages (`exec::window_beside`). 0: joined, as before. Live.
-    pub fn import_beside() -> bool {
-        get(IMPORT_BESIDE) != 0
-    }
-
-    const IMPORT_BESIDE: usize = 377;
     /// A layer cleared by its metadata alone and read where the cache has another image of the
     /// card's in its place: that image is cleared first (`Images::alias_clear`). 0: its old
     /// contents are read as the layer. Live.
@@ -2728,7 +2719,6 @@ pub mod tune {
         assert_eq!(ALL[VOLUME_RELOADS].name, "volume_reloads");
         assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
         assert_eq!(ALL[CHUNK_SNAPS].name, "chunk_snaps");
-        assert_eq!(ALL[IMPORT_BESIDE].name, "import_beside");
         assert_eq!(ALL[STORE_ORDERS].name, "store_orders");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
