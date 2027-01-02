@@ -2951,6 +2951,13 @@ pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
 /// The most draws of a packet drawn as one command (`Cp::draw_bundle`): a record each in the
 /// batch's prologue.
 const BUNDLE_MOST: u32 = 256;
+/// Whether all that a packet itself says lets its draws be one command (`Cp::draw_bundle`), for
+/// the plan of a run: a count of its own, and neither a first vertex nor a draw number in a register.
+fn may_bundle(draw: &Draw) -> bool {
+    matches!(*draw, Draw::IndirectMulti { max_count, count_address: None, locations, draw_index, .. }
+        if max_count <= BUNDLE_MOST && locations.base_vertex == 0 && draw_index.register(0).is_none())
+}
+
 /// Multi-draw packets with a fixed count (`tune bundle_draws`), by what became of them: drawn as one
 /// command, and why not: a register for the first vertex, for the draw number, for the start
 /// instance, a tessellated or joined stage, shared among workers, sizes, nothing writes the records
@@ -5305,7 +5312,7 @@ impl Cp {
                 progs.push(if matches!(node.op, Op::Dispatch(_)) { prog[2] as u64 } else { (prog[0] as u64 | (prog[1] as u64) << 32) & !LARGE });
                 draws.push(match node.op {
                     // (One command where its records stay on the GPU, `draw_bundle`.)
-                    Op::Draw(Draw::IndirectMulti { max_count, count_address: None, .. }) if !bundles || max_count > BUNDLE_MOST => max_count.clamp(1, 1 << 16),
+                    Op::Draw(ref d @ Draw::IndirectMulti { max_count, count_address: None, .. }) if !(bundles && may_bundle(d)) => max_count.clamp(1, 1 << 16),
                     _ => 1,
                 });
                 if large_own && large_packet(draws[draws.len() - 1], super::tune::multi_share() as u32) {
@@ -5314,8 +5321,8 @@ impl Cp {
                 }
                 match node.op {
                     Op::Draw(Draw::Indirect { indexed, offset, .. }) => args.push((draw_base + offset as u64, Draw::record_bytes(indexed))),
-                    Op::Draw(Draw::IndirectMulti { indexed, offset, max_count, count_address, stride, .. }) => {
-                        let whole = bundles && count_address.is_none() && max_count <= BUNDLE_MOST;
+                    Op::Draw(ref d @ Draw::IndirectMulti { indexed, offset, max_count, count_address, stride, .. }) => {
+                        let whole = bundles && may_bundle(d);
                         bundled |= whole;
                         cpu_args |= !whole;
                         // Its count (from memory) and its records at their
@@ -12380,6 +12387,16 @@ mod multi_run_tests {
         assert!(gfx.begins_run(op::DRAW_INDEX_AUTO) && gfx.begins_run(op::DRAW_INDEX_INDIRECT_MULTI) && gfx.begins_run(op::DRAW_INDIRECT_MULTI));
         assert!(!compute.begins_run(op::DRAW_INDEX_INDIRECT_MULTI) && !gfx.begins_run(op::SET_SH_REG));
         let mut scan = |end: u64| gfx.plan_scan(&Fetched { base, words: Vec::new(), live: false }, base, end, PAR_MAX);
+        // With bundles a packet is one command and its records stay on the GPU; one with its draw's
+        // number or first vertex in a register is drawn one by one, and counts and waits like it.
+        assert!(super::super::tune::set("bundle_draws", 3));
+        let s = scan(write(&[multi(0, 4), plain(), multi(100, 3)]));
+        assert_eq!((s.draws.to_vec(), s.bundled, s.cpu_args), (vec![1, 1, 1], true, false));
+        for body in [[0, 0, 0, 1 << 31 | 0x8C, 4, 0, 0, 20, 0], [0, 0x8C, 0, 0, 4, 0, 0, 20, 0]] {
+            let s = scan(write(&[packet(op::DRAW_INDEX_INDIRECT_MULTI, &body), plain()]));
+            assert_eq!((s.draws.to_vec(), s.bundled, s.cpu_args), (vec![4, 1], false, true), "{body:x?}");
+        }
+        assert!(super::super::tune::set("bundle_draws", 0));
         // Two multi-draws around a plain draw.
         let end = write(&[multi(0, 4), plain(), multi(100, 3)]);
         let s = scan(end);
