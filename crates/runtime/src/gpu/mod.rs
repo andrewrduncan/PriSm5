@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 377] = [
+    static ALL: [Tunable; 378] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -446,6 +446,7 @@ pub mod tune {
         Tunable { name: "volume_reloads", env: "DS_VOLUME_RELOADS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "push_room", env: "DS_PUSH_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "chunk_snaps", env: "DS_CHUNK_SNAPS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "store_orders", env: "DS_STORE_ORDERS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2216,6 +2217,15 @@ pub mod tune {
 
     const ALIAS_CLEARS: usize = 371;
     const CHUNK_SNAPS: usize = 376;
+    const STORE_ORDERS: usize = 377;
+
+    /// Image stores follow the T#'s channel order in the integer and signed formats too
+    /// (`images::storage_order`). 0: those are stored in memory's order, as before 2027-01-02.
+    /// Read where a program's resources are resolved: set it before the start.
+    #[inline]
+    pub fn store_orders() -> bool {
+        get(STORE_ORDERS) != 0
+    }
 
     /// A parallel run's chunk is recorded again when it reads a buffer an earlier chunk of the run
     /// writes from a copy made before its turn (`Exec::snapshot_as`, `Exec::pre_copy`'s shared
@@ -2699,6 +2709,7 @@ pub mod tune {
         assert_eq!(ALL[VOLUME_RELOADS].name, "volume_reloads");
         assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
         assert_eq!(ALL[CHUNK_SNAPS].name, "chunk_snaps");
+        assert_eq!(ALL[STORE_ORDERS].name, "store_orders");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[REWIND_MARKS].name, "rewind_marks");

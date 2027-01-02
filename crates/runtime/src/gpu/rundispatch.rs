@@ -360,7 +360,8 @@ pub fn conformance() -> i32 {
     (failed != 0) as i32
 }
 
-/// Image stores to the formats the host holds in another channel order (`images::HostLayout`): a
+/// Image stores to the formats the host holds in another channel order (`images::HostLayout`), and
+/// to those it holds as they are (the T#'s own order is then the view's or the program's part): a
 /// program stores a colour and loads it back through the same T#, then another reads the texel
 /// through a sampled view, in the T#'s order and in memory's. (What a load gives: the stored
 /// value in the format's bits, one for a constant.)
@@ -402,8 +403,8 @@ fn stored_images() -> Vec<(String, Result<(), String>)> {
         Ok(words(&d.run()?[0]).try_into().unwrap())
     };
     let mut done = Vec::new();
-    for (format, name, wide) in [(43, "11_11_10 float", false), (44, "10_10_10_2 unorm", true), (48, "10_10_10_2 uint", true), (133, "5_6_5", false), (134, "1_5_5_5", true), (135, "5_5_5_1", true), (136, "4_4_4_4", true)] {
-        let uint = format == 48;
+    for (format, name, wide) in [(43, "11_11_10 float", false), (44, "10_10_10_2 unorm", true), (48, "10_10_10_2 uint", true), (133, "5_6_5", false), (134, "1_5_5_5", true), (135, "5_5_5_1", true), (136, "4_4_4_4", true), (50, "2_10_10_10 unorm", true), (54, "2_10_10_10 uint", true), (60, "8_8_8_8 uint", true), (69, "16_16_16_16 uint", true), (75, "32_32_32_32 uint", true)] {
+        let uint = matches!(format, 48 | 54 | 60 | 69 | 75);
         // (Values each format holds apart from the others, in whichever channel they land.)
         let value: [u32; 4] = if uint { [3, 2, 1, 0] } else { [1.0f32, 0.5, 0.25, 0.0].map(f32::to_bits) };
         let one = if uint { 1 } else { 1.0f32.to_bits() };

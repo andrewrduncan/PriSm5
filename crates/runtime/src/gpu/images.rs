@@ -5028,6 +5028,33 @@ mod layout_tests {
         assert_eq!(super::shader_order(56, 0xFAC), 0);
     }
 
+    /// No format of two or more components drops the T#'s order on a store: the view holds it, or
+    /// the program does. (2_10_10_10 UINT dropped it: Silent Hill's HDR frame, red and blue swapped.)
+    #[test]
+    fn every_stored_format_follows_the_channel_order() {
+        use hal::Format as F;
+        let mut seen = 0;
+        for fmt in 1..=77u16 {
+            let Some(l) = super::img_layout(fmt).filter(|l| l.identity()) else { continue };
+            let four = matches!(fmt, 50..=61 | 65..=77);
+            let two = matches!(fmt, 14..=19 | 23..=29 | 62..=64);
+            if !four && !two {
+                continue;
+            }
+            seen += 1;
+            // (X and Z swapped; X and Y swapped.)
+            let sel = if four { 0xF2E } else { 0x225 };
+            let held = super::storage_order(l.format, sel);
+            match held {
+                Ok(F::B8G8R8A8_UNORM | F::A2R10G10B10_UNORM_PACK32) => assert_eq!(super::shader_order(fmt, sel), 0, "format {fmt}"),
+                _ => assert_eq!((held, super::shader_order(fmt, sel)), (Err(()), sel), "format {fmt} ({:?})", l.format),
+            }
+            // (Memory's own order, with constants for what the format lacks, needs nothing.)
+            assert_eq!(super::shader_order(fmt, if four { 0xFAC } else { 0x22C }), 0, "format {fmt}");
+        }
+        assert!(seen > 20, "{seen} formats");
+    }
+
     /// Formats held in another channel order: each stored component arrives in the host channel
     /// that holds the memory component its DST_SEL names, whatever the T#'s own order.
     #[test]
@@ -5816,6 +5843,10 @@ fn storage_order(f: hal::Format, dst_sel: u16) -> Result<hal::Format, ()> {
         // (One channel, read from any component: an alpha-only texture, DST_SEL 000X, stores the
         // alpha. Bink's movie planes in Insomniac's games are copied through such T#s.)
         F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT | F::R16_UNORM | F::R16_SNORM | F::R16_SFLOAT | F::R16_UINT | F::R16_SINT | F::R32_SFLOAT | F::R32_UINT | F::R32_SINT => 1,
+        // (Stored in memory's order whatever the T# says until 2027-01-02: Silent Hill copies its
+        // finished HDR frame through a BGRA-ordered 2_10_10_10 UINT, and had red and blue swapped.)
+        F::A2B10G10R10_UINT_PACK32 | F::R8G8B8A8_SINT | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R32G32B32A32_UINT | F::R32G32B32A32_SINT if super::tune::store_orders() => 4,
+        F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT | F::R16G16_SNORM | F::R16G16_UINT | F::R16G16_SINT | F::R32G32_SINT if super::tune::store_orders() => 2,
         _ => return Ok(f),
     };
     // (Each memory component from the first component that names it, or from none.)
