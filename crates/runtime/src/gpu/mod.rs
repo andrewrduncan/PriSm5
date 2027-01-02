@@ -3818,10 +3818,17 @@ pub mod tune {
 
     /// A GPU-written volume whose memory a buffer write covers takes its contents from there at its
     /// next use, as a flat image does (`Images::note_overwrites_marked`). 0: only fills known as
-    /// such reach a volume, as until 2027-01-02; any other write over it is lost. Live.
+    /// such reach a volume, as until 2027-01-02; any other write over it is lost. 1: loaded in the
+    /// command stream where the card can detile it, 2: always by the CPU after a drain. Live.
     #[inline]
     pub fn volume_reloads() -> bool {
         get(VOLUME_RELOADS) != 0
+    }
+
+    /// (See `volume_reloads`.)
+    #[inline]
+    pub fn volume_reloads_by_cpu() -> bool {
+        get(VOLUME_RELOADS) == 2
     }
 
     /// Two more builds of the fill kernels are buffer fills too: the pattern fill with its count

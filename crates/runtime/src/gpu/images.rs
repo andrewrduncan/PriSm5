@@ -15187,6 +15187,54 @@ impl DetilePlan {
     }
 }
 
+/// What detiling a whole volume of one mip on the card takes, its tiled bytes read where they lie
+/// from `base` on: a dispatch and a copy a slice. None: its layout is not the detiler's
+/// (`Layout3d::gpu_masks`), or larger than its offsets reach.
+fn volume_plan(lay: &tiling::Layout3d, base: u64) -> Option<DetilePlan> {
+    use rdna::kernels::{DETILE_LOCAL_SIZE, DETILE_PC_WORDS};
+    let (masks, size) = (lay.gpu_masks()?, lay.size());
+    let slice = (lay.width as u64 * lay.height as u64) << lay.elem_log2;
+    let slice_at = slice.next_multiple_of(16);
+    let l_total = slice_at * lay.depth as u64;
+    if slice == 0 || size > u32::MAX as u64 || l_total > u32::MAX as u64 {
+        return None;
+    }
+    let (lw, lh) = (lay.block_w.trailing_zeros(), lay.block_h.trailing_zeros());
+    let count = slice.div_ceil(4);
+    let groups = count.div_ceil(DETILE_LOCAL_SIZE as u64);
+    let gx = groups.min(65535);
+    let gy = groups.div_ceil(gx);
+    let l_at: Vec<u64> = (0..lay.depth as u64).map(|z| z * slice_at).collect();
+    let dispatches = (0..lay.depth)
+        .map(|z| {
+            let mut pc = [0u32; DETILE_PC_WORDS];
+            pc[0] = lay.slab_offset(z) as u32;
+            pc[1] = (l_at[z as usize] / 4) as u32;
+            pc[2] = lay.width;
+            pc[3] = lay.height;
+            pc[6] = lay.pitch_blocks();
+            pc[7] = lay.block_log2 | lw << 8 | lh << 16 | lay.elem_log2 << 24;
+            pc[8] = count as u32;
+            pc[9] = (gx * DETILE_LOCAL_SIZE as u64) as u32;
+            pc[10] = size as u32;
+            pc[11] = lay.slice_xor(z);
+            pc[12..28].copy_from_slice(&masks);
+            (pc.iter().flat_map(|w| w.to_le_bytes()).collect(), gx as u32, gy as u32)
+        })
+        .collect();
+    let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+    let regions = (0..lay.depth)
+        .map(|z| {
+            hal::BufferImageCopy::default()
+                .buffer_offset(l_at[z as usize])
+                .image_subresource(sub)
+                .image_offset(hal::Offset3D { x: 0, y: 0, z: z as i32 })
+                .image_extent(hal::Extent3D { width: lay.width, height: lay.height, depth: 1 })
+        })
+        .collect();
+    Some(DetilePlan { tiled: vec![(base, size, 0)], t_total: size, l_total, l_at, zero: (l_total, 0), regions, dispatches, detiled: slice * lay.depth as u64 })
+}
+
 /// The copy of a part's rows at `offset` of a buffer into its (mip, layer).
 fn part_region(lay: &tiling::Layout, block: bool, mip: usize, layer: u32, offset: u64) -> hal::BufferImageCopy {
     let m = &lay.mips[mip];
@@ -24056,6 +24104,23 @@ impl Images {
                 None => None,
             };
             let image = img.image;
+            if let Some((t, size)) = self.volume_layouts.get(k).copied() {
+                // (A gate has an entry a dispatch: `GATE_ARGS`, looked at above.)
+                let plan = (!super::tune::volume_reloads_by_cpu() && k.levels == 1 && !is_block(t.format) && host_bits_same(t.format) && img.gpu_parts.is_empty() && dropped(k) == 0)
+                    .then(|| elem_log2(t.format).and_then(|el| tiling::layout_3d_of(t.sw_mode, el, k.width, k.height, k.layers, 1, false)))
+                    .flatten()
+                    .and_then(|l| volume_plan(&l[0], k.base));
+                let Some(plan) = plan else {
+                    refused(2);
+                    return None;
+                };
+                if t.base != k.base || !super::cp::valid(k.base, size) || !crate::mem::host_readable(k.base, size) {
+                    refused(3);
+                    return None;
+                }
+                out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store: None, notes: over_notes(k.base), clear: None });
+                continue;
+            }
             let Some(t) = img.layout.filter(|_| !is_depth(k.format)) else {
                 refused(1);
                 return None;
@@ -31358,6 +31423,45 @@ mod refresh_completion_tests {
         assert_eq!(im.map[&key].overwritten, super::super::tune::volume_reloads());
         assert_eq!(im.zero_filled(base, size).len(), 1);
         assert!(!im.map[&key].overwritten && im.pending_overwrites == 0, "the fill cleared it");
+    }
+
+    /// A volume's plan for the card moves what the CPU's detiling moves: its push constants worked
+    /// through as the kernel does (`rdna::kernels::detile`), slice by slice, against `detile_slices`.
+    #[test]
+    fn a_volumes_plan_moves_what_the_cpu_detiles() {
+        let mut covered = 0;
+        for sw in [5u32, 9, 27] {
+            for el in 0..5u32 {
+                for (w, h, d) in [(128u32, 32u32, 64u32), (37, 29, 19), (160, 90, 20)] {
+                    let Some(lay) = tiling::layout_3d_of(sw, el, w, h, d, 1, false) else { continue };
+                    let lay = &lay[0];
+                    let Some(plan) = volume_plan(lay, 0x10_0000) else { continue };
+                    covered += 1;
+                    let size = lay.size() as usize;
+                    let src: Vec<u8> = (0..size as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+                    assert_eq!((plan.in_place(0x10_0000), plan.dispatches.len(), plan.regions.len()), (Some(size as u64), d as usize, d as usize));
+                    let e = 1usize << el;
+                    let slice = (w * h) as usize * e;
+                    let mut want = vec![0u8; slice * d as usize];
+                    lay.detile_slices(&src, 0, d, &mut want);
+                    for (z, (pc, gx, gy)) in plan.dispatches.iter().enumerate() {
+                        let pc: Vec<u32> = pc.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+                        assert!(*gx as u64 * *gy as u64 * rdna::kernels::DETILE_LOCAL_SIZE as u64 >= pc[8] as u64 && pc[8] as usize * 4 >= slice);
+                        assert_eq!((pc[1] as u64 * 4, plan.regions[z].image_offset.z), (plan.l_at[z], z as i32));
+                        let (bw, bh) = (1u32 << (pc[7] >> 8 & 255), 1u32 << (pc[7] >> 16 & 255));
+                        for y in 0..h {
+                            for x in 0..w {
+                                let inner = (0..16).fold(0u32, |a, i| a | ((pc[12 + i] & (x % bw | (y % bh) << 16)).count_ones() & 1) << i) ^ pc[11];
+                                let from = (pc[0] + ((y / bh * pc[6] + x / bw) << (pc[7] & 255)) + inner) as usize;
+                                let to = z * slice + (y * w + x) as usize * e;
+                                assert_eq!(src[from..from + e], want[to..to + e], "swizzle {sw}, element 2^{el}, {w}x{h}x{d} at ({x}, {y}, {z})");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(covered >= 12, "{covered} layouts covered");
     }
 
     /// The same volume with `tune volume_reloads`: any buffer write that covers it marks it for a
