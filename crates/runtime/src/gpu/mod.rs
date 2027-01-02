@@ -2098,7 +2098,6 @@ pub mod tune {
     const SEARCH_PLACE: usize = 366;
     const FILL_KIN: usize = 369;
     const REWIND_MARKS: usize = 372;
-    const MIRROR_RESERVE: usize = 373;
     const VOLUME_RELOADS: usize = 375;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
