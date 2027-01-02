@@ -443,8 +443,8 @@ pub mod tune {
         // (On: where a title sends such packets, 5.1 ms a frame shorter, 7 of 7 pairs in two starts;
         // no effect in two titles without any it can take, 2027-01-02. Not on macOS: never run there.)
         Tunable { name: "bundle_draws", env: "DS_BUNDLE_DRAWS", default: if cfg!(target_os = "macos") { 0 } else { 3 }, value: AtomicU64::new(UNSET) },
-        Tunable { name: "push_room", env: "DS_PUSH_ROOM", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "volume_reloads", env: "DS_VOLUME_RELOADS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "push_room", env: "DS_PUSH_ROOM", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -571,7 +571,7 @@ pub mod tune {
     pub fn push_room() -> bool {
         get(PUSH_ROOM) != 0
     }
-    const PUSH_ROOM: usize = 374;
+    const PUSH_ROOM: usize = 375;
 
     /// Each lane of a store marks its own words in the written-bit map, after a look whether they
     /// are marked (`rdna::translate::Spec::marks_lean`); 0: the subgroup's lanes combine theirs.
@@ -2098,7 +2098,7 @@ pub mod tune {
     const SEARCH_PLACE: usize = 366;
     const FILL_KIN: usize = 369;
     const REWIND_MARKS: usize = 372;
-    const VOLUME_RELOADS: usize = 375;
+    const VOLUME_RELOADS: usize = 374;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
     /// for it first. Live.
