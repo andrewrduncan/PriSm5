@@ -626,6 +626,11 @@ fn write_input_buffer(dir: &std::path::Path, name: &str, base: u64, declared: u6
     }
 }
 
+/// An array `dump_inputs` saves whole: more than the 8 layers saved one by one, 4 Mi texels at most.
+fn small_array(ty: u32, width: u32, height: u32, depth: u32) -> bool {
+    ty == 13 && depth > 8 && width as u64 * height as u64 * depth as u64 <= 4 << 20
+}
+
 fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s: &mut String) {
     if !super::exec::enabled() || !inputs_listed(addr) {
         return;
@@ -687,6 +692,23 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
                     Err(e) => {
                         let _ = writeln!(s, "      input: {name}_l{l} failed: {e}");
                     }
+                }
+            }
+            continue;
+        }
+        // (An array of many small pictures in one file, layer after layer: a light's map of shadow
+        // tiles is one of 256.)
+        if small_array(t.ty, t.width, t.height, t.depth) {
+            let layers: Result<Vec<_>, String> = super::images::with(|im| (t.base_array as u32..t.depth as u32).map(|l| im.snapshot_layer(t, l)).collect());
+            match layers {
+                Ok(all) if !all.is_empty() => {
+                    let k = &all[0].0;
+                    let _ = std::fs::write(dir.join(format!("{name}_a{}_{}x{}x{}.raw", all.len(), k.width, k.height, super::images::texel_bytes(k.format))), all.iter().flat_map(|(_, raw)| raw.iter().copied()).collect::<Vec<u8>>());
+                    let _ = writeln!(s, "      input: {name} from all {} layers of its {:?} image", all.len(), k.format);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = writeln!(s, "      input: {name} failed: {e}");
                 }
             }
             continue;
@@ -1813,5 +1835,18 @@ mod cost_tests {
         assert_eq!((at(3, 9, ""), at(3, 10, "x")), (String::new(), String::new()));
         assert_eq!(looks, 3);
         assert_eq!([None, Some("1"), Some("0"), Some("all")].map(zeros_of), [Zeros::Once, Zeros::Once, Zeros::Off, Zeros::EveryDraw]);
+    }
+}
+
+#[cfg(test)]
+mod small_array_tests {
+    /// A light's map of shadow tiles is saved whole; an array of full pictures, or one whose layers
+    /// are saved one by one, is not.
+    #[test]
+    fn only_arrays_of_small_pictures_are_saved_whole() {
+        assert!(super::small_array(13, 96, 54, 256));
+        assert!(!super::small_array(13, 3840, 2176, 8));
+        assert!(!super::small_array(13, 768, 768, 128));
+        assert!(!super::small_array(10, 96, 54, 256), "a volume has its own way");
     }
 }
