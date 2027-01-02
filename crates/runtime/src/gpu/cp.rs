@@ -2961,15 +2961,16 @@ fn may_bundle(draw: &Draw) -> bool {
 /// Multi-draw packets with a fixed count (`tune bundle_draws`), by what became of them: drawn as one
 /// command, and why not: a register for the first vertex, for the draw number, for the start
 /// instance, a tessellated or joined stage, shared among workers, sizes, nothing writes the records
-/// any more, the stage asked for the CPU's; then the draws in those drawn.
-pub static BUNDLES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// any more, the stage asked for the CPU's; then the draws in those drawn; and not because unfinished
+/// batches still draw with the records it would write over (`Exec::args_fit`).
+pub static BUNDLES: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 pub fn bundles_line() -> String {
     let b = BUNDLES.each_ref().map(|c| c.load(Ordering::Relaxed));
     if b.iter().all(|&n| n == 0) {
         return String::new();
     }
-    format!("    multi-draw packets with a fixed count (`tune bundle_draws`): {} drawn as one command ({} draws); not: first vertex in a register {}, draw number in a register {}, start instance needed by the CPU {}, tessellated or joined {}, shared among workers {}, count or indices {}, records not awaited or out of reach {}, the stage asked {}\n", b[0], b[9], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8])
+    format!("    multi-draw packets with a fixed count (`tune bundle_draws`): {} drawn as one command ({} draws); not: first vertex in a register {}, draw number in a register {}, start instance needed by the CPU {}, tessellated or joined {}, shared among workers {}, count or indices {}, records not awaited or out of reach {}, the stage asked {}, no room among the records {}\n", b[0], b[9], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[10])
 }
 /// Stops at a multi-draw packet (`Cp::note_multi_stop`): [all, after some of its draws were
 /// recorded (not drawn again), those draws, of the stops and of the draws with blending].
@@ -4361,6 +4362,9 @@ impl Cp {
         let bytes = (count as u64 - 1) * stride + Draw::record_bytes(indexed);
         if way == 1 || !self.exec.as_mut().is_some_and(|e| e.bundle_reach(first, bytes, way > 2)) {
             return not(7);
+        }
+        if !self.exec.as_mut().is_some_and(|e| e.args_fit(count as u64)) {
+            return not(10);
         }
         self.repeat_ok = false;
         if let Some(e) = self.exec.as_mut() {

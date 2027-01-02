@@ -11781,7 +11781,7 @@ fn own_waits_line(flips: u64) -> String {
 
 /// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
 pub fn draw_args_line() -> String {
-    format!("    indirect records read from producer buffers: {}; with `tune draw_args_buffer` 2 not, as another queue wrote them / no import / a shadow / a CPU write to come / imports changed: {:?}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed), ARGS_BUFFER_REFUSED.each_ref().map(|c| c.load(Ordering::Relaxed))) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}; for a CPU write to come, of an earlier batch / the recording one {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), ARGS_CPU_WRITE.each_ref().map(|c| c.load(Ordering::Relaxed)), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
+    format!("    indirect records written over ones unfinished batches may still draw with: {}\n", ARGS_OVER.load(Ordering::Relaxed)) + &format!("    indirect records read from producer buffers: {}; with `tune draw_args_buffer` 2 not, as another queue wrote them / no import / a shadow / a CPU write to come / imports changed: {:?}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed), ARGS_BUFFER_REFUSED.each_ref().map(|c| c.load(Ordering::Relaxed))) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}; for a CPU write to come, of an earlier batch / the recording one {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), ARGS_CPU_WRITE.each_ref().map(|c| c.load(Ordering::Relaxed)), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
 }
 
 fn flush_for_line(flips: u64) -> String {
@@ -13295,6 +13295,32 @@ fn clamp_pipe() -> Result<&'static MergePipe, String> {
 
 /// Draw argument records an executor uses in turn (`Exec::args_record`): more than its unfinished batches draw with.
 const ARGS_SLOTS: u64 = 1 << 15;
+/// Records written over ones an unfinished batch may still draw with (`Exec::args_record`).
+static ARGS_OVER: AtomicU64 = AtomicU64::new(0);
+
+/// Where the ring of records stands after `n` more in one piece: none goes round its end.
+fn args_after(next: u64, n: u64) -> u64 {
+    let left = ARGS_SLOTS - next % ARGS_SLOTS;
+    next + n + if left < n { left } else { 0 }
+}
+
+/// Where the oldest unfinished batch began in the ring, of (unfinished, where it began) each;
+/// `next` with none.
+fn args_oldest(batches: impl Iterator<Item = (bool, u64)>, next: u64) -> u64 {
+    batches.filter(|b| b.0).map(|b| b.1).min().unwrap_or(next)
+}
+
+#[test]
+fn a_piece_of_the_record_ring_ends_at_its_end_and_waits_for_the_oldest_batch() {
+    assert_eq!(args_after(0, ARGS_SLOTS - 1), ARGS_SLOTS - 1);
+    assert_eq!(args_after(ARGS_SLOTS - 4, 4), ARGS_SLOTS);
+    // Four places left and five wanted: they begin at the ring's start.
+    assert_eq!(args_after(ARGS_SLOTS - 4, 5), ARGS_SLOTS + 5);
+    assert_eq!(args_after(3 * ARGS_SLOTS - 1, 2), 3 * ARGS_SLOTS + 2);
+    // Slots are not taken in order: the oldest counts, finished ones do not.
+    assert_eq!(args_oldest([(true, 90), (false, 10), (true, 40)].into_iter(), 100), 40);
+    assert_eq!(args_oldest([(false, 10)].into_iter(), 100), 100);
+}
 /// Indirect draws that took their arguments on the GPU: plain, indexed, mesh, culled triangles.
 pub(super) static ARGS_ON_GPU: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Single indirect draws whose CPU read of their arguments waited for GPU work,
@@ -17682,6 +17708,8 @@ struct Slot {
     pool_at: usize,
     /// Sequence number of the slot's last batch (0: none).
     seq: u64,
+    /// `Exec::args_next` as that batch began: its draws' records lie from there on.
+    args_from: u64,
     /// Timestamp queries around each dispatch (DS_PROFILE_GPU=1).
     queries: hal::QueryPool,
     /// The batch's own timestamps (`batch_stamps`): its start and end
@@ -18157,6 +18185,7 @@ impl Slot {
                 more_pools: Vec::new(),
                 pool_at: 0,
                 seq: 0,
+                args_from: 0,
                 // (Timestamps are diagnostics: a slot the backend has no pool for goes untimed,
                 // its executor still runs. Metal's counter heaps are few, process- and
                 // system-wide: one a slot hung a Mac, 2026-12-08.)
@@ -22128,6 +22157,8 @@ pub struct Exec {
     /// `args_pending` asks of a producer that is no longer open.
     shadows_left: Vec<(u64, Shadow)>,
     args_next: u64,
+    /// Every batch that draws with records before this place was finished (`args_fit`).
+    args_done: u64,
     /// Mirror mode: placements (page ranges) that deferred CP writes not yet
     /// performed write into: the batch is submitted after them, and their
     /// pages those writes changed are copied into the mirror at its close.
@@ -23925,6 +23956,7 @@ impl Exec {
                 bundle: None,
                 shadows_left: Vec::new(),
                 args_next: 0,
+                args_done: 0,
                 mm_cp: Vec::new(),
                 clamp_args: None,
                 clamp_next: 0,
@@ -24193,6 +24225,7 @@ impl Exec {
             }
         }
         self.ensure_slot();
+        self.slots[self.cur].args_from = self.args_next;
         // The slot's previous batch must have been released before reuse: its
         // GPU work completed and the slot reset by its queue's releaser
         // (`releaser_thread`; not every earlier batch's CP effects).
@@ -30007,6 +30040,17 @@ impl Exec {
         (generation == SPAN_GEN.load(Ordering::SeqCst)).then_some(source)
     }
 
+    /// Whether `n` more records in one piece leave those of unfinished batches alone.
+    pub fn args_fit(&mut self, n: u64) -> bool {
+        let to = args_after(self.args_next, n);
+        if to - self.args_done > ARGS_SLOTS {
+            let (cur, recording) = (self.cur, self.recording);
+            let open = |(k, s): (usize, &Slot)| (recording && k == cur || s.seq == PENDING || s.seq != 0 && !slot_free(s), s.args_from);
+            self.args_done = args_oldest(self.slots.iter().enumerate().map(open), self.args_next);
+        }
+        to - self.args_done <= ARGS_SLOTS
+    }
+
     /// `args_record` for a bundle's `n` records, `stride` bytes apart, one behind the other.
     pub(super) fn args_records(&mut self, a: u64, n: u32, stride: u64, kind: u32, flags: u32, indices: u32, source: Option<(hal::Buffer, u64)>) -> Result<(hal::Buffer, u64, u64), String> {
         debug_assert!(n > 0 && (n as u64) < ARGS_SLOTS);
@@ -30048,6 +30092,9 @@ impl Exec {
                 *self.args_buf.insert((b, va))
             }
         };
+        if !self.args_fit(1) {
+            ARGS_OVER.fetch_add(1, Ordering::Relaxed);
+        }
         let at = self.args_next % ARGS_SLOTS * each;
         self.args_next += 1;
         let dst = va + at;
