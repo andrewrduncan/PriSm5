@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.20
+
+### Assassin's Creed Black Flag Resynced
+
+- **The sound of the opening films and the menus no longer cuts out** ([#108](https://github.com/andrewrduncan/PriSm5/issues/108)).
+- Faster on Linux: about 5 ms a frame less in the first ship scene in our side-by-side tests (RX 9070 XT).
+- Still wrong on Linux: Edward's legs and the ship's deck can be missing, and after "New Game" the screen stays black for about a minute.
+
+### Resident Evil Requiem
+
+- The lit banner in the first street no longer flickers between bright and dark.
+- In the opening office, the monitor no longer goes missing in some starts, and the newspaper is no longer smeared. (Both seen and checked on a Radeon 8060S. The cause was in code all games share.)
+
+### Marvel's Wolverine
+
+- Short gaps in the sound are gone.
+
+### Demon's Souls
+
+- On Linux and Windows, five waits for the graphics card made only for this game are gone, and nine changes to its picture size that no longer did anything. The game's own waiting is enough now that our answers come at the right time.
+
+### Windows
+
+- The code for DLSS, FSR and XeSS is gone. No setting offered them any more.
+
 ## 0.2.19
 
 ### Grand Theft Auto VI

@@ -34,7 +34,7 @@ We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)
 Boot up, grab your controller and pick a game, like on a console. Point PriSm5 at your games folder once and they're all there, each with its own art.
 
 - **Play straight from a .zar.** Pack a game into one compressed file and play it as it is, with nothing to unpack first. Demon's Souls takes 54 GB instead of 82 GB, at the same frame rate and with loads as fast or faster ([measured](docs/install.md#save-disk-space-with-a-zar-archive)). The app converts a game for you and checks the copy byte for byte.
-- **Change settings while you play.** Press the PS / Guide button to open PriSm5's own panel over the running game: frame rate limit, render scale, window mode, anti-aliasing or upscaler, sharpening and texture memory. Changes take effect at once, with no restart. How much a setting does depends on the game: they were made with Demon's Souls.
+- **Change settings while you play.** Press the PS / Guide button to open PriSm5's own panel over the running game: frame rate limit, window mode, sharpening and texture memory. Changes take effect at once, with no restart. How much a setting does depends on the game: they were made with Demon's Souls.
 - **Updates itself.** PriSm5 checks for new builds and shows them on the home screen. Nothing is installed until you choose **Install and restart**. Pick the Developer channel for every change, or Stable for releases.
 - **Install a game as its own app**, or add it to Steam with its art.
 - **Prepare shaders ahead**, for less stutter the first time you play.
@@ -139,7 +139,7 @@ In progress:
 
 ### Windows (Vulkan)
 
-Windows uses the same Vulkan engine as Linux, so what is fixed for one should carry over to the other. It has NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change. Since 2026-12-23 we also test it on a PC with a Radeon RX 9070 XT: Galactic Racer ran at about 53 fps there and Madden NFL 27 at 40 to 50 (2026-12-26). NVIDIA and Intel cards have not been tested with current builds. A red flash can appear in Galactic Racer's opening flight ([#27](https://github.com/andrewrduncan/PriSm5/issues/27)).
+Windows uses the same Vulkan engine as Linux, so what is fixed for one should carry over to the other. It has HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change. Since 2026-12-23 we also test it on a PC with a Radeon RX 9070 XT: Galactic Racer ran at about 53 fps there and Madden NFL 27 at 40 to 50 (2026-12-26). NVIDIA and Intel cards have not been tested with current builds. A red flash can appear in Galactic Racer's opening flight ([#27](https://github.com/andrewrduncan/PriSm5/issues/27)).
 
 ### macOS (Metal): experimental
 

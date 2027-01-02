@@ -36,7 +36,7 @@ Your character's name is typed into a box in the game's window. With a controlle
 
 ## Advanced Settings
 
-The port's own settings panel (frame rate limit, render scale, window mode, upscaler, sharpening: [Settings](settings.md)) works fully with a controller, as well as with the keyboard and mouse (the mouse works here, not in the game).
+The port's own settings panel (frame rate limit, window mode, sharpening: [Settings](settings.md)) works fully with a controller, as well as with the keyboard and mouse (the mouse works here, not in the game).
 
 | | Controller | Keyboard and mouse |
 | --- | --- | --- |

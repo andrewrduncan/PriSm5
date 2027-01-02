@@ -142,7 +142,7 @@ The PriSm5 app
   to use for now; or Stable, the releases) when it starts and every six hours, and shows it on
   the home screen (Down opens it: Install and restart, What's new, Later). Nothing is installed
   unless you choose Install, and never while a game runs. The download is checked before it
-  replaces PriSm5's own files; files you added (such as nvngx_dlss.dll) stay.
+  replaces PriSm5's own files; files you added stay.
 - Reset settings puts the PC settings, display choices and key bindings back to their
   defaults. The old files are kept as .bak files.
 
