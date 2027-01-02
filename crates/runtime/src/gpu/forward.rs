@@ -865,6 +865,16 @@ pub fn written(a: u64, n: u64) {
     written_but(a, n, &[]);
 }
 
+/// A command processor's write of [a, a + n) that `record` records: what was forwarded there ends
+/// first, so that an entry `record` makes for its own words stays. (Told of the write afterwards,
+/// it ended that one too, a few microseconds old: no memory copy's words ever reached a reader.
+/// GTA VI's recorder waited so for two copies a frame, some 7 ms on the boat, 2027-01-01.)
+#[track_caller]
+pub fn rewrite(a: u64, n: u64, record: impl FnOnce() -> bool) -> bool {
+    written(a, n);
+    record()
+}
+
 /// `written`, the entries `spare` left as they are.
 #[track_caller]
 fn written_but(a: u64, n: u64, spare: &[u64]) {
@@ -1721,6 +1731,27 @@ fn a_forwarded_cp_write_covers_its_readers_until_written_again() {
     assert!(uncovered(&[(dst + 4, 4)]).is_none_or(|l| !l.is_empty()), "a later write ends what it covers");
     assert!(uncovered(&[(dst, 4), (dst + 8, 8)]).is_some_and(|l| l.is_empty()), "and leaves the words beside it");
     drop_entries(&[id]);
+}
+
+/// A memory copy's own write ends what was forwarded there before it, not its own words.
+#[test]
+fn a_copys_own_write_leaves_its_words_forwarded() {
+    let to = vec![0u32; 4];
+    let dst = to.as_ptr() as u64;
+    let _turn = TEST_TURN.lock();
+    enable_here();
+    let mut ids = vec![add_cp(dst, vec![1, 2, 3, 4], "test")];
+    assert!(rewrite(dst, 16, || {
+        ids.push(add_cp(dst, vec![7, 8, 9, 10], "test"));
+        true
+    }));
+    assert!(uncovered(&[(dst, 16)]).is_some_and(|l| l.is_empty()), "the copy's readers need not wait");
+    // (Memory as it is before this copy has run: the older copy's words, still known as such.)
+    assert_eq!((0..4).map(|k| word_or(dst + 4 * k, k as u32 + 1)).collect::<Vec<_>>(), [7, 8, 9, 10]);
+    // (One that forwards nothing, its source still being written, leaves nothing older either.)
+    assert!(rewrite(dst, 16, || true));
+    assert!(uncovered(&[(dst, 16)]).is_none_or(|l| !l.is_empty()), "no older words under it");
+    drop_entries(&ids);
 }
 
 #[test]

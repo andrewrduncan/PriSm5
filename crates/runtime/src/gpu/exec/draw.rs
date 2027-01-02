@@ -2170,7 +2170,17 @@ pub(crate) fn window_transform(ctx: &dyn Fn(u32) -> u32, area: (u32, u32)) -> (h
 /// this the other way and the pixel's centre sees what that sample sees. At the centre itself a
 /// half-size copy of the scene reads on the edge between two of the scene's pixels, and rounding
 /// takes one or the other: lines across the picture (Black Flag's see-through layer).
-fn first_sample_at(ctx: &dyn Fn(u32) -> u32) -> (f32, f32) {
+///
+/// A draw whose depth test can fail stays at the centre (DB_DEPTH_CONTROL Z_ENABLE with a ZFUNC other
+/// than ALWAYS): the depth it is tested against was laid down there, by draws that run once a pixel.
+/// Moved, it has the depth of another place on its surface and an EQUAL test fails nearly everywhere:
+/// nothing is written (Call of Duty: Modern Warfare 4's people, floors and ceilings, black or
+/// smeared with what stood there before). `tested`: move those too, as before 2027-01-01.
+fn first_sample_at(ctx: &dyn Fn(u32) -> u32, tested: bool) -> (f32, f32) {
+    let depth = ctx(0x28800);
+    if !tested && depth & 2 != 0 && depth >> 4 & 7 != 7 {
+        return (0.0, 0.0);
+    }
     if ctx(0x28BE0) & 7 == 0 || ctx(0x28A48) & 1 == 0 || ctx(0x286CC) & 0x11 == 0 || !shaders::iterates_samples(ctx(0x28A4C), ctx(0x28804)) {
         return (0.0, 0.0);
     }
@@ -4251,7 +4261,7 @@ impl Exec {
         }
         if !d.textures.is_empty() {
             // Texture sync's memo (`sync_textures`) as it would find them.
-            let tag = [self.own_gen, super::INFLIGHT.notes.load(Ordering::Acquire)];
+            let tag = [self.own_gen, super::INFLIGHT.notes.load(Ordering::Acquire), super::super::FRAMES.load(Ordering::Relaxed)];
             if super::super::tune::tex_waits() == 0 || tag != self.tex_clean_tag || !d.textures.iter().all(|r| self.tex_clean.contains(r)) {
                 return Err(6);
             }
@@ -5877,7 +5887,7 @@ impl Exec {
         let (xs, xo, ys, yo, zs, zo) = (f32r(reg(0x2843C)), f32r(reg(0x28440)), f32r(reg(0x28444)), f32r(reg(0x28448)), f32r(reg(0x2844C)), f32r(reg(0x28450)));
         let (mut vp, approx) = window_transform(&|r| reg(r), area);
         if super::super::tune::first_sample() && samples_from(&|r| reg(r)).0 == 1 {
-            let (x, y) = first_sample_at(&|r| reg(r));
+            let (x, y) = first_sample_at(&|r| reg(r), super::super::tune::first_sample_tested());
             (vp.x, vp.y) = (vp.x - x, vp.y - y);
         }
         if reg(0x28800) & 2 != 0 {
@@ -7530,15 +7540,34 @@ mod window_tests {
     fn the_first_sample_of_a_draw_run_once_a_sample() {
         // (Black Flag's copy of the scene: samples at -4/16 and 4/16.)
         let r = [(0x28BE0, 0x21_0002), (0x28A48, 3), (0x286CC, 1), (0x28A4C, 1 << 16), (0x28804, 2 << 4), (0x28BF8, 0x44C4_4CCC)];
-        assert_eq!(first_sample_at(&regs(&r)), (-0.25, -0.25));
+        assert_eq!(first_sample_at(&regs(&r), false), (-0.25, -0.25));
         for (reg, v) in [(0x28BE0, 0), (0x28A48, 2), (0x286CC, 2), (0x28A4C, 0), (0x28804, 0)] {
             let mut q = r;
             q.iter_mut().find(|x| x.0 == reg).unwrap().1 = v;
-            assert_eq!(first_sample_at(&regs(&q)), (0.0, 0.0), "register {reg:#x} {v:#x}");
+            assert_eq!(first_sample_at(&regs(&q), false), (0.0, 0.0), "register {reg:#x} {v:#x}");
         }
         let mut q = r;
         q[5].1 = 0x26;
-        assert_eq!(first_sample_at(&regs(&q)), (0.375, 0.125));
+        assert_eq!(first_sample_at(&regs(&q), false), (0.375, 0.125));
+    }
+
+    /// A draw tested against depth laid down at the pixel's centre stays there; one without a depth
+    /// test, or whose test always passes, moves.
+    #[test]
+    fn a_depth_tested_draw_stays_where_its_depth_was_drawn() {
+        let at = |depth: u32, tested| {
+            let r = [(0x28BE0, 0x20_8002), (0x28A48, 3), (0x286CC, 0x3B01), (0x28A4C, 0x603_0000), (0x28804, 0x10_0222), (0x28BF8, 0x444C_C4CC), (0x28800, depth)];
+            first_sample_at(&regs(&r), tested)
+        };
+        // (Modern Warfare 4's scene after its depth pass: EQUAL, then GREATER_OR_EQUAL, no writes.)
+        for depth in [0x7002A3, 0x200223, 0x7002E3, 0x200263] {
+            assert_eq!(at(depth, false), (0.0, 0.0), "depth control {depth:#x}");
+            assert_eq!(at(depth, true), (-0.25, -0.25), "depth control {depth:#x}, as before");
+        }
+        // (Black Flag's copies of the scene: no test, or ALWAYS with depth written.)
+        for depth in [0x700770, 0x700771, 0x700777, 0x7002F1] {
+            assert_eq!(at(depth, false), (-0.25, -0.25), "depth control {depth:#x}");
+        }
     }
 
     /// -1..1 clip-space z: the range spans offset - scale .. offset + scale (the stage moves z);

@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.2.18
+
+### The app
+
+- **Settings are now in six tabs:** Console, Display, Controller, Folders, System and Advanced. Every setting counts for all games.
+- **Settings that did nothing in most games are gone:** render resolution, upscaler and output resolution. A new one, TV resolution, tells the game what your TV can do, as a PS5 does. It reaches only games that ask for it.
+- **Several folders for games and for add-ons.** Add-ons are found by what is in them, whatever their folder is called.
+- **Optimize** packs the game and its add-ons into one file each. It removes the originals only if you ask for it, and only after the packed file has been compared with them.
+- Window mode is the one setting for full screen; Borderless is the default.
+
+### Marvel's Spider-Man 2
+
+- The classroom is lit: it was almost black before.
+
+### Marvel's Wolverine
+
+- Faster: a frame takes about 6 ms less in our test scene (about 64 instead of 70 ms, RX 9070 XT, Linux).
+
+### Call of Duty: Modern Warfare 4
+
+- People and the floor in the first mission's shop are no longer black (since 0.2.15).
+- More shaders are built before you play.
+- Still wrong: ceilings, and for a while whatever newly comes into view, can be black.
+
+### Assassin's Creed Black Flag Resynced
+
+- The loading page no longer shows an old green picture.
+- Still wrong on Linux: people's bodies come and go in the first ship scene, and the ship's deck can be missing.
+
+### Grand Theft Auto VI
+
+- A little faster: about 1 ms a frame less on the boat (RX 9070 XT, Linux).
+
+### Known fault
+
+- Resident Evil Requiem: a lit banner in the first street can flicker between bright and dark. We have seen it on a Radeon 8060S and are looking for the cause.
+
 ## 0.2.17
 
 ### Assassin's Creed Black Flag Resynced

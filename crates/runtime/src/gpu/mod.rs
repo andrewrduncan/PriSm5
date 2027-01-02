@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 370] = [
+    static ALL: [Tunable; 373] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -429,10 +429,16 @@ pub mod tune {
         // bytes of the place such threads stand in (0: its own size).
         Tunable { name: "search_rest", env: "DS_SEARCH_REST", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "search_place", env: "DS_SEARCH_PLACE", default: 0, value: AtomicU64::new(UNSET) },
+        // (0: with 512 a placement was refused while the mappings were held, and read as zeros: a ray
+        // tree program of Galactic Racer looped until the watchdog, 36 instead of 47 fps, 2027-01-01.)
         Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 0, value: AtomicU64::new(UNSET) },
-        // (Off: a title that makes its linear images anew all the time has each of them put under watch:
-        // GTA VI's frame took 72.6 ms instead of 60.0, 2027-01-01. The packs that need it set it.)
-        Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_kin", env: "DS_FILL_KIN", default: 1, value: AtomicU64::new(UNSET) },
+        // (1, as until now: GTA VI by turns has not been measured with 8 yet, 2027-01-01.)
+        Tunable { name: "filled_ways", env: "DS_FILLED_WAYS", default: 1, value: AtomicU64::new(UNSET) },
+        // (Off: nothing for it to do in most titles, and a little slower in GTA VI by turns,
+        // +0.33 ms a frame (+-0.22), 2027-01-01. For the packs that need it.)
+        Tunable { name: "alias_clears", env: "DS_ALIAS_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "queue_depth", env: "DS_QUEUE_DEPTH", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
@@ -536,6 +542,14 @@ pub mod tune {
     pub fn cleared_reads() -> u64 {
         get(CLEARED_READS)
     }
+
+    /// Cleared metadata blocks remembered under one hash for `cleared_reads` (`images::Filled`), up
+    /// to 8. 1: as before, two of one hash forget each other; 0: one block in all, for tests.
+    #[inline]
+    pub fn filled_ways() -> u64 {
+        get(FILLED_WAYS)
+    }
+    const FILLED_WAYS: usize = 370;
 
     /// Each lane of a store marks its own words in the written-bit map, after a look whether they
     /// are marked (`rdna::translate::Spec::marks_lean`); 0: the subgroup's lanes combine theirs.
@@ -1513,10 +1527,17 @@ pub mod tune {
 
     /// A draw that runs its pixel program once a sample, into targets kept single-sampled, is drawn
     /// as its first sample: at that sample's place in the pixel (`exec::draw::first_sample_at`).
-    /// 0: at the pixel's centre, as before 2026-12-31. Live.
+    /// 0: at the pixel's centre, as before 2026-12-31. 2: also a draw whose depth test can fail, as
+    /// before 2027-01-01. Live.
     #[inline]
     pub fn first_sample() -> bool {
         get(FIRST_SAMPLE) != 0
+    }
+
+    /// `first_sample` moves depth-tested draws too.
+    #[inline]
+    pub fn first_sample_tested() -> bool {
+        get(FIRST_SAMPLE) == 2
     }
 
     const FIRST_SAMPLE: usize = 346;
@@ -2053,6 +2074,7 @@ pub mod tune {
     const SEARCH_REST: usize = 365;
     #[cfg(any(target_os = "linux", windows))]
     const SEARCH_PLACE: usize = 366;
+    const FILL_KIN: usize = 369;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
     /// for it first. Live.
@@ -2094,7 +2116,7 @@ pub mod tune {
         get(FIRST_FEEDS) != 0
     }
 
-    const QUEUE_DEPTH: usize = 369;
+    const QUEUE_DEPTH: usize = 372;
     /// A compute queue's store through a view of a depth plane takes the layers it stores to from
     /// the surface first and gives them back right behind the dispatch (`Exec::depth_stored`), as
     /// one memory would have them. 0: neither; the graphics queue takes them at its next draw
@@ -2175,6 +2197,15 @@ pub mod tune {
     #[inline]
     pub fn linear_giveback() -> bool {
         get(LINEAR_GIVEBACK) != 0
+    }
+
+    const ALIAS_CLEARS: usize = 371;
+    /// A layer cleared by its metadata alone and read where the cache has another image of the
+    /// card's in its place: that image is cleared first (`Images::alias_clear`). 0: its old
+    /// contents are read as the layer. Live.
+    #[inline]
+    pub fn alias_clears() -> bool {
+        get(ALIAS_CLEARS) != 0
     }
 
     const LINEAR_KIN: usize = 363;
@@ -2538,6 +2569,7 @@ pub mod tune {
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
+        assert_eq!(ALL[FILLED_WAYS].name, "filled_ways");
         assert_eq!(ALL[MARKS_LEAN].name, "marks_lean");
         assert_eq!(ALL[KEEP_PART_HASHES].name, "keep_part_hashes");
         assert_eq!(ALL[SHARE_CHECKS].name, "share_checks");
@@ -2626,6 +2658,8 @@ pub mod tune {
         #[cfg(any(target_os = "linux", windows))]
         assert_eq!((ALL[SEARCH_REST].name, ALL[SEARCH_PLACE].name), ("search_rest", "search_place"));
         assert_eq!(ALL[LINEAR_GIVEBACK].name, "linear_giveback");
+        assert_eq!(ALL[FILL_KIN].name, "fill_kin");
+        assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -3750,6 +3784,14 @@ pub mod tune {
         get(STOCK_APART) != 0
     }
 
+    /// Two more builds of the fill kernels are buffer fills too: the pattern fill with its count
+    /// and mask in the other order, the fill storing an inline 0 or -1 (`verify::pattern_fill`,
+    /// `verify::full_fill`). 0: they stay dispatches, as until 2027-01-01. Live.
+    #[inline]
+    pub fn fill_kin() -> bool {
+        get(FILL_KIN) != 0
+    }
+
     /// Microseconds such a worker sleeps before each further look
     /// (`job_idle`).
     #[inline]
@@ -4723,6 +4765,7 @@ pub(crate) mod markers;
 pub mod gpures;
 pub mod holes;
 pub mod ctimes;
+pub mod refusals;
 pub mod drawcensus;
 #[cfg(target_os = "linux")]
 pub mod native_gfx;
@@ -6310,6 +6353,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&gpures::status());
     s.push_str(&holes::line());
     s.push_str(&ctimes::line());
+    s.push_str(&refusals::status());
     s.push_str(&precompile::hole_rebuild_line());
     s.push_str(&exec::table_windows_line());
     s.push_str(&profile_summary());

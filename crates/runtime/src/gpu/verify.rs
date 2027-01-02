@@ -225,6 +225,41 @@ const CONST_FILL: &[&str] = &["v_lshl_add_u32", "v_mov_b32", "buffer_store_forma
 /// Constant fills recognized with their word in a user register.
 pub static REGISTER_FILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The fill kernel (`FILL`) storing an inline 0 or -1 in all four components instead of s[4:7]
+/// (`tune fill_kin`): its word and destination, as `fill_value`'s. Only through a format of 32-bit
+/// components that fill the stride, unswizzled: there the constant lands unchanged and nothing
+/// between the elements keeps what it held.
+fn inline_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
+    if p.user.len() < 4 {
+        return None;
+    }
+    let word = inline_fill_word(&p.insts)?;
+    let d = Vsharp::decode(&p.user[0..4]);
+    let whole = d.dst_sel == 0xFAC && dword_components(d.format).is_some_and(|n| d.stride == 4 * n);
+    // (Asked here as well as in `full_fill_range`: `whole_fill_value` notes the range as the
+    // constant on this answer alone, and a store past an offset leaves its first bytes as they were.)
+    let plain = !d.add_tid && d.raw[1] >> 30 == 0 && d.oob_select <= 1 && flat_store(p, p.tr.spec.cs_local_size[0].max(1)).is_ok();
+    (whole && plain).then(|| ((d.base, d.num_records as u64 * d.stride as u64), word))
+}
+
+/// The word `inline_fill_value`'s kernel stores (0 or -1), when its code is that kernel: the four
+/// components the same inline constant, stored through s[0:3] at the index it computed, which lies
+/// in none of the four registers the constant then goes to.
+fn inline_fill_word(i: &[rdna::Inst]) -> Option<u32> {
+    if !matches(i, FILL) {
+        return None;
+    }
+    let (ix, st) = (&i[0], &i[5]);
+    let src = i[1].src(0);
+    if !matches!(src, 128 | 193) || !(0..4).all(|k| i[1 + k].src(0) == src && i[1 + k].vdst() == k as u16) {
+        return None;
+    }
+    if ix.vdst() < 4 || st.buf_srsrc() != 0 || st.vdst() != 0 || st.buf_vaddr() != ix.vdst() || !st.buf_idxen() {
+        return None;
+    }
+    Some(if src == 128 { 0 } else { u32::MAX })
+}
+
 /// The constant fill kernel's word and destination (`CONST_FILL`), through a V# of one 32-bit
 /// component a 4-byte element that stores X unswizzled: every word of the range is the
 /// constant.
@@ -494,7 +529,7 @@ pub fn word_copy(p: &Prepared, groups: [u32; 3], local: [u32; 3]) -> Option<(u64
 /// this way (cs 0x80271be00 in the executable), so the value a fast clear
 /// reads back is known when the dispatch is recorded.
 pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
-    if let Some(f) = const_fill_value(p).or_else(|| cb_fill_value(p)) {
+    if let Some(f) = const_fill_value(p).or_else(|| cb_fill_value(p)).or_else(|| super::tune::fill_kin().then(|| inline_fill_value(p)).flatten()) {
         return Some(f);
     }
     if let Some((d, v)) = split_fill_group(p).and_then(|lx| split_fill(p, lx)) {
@@ -523,28 +558,37 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
 
 /// A whole-buffer constant is known only if a direct, unstarted dispatch reaches every record.
 /// A shorter dispatch leaves some records unchanged, so its metadata must remain ordinary writes.
-/// `local_x`: the threads of a group.
-pub fn whole_fill_value(p: &Prepared, plain: bool, local_x: u32, threads_x: u64) -> Option<((u64, u64), u32)> {
-    fill_value(p).filter(|&((_, len), _)| covers(p, len, plain, local_x, threads_x))
+pub fn whole_fill_value(p: &Prepared, plain: bool, threads_x: u64) -> Option<((u64, u64), u32)> {
+    let f = fill_value(p)?;
+    // (`tune fill_kin` 0: as until 2027-01-01, whatever the store adds to its index.)
+    let records = if super::tune::fill_kin() { whole_fill_records(p, f.0.1)? } else { Vsharp::decode(&p.user[0..4]).num_records };
+    reaches_all(plain, threads_x, records).then_some(f)
 }
 
-/// Whether a dispatch of a known fill kernel stores all `len` bytes of its range, each kernel by
-/// what its threads store. The split and the counted fill have no V# in s[0:3] or end before its
-/// records, so their elements are the range's own; they index by a group size of their code.
-/// (Every split fill was refused by the record count read from its pointers: the RE Engine clears
-/// its stencil with one, and Street Fighter 6's kept the last frame's figure, cut out of what was
-/// drawn before it, 2027-01-01.)
-fn covers(p: &Prepared, len: u64, plain: bool, local_x: u32, threads_x: u64) -> bool {
-    let words = (len / 4).min(u32::MAX as u64) as u32;
-    if let Some(lx) = split_fill_group(p) {
-        // (Two elements a thread.)
-        return local_x == lx && reaches_all(plain, 2 * threads_x, words);
+/// The elements the threads of a known fill (`fill_value`, `len` bytes) must reach for its range to
+/// be that constant throughout; None when its code or its V# leaves bytes as they were however many
+/// threads it has: the index not the flattened thread id, an offset in the store (the first bytes
+/// keep what they held), swizzled addressing, elements smaller than the stride. `full_fill` asks the
+/// same of a dispatch it replaces; here the range is noted as the constant with the kernel run.
+fn whole_fill_records(p: &Prepared, len: u64) -> Option<u32> {
+    let local = p.tr.spec.cs_local_size[0].max(1);
+    // (These two are known with their operands, offsets and V#; the group size is in their index.)
+    let elements = u32::try_from(len / 4).ok()?;
+    if let Some(group) = split_fill_group(p) {
+        // (Two elements a thread: until 2027-01-01 a thread was asked for each, which refused
+        // every one.)
+        return (group == local).then_some(elements.div_ceil(2));
     }
     if is_counted_fill(&p.insts) {
-        // (Groups of 64 threads: the index's shift.)
-        return local_x == 64 && reaches_all(plain, threads_x, words);
+        return (local == 64).then_some(elements);
     }
-    reaches_all(plain, threads_x, Vsharp::decode(&p.user[0..4]).num_records)
+    let d = Vsharp::decode(p.user.get(0..4)?);
+    if d.add_tid || d.raw[1] >> 30 != 0 || d.oob_select > 1 || flat_store(p, local).is_err() {
+        return None;
+    }
+    // (A format whose stored size isn't known is taken as before.)
+    let gaps = is_fill(p) && p.user.len() >= 8 && stored_element(d.format as u16, [p.user[4], p.user[5], p.user[6], p.user[7]]).is_some_and(|e| e.len() != d.stride as usize);
+    (!gaps).then_some(d.num_records)
 }
 
 fn reaches_all(plain: bool, threads_x: u64, records: u32) -> bool {
@@ -718,13 +762,27 @@ pub fn pattern_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: 
     }
 }
 
+/// The count and mask themselves, `rd` reading the constant buffer's word at an offset.
+fn count_and_mask((co, mo): (i32, i32), rd: impl Fn(u64) -> u32) -> (u64, u64) {
+    (rd(co as u64) as u64, rd(mo as u64) as u64)
+}
+
+/// Where the pattern fill kernel reads its count and mask in s[8:11]: (count, mask) offsets. The
+/// first load is the count the thread index is compared with, the second the mask it is ANDed
+/// with: count at +0 and mask at +4 in one build of the kernel, the other way round in another
+/// (taken with `kin`, `tune fill_kin`).
+fn count_mask_offsets(i: &[rdna::Inst], kin: bool) -> Option<(i32, i32)> {
+    let at = (i[2].smem_offset(), i[6].smem_offset());
+    (i[2].smem_sbase() == 8 && i[6].smem_sbase() == 8 && (at == (0, 4) || kin && at == (4, 0))).then_some(at)
+}
+
 fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Result<(u64, u64, u32), &'static str> {
     let i = &p.insts;
-    // Operands: the counts from s[8:11] at offsets 0 and 4, the pattern load and the store.
+    // Operands: count and mask from s[8:11] (either order), the pattern load and the store.
     let (ld, st) = (&i[9], &i[11]);
-    if i[2].smem_sbase() != 8 || i[6].smem_sbase() != 8 || i[2].smem_offset() != 0 || i[6].smem_offset() != 4 {
-        return Err("counts not s[8:11] at offsets 0 and 4");
-    }
+    let Some((co, mo)) = count_mask_offsets(i, super::tune::fill_kin()) else {
+        return Err("count and mask not s[8:11] at offsets 0 and 4");
+    };
     if ld.buf_srsrc() != 0 || !ld.buf_idxen() || ld.buf_offen() || ld.buf_offset() != 0 || st.buf_srsrc() != 4 || st.buf_vaddr() != 0 || !st.buf_idxen() || st.buf_offen() || st.buf_offset() != 0 {
         return Err("pattern load or store operands");
     }
@@ -753,8 +811,8 @@ fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x
     if (cb.num_records as u64) * (cb.stride.max(1) as u64) < 8 || !super::cp::guest_readable(cb.base, 8) {
         return Err("counts unreadable");
     }
-    let rd = |a: u64| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) };
-    let (count, mask) = (rd(cb.base) as u64, rd(cb.base + 4) as u64);
+    let rd = |a: u64| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a) as *const u32) };
+    let (count, mask) = count_and_mask((co, mo), |o| rd(cb.base + o));
     let n = threads_x.min(count).min(dst.num_records as u64);
     if n == 0 {
         return Err("nothing to fill");
@@ -810,6 +868,15 @@ fn flat_index(p: &Prepared, groups: [u32; 3], local: [u32; 3]) -> Result<(), &'s
     let lx = local[0].max(1);
     if groups[1] > 1 || groups[2] > 1 || local[1] > 1 || local[2] > 1 || !lx.is_power_of_two() {
         return Err("not a one-dimensional dispatch of a power-of-two group size");
+    }
+    flat_store(p, lx)
+}
+
+/// The code's half of `flat_index`, for groups of `lx` threads: the index is the flattened thread
+/// id, and the store adds no offset to it.
+fn flat_store(p: &Prepared, lx: u32) -> Result<(), &'static str> {
+    if !lx.is_power_of_two() {
+        return Err("not a power-of-two group size");
     }
     // The workgroup id X follows the user SGPRs (COMPUTE_PGM_RSRC2.TGID_X_EN).
     let rsrc2 = p.tr.spec.cs_rsrc2;
@@ -1118,17 +1185,17 @@ mod tests {
     /// v1 = (s5 << 6) + v0; v2 = s4; s[0:3][v1] = v2 (assembled here).
     const REG_FILL_CODE: [u32; 6] = [0xd746_0001, 0x0401_0c05, 0x7e04_0204, 0xe010_2000, 0x8000_0201, 0xbf81_0000];
 
-    /// A dispatch of `code` with `user` (its translation the register fill's: nothing here reads it).
-    fn prepared(code: &[u32], user: &[u32]) -> Prepared {
+    /// A compute program of ours as the recorder prepares it: groups of 64 threads, the workgroup
+    /// id X behind the user registers.
+    fn prepared(code: &[u32], user: &[u32], resources: Vec<rdna::translate::ResSpec>) -> Prepared {
         use crate::gpu::shaders::{self, Found, Local, UserData};
         use std::sync::Arc;
-        let hash = shaders::hash_words(&REG_FILL_CODE);
+        let hash = shaders::hash_words(code);
         let mut spec = rdna::translate::Spec::compute([64, 1, 1]);
-        spec.user_sgprs = 5;
-        spec.cs_rsrc2 = (5 << 1) | (1 << 7);
-        spec.resources = vec![rdna::translate::ResSpec::Buffer { format: 20, dst_sel: 4 }];
-        let mut tr = shaders::translate_code_unkept(&REG_FILL_CODE, hash, spec).unwrap();
-        tr.spec.cs_rsrc2 = ((user.len() as u32) << 1) | (1 << 7);
+        spec.user_sgprs = user.len() as u16;
+        spec.cs_rsrc2 = ((user.len() as u32) << 1) | (1 << 7);
+        spec.resources = resources;
+        let tr = shaders::translate_code_unkept(code, hash, spec).unwrap();
         Prepared {
             stage: rdna::translate::Stage::Compute, addr: 0, code_hash: hash,
             found: Arc::new(Found {
@@ -1143,32 +1210,52 @@ mod tests {
 
     #[test]
     fn dispatch_bounds_regression_short_fill_leaves_metadata_unknown() {
-        let prepared = prepared(&REG_FILL_CODE, &[0x1000, 4 << 16, 1024, 4 | (20 << 12), 0x1234_5678]);
+        let prepared = prepared(&REG_FILL_CODE, &[0x1000, 4 << 16, 1024, 4 | (20 << 12), 0x1234_5678], vec![rdna::translate::ResSpec::Buffer { format: 20, dst_sel: 4 }]);
         let value = fill_value(&prepared).expect("the synthetic constant-fill program is recognized");
         assert_eq!(value, ((0x1000, 4096), 0x1234_5678));
-        assert_eq!(whole_fill_value(&prepared, true, 64, 1024), Some(value));
-        assert_eq!(whole_fill_value(&prepared, true, 64, 1023), None, "the untouched last record is not a constant");
-        assert_eq!(whole_fill_value(&prepared, false, 64, 1024), None, "indirect, started or partial groups have no whole-dispatch proof");
+        assert_eq!(whole_fill_value(&prepared, true, 1024), Some(value));
+        assert_eq!(whole_fill_value(&prepared, true, 1023), None, "the untouched last record is not a constant");
+        assert_eq!(whole_fill_value(&prepared, false, 1024), None, "indirect, started or partial groups have no whole-dispatch proof");
+    }
+
+    /// A dispatch of `code` in groups of `local` threads (the translation is the register fill's:
+    /// what is asked here is the code and the specs alone).
+    fn recorded(code: &[u32], user: &[u32], local: u32) -> Prepared {
+        use crate::gpu::shaders::{self, Found, Local};
+        use std::sync::Arc;
+        let mut p = prepared(&REG_FILL_CODE, &[0x1000, 4 << 16, 1024, 4 | (20 << 12), 0], vec![rdna::translate::ResSpec::Buffer { format: 20, dst_sel: 4 }]);
+        let mut spec = rdna::translate::Spec::compute([64, 1, 1]);
+        spec.user_sgprs = 5;
+        spec.cs_rsrc2 = (5 << 1) | (1 << 7);
+        spec.resources = vec![rdna::translate::ResSpec::Buffer { format: 20, dst_sel: 4 }];
+        let mut tr = shaders::translate_code_unkept(&REG_FILL_CODE, p.code_hash, spec).unwrap();
+        tr.spec.cs_rsrc2 = ((user.len() as u32) << 1) | (1 << 7);
+        tr.spec.cs_local_size = [local, 1, 1];
+        p.found = Arc::new(Found {
+            insts: Arc::new(Local(Arc::new(decode(code)))), tr: Arc::new(Local(Arc::new(tr))),
+            resources: Vec::new(), res_addrs: Vec::new(), reads: Vec::new(), words: Vec::new(),
+            unread: Vec::new(), data_loads: Vec::new(), dim_checks: Vec::new(),
+        });
+        p.user = shaders::UserData::new(user);
+        p
     }
 
     #[test]
     fn a_split_fill_covers_two_elements_a_thread() {
-        // Street Fighter 6's stencil clear: pointers in s[0:3], 2,211,840 words, 4,320 groups.
-        let p = prepared(&SPLIT_FILL_CODE, &[0x3540_81d8, 0x20, 0x3540_81e0, 0x20]);
-        let (len, threads) = (2_211_840 * 4, 4_320 * 256);
-        assert!(covers(&p, len, true, 256, threads));
-        assert!(!covers(&p, len, true, 256, threads - 256), "a group short");
-        assert!(!covers(&p, len, true, 128, threads), "another group size than its index's leaves gaps");
-        assert!(!covers(&p, len, false, 256, threads), "indirect, started or partial groups");
+        // Street Fighter 6's stencil clear: 2,211,840 words in 4,320 groups of 256 threads.
+        let of = |code: &[u32], local| whole_fill_records(&recorded(code, &[0x3540_81d8, 0x20, 0x3540_81e0, 0x20], local), 2_211_840 * 4);
+        for code in [&SPLIT_FILL_SF6[..], &SPLIT_FILL_CODE[..]] {
+            assert_eq!(of(code, 256), Some(4_320 * 256));
+            assert_eq!(of(code, 128), None, "another group size than its index's leaves gaps");
+        }
+        assert!(reaches_all(true, 4_320 * 256, 4_320 * 256) && !reaches_all(true, 4_319 * 256, 4_320 * 256));
     }
 
     #[test]
     fn a_counted_fill_covers_its_count() {
         // 4,096 records in the V#, 1,000 counted in s8.
-        let p = prepared(&COUNTED_FILL, &[0x1000, 4 << 16, 4096, 4 | (20 << 12), 0, 0, 0, 0, 1000]);
-        assert!(covers(&p, 4000, true, 64, 1024));
-        assert!(!covers(&p, 4000, true, 64, 960));
-        assert!(!covers(&p, 4000, true, 32, 1024));
+        let of = |local| whole_fill_records(&recorded(&COUNTED_FILL, &[0x1000, 4 << 16, 4096, 4 | (20 << 12), 0, 0, 0, 0, 1000], local), 4000);
+        assert_eq!((of(64), of(32)), (Some(1000), None));
     }
 
     #[test]
@@ -1206,6 +1293,60 @@ mod tests {
         assert_eq!(word(&code, &user), None);
     }
 
+    /// The pattern fill kernel (assembled here, not a title's code) with its count at `count` and
+    /// its mask at `mask` in s[8:11].
+    fn pattern_fill_code(count: u32, mask: u32) -> [u32; 20] {
+        [
+            0xbfa0_0001, 0xd746_0000, 0x0401_0c0c, 0xf420_1a84, 0xfa00_0000 | count, 0xbf8c_c07f, 0x7da8_006a, 0xbf88_0009, 0xf420_1a84, 0xfa00_0000 | mask,
+            0xbf8c_c07f, 0x3602_006a, 0xe000_2000, 0x8000_0101, 0xbf8c_3f70, 0xe010_2000, 0x8001_0100, 0xbf81_0000, 0, 0,
+        ]
+    }
+
+    #[test]
+    fn the_pattern_fill_reads_count_and_mask_in_either_order() {
+        let code = |c, m| decode(&pattern_fill_code(c, m)[..18]);
+        assert!(matches(&code(0, 4), PATTERN_FILL));
+        assert_eq!(count_mask_offsets(&code(0, 4), true), Some((0, 4)));
+        assert_eq!(count_mask_offsets(&code(4, 0), true), Some((4, 0)));
+        // (`tune fill_kin` 0: the first order alone.)
+        assert_eq!(count_mask_offsets(&code(0, 4), false), Some((0, 4)));
+        assert_eq!(count_mask_offsets(&code(4, 0), false), None);
+        // The words follow the order: 1000 elements of a 16-word pattern both times.
+        let words = |c, m, cb: [u32; 2]| count_and_mask(count_mask_offsets(&code(c, m), true).unwrap(), |o| cb[o as usize / 4]);
+        assert_eq!(words(0, 4, [1000, 15]), (1000, 15));
+        assert_eq!(words(4, 0, [15, 1000]), (1000, 15));
+        // Other places are not the kernel's.
+        assert_eq!(count_mask_offsets(&code(0, 8), true), None);
+        assert_eq!(count_mask_offsets(&code(4, 4), true), None);
+    }
+
+    /// v4 = (s2 << 6) + v0; v0..v3 = 0; s[0:3][v4] = v[0:3] (assembled here).
+    const INLINE_FILL_CODE: [u32; 11] = [0xd746_0004, 0x0401_0c02, 0x7e00_0280, 0x7e02_0280, 0x7e04_0280, 0x7e06_0280, 0xe01c_2000, 0x8000_0004, 0xbf81_0000, 0, 0];
+
+    #[test]
+    fn the_fill_with_an_inline_word_is_known() {
+        let code = |c: &[u32]| decode(&c[..9]);
+        assert_eq!(inline_fill_word(&code(&INLINE_FILL_CODE)), Some(0));
+        // -1 in all four (inline 193).
+        let mut m1 = INLINE_FILL_CODE;
+        for k in 2..6 {
+            m1[k] = m1[k] & !0x1ff | 193;
+        }
+        assert_eq!(inline_fill_word(&code(&m1)), Some(u32::MAX));
+        // Its index in v2, where the constant lands before the store.
+        let mut lost = INLINE_FILL_CODE;
+        lost[0] = lost[0] & !0xff | 2;
+        lost[7] = lost[7] & !0xff | 2;
+        assert_eq!(inline_fill_word(&code(&lost)), None);
+        // One component another constant (1), or stored through another resource.
+        let mut one = INLINE_FILL_CODE;
+        one[4] = one[4] & !0x1ff | 129;
+        assert_eq!(inline_fill_word(&code(&one)), None);
+        let mut other = INLINE_FILL_CODE;
+        other[7] |= 1 << 16;
+        assert_eq!(inline_fill_word(&code(&other)), None);
+    }
+
     #[test]
     fn a_converted_fill_element_is_one_word_only_when_it_repeats_one() {
         let f = |x: f32| x.to_bits();
@@ -1229,6 +1370,85 @@ mod tests {
     fn a_refused_fill_says_whether_its_components_differ() {
         assert_eq!(fill_refusal(&[0, 0, 0, 0x3f80_0000]), "s4..s7 differ");
         assert!(fill_refusal(&[0x3f80_0000; 4]).starts_with("one word"));
+    }
+
+    /// The dispatch as `Exec` asks for it: the threads' part of a longer buffer, and nothing
+    /// through a format that would convert the word or leave bytes between the elements.
+    #[test]
+    fn the_fill_with_an_inline_word_covers_its_threads() {
+        // (32_32_32_32_UINT 75, stride 16, 4096 records, unswizzled.)
+        let user = |format: u32, stride: u32| [0x10000, stride << 16, 4096, 0xFAC | format << 12];
+        let fill_with = |change: fn(&mut [u32; 11]), u: [u32; 4], threads| {
+            // (Four user registers: the workgroup id X comes in s4.)
+            let mut code = INLINE_FILL_CODE;
+            code[1] = code[1] & !0x1ff | 4;
+            change(&mut code);
+            let p = prepared(&code[..9], &u, vec![rdna::translate::ResSpec::Buffer { format: (u[3] >> 12 & 0x7F) as u8, dst_sel: 0xFAC }]);
+            (full_fill(&p, [16, 1, 1], [64, 1, 1], threads), whole_fill_value(&p, true, threads))
+        };
+        let fill = |u, threads| fill_with(|_| {}, u, threads);
+        let (part, whole) = fill(user(75, 16), 1024);
+        assert_eq!(part, Some((0x10000, 1024 * 16, 0)));
+        assert_eq!(whole, None, "three quarters of the buffer are not written");
+        assert_eq!(fill(user(75, 32), 1024).0, None, "16 of 32 bytes an element keep what they held");
+        assert_eq!(fill(user(56, 4), 1024).0, None, "a converting format");
+        // Every record reached: the whole range is the constant.
+        let all = ((0x10000, 4096 * 16), 0);
+        assert_eq!(fill(user(75, 16), 4096), (Some((0x10000, 4096 * 16, 0)), Some(all)));
+        // What leaves bytes as they were, or puts the elements elsewhere, is a fill to neither
+        // question (CODEX-MW4's review of db9a08232: the second took them all).
+        let refused = |change, u, why: &str| assert_eq!(fill_with(change, u, 4096), (None, None), "{why}");
+        refused(|c| c[6] |= 4, user(75, 16), "a byte offset in the store");
+        refused(|c| c[6] |= 1 << 12, user(75, 16), "an offset register beside the index");
+        refused(|c| c[7] = c[7] & !(0xff << 24) | 5 << 24, user(75, 16), "a scalar offset register");
+        refused(|c| c[1] = c[1] & !0x1ff | 5, user(75, 16), "an index not from the workgroup id");
+        refused(|c| c[1] = c[1] & !(0x1ff << 9) | (128 + 5) << 9, user(75, 16), "groups of 32 in the index, of 64 in the dispatch");
+        let with = |k: usize, bits: u32| {
+            let mut u = user(75, 16);
+            u[k] |= bits;
+            u
+        };
+        refused(|_| {}, with(1, 1 << 31), "swizzled addressing");
+        refused(|_| {}, with(3, 1 << 23), "the thread id added to the index");
+        refused(|_| {}, with(3, 2 << 28), "indices not checked against the records");
+    }
+
+    /// The older fill kernels' ranges are noted as the constant only when nothing of them keeps its
+    /// bytes: the same proof as the inline fill's.
+    #[test]
+    fn a_whole_fill_needs_the_whole_proof_of_its_store() {
+        use rdna::translate::ResSpec;
+        let buffer = |format: u8, dst_sel: u16| ResSpec::Buffer { format, dst_sel };
+        // s4..s7 through s[0:3] (the group id in s8), 32_32_32_32_UINT; one register's word
+        // (`REG_FILL_CODE`, the group id in s5), 32_UINT.
+        let four = |change: fn(&mut [u32; 11]), u: [u32; 8]| {
+            let mut c = INLINE_FILL_CODE;
+            c[1] = c[1] & !0x1ff | 8;
+            for k in 0..4 {
+                c[2 + k] = c[2 + k] & !0x1ff | (4 + k as u32);
+            }
+            change(&mut c);
+            whole_fill_value(&prepared(&c[..9], &u, vec![buffer((u[3] >> 12 & 0x7F) as u8, 0xFAC)]), true, 4096)
+        };
+        let v4 = |word: u32, format: u32, stride: u32| [0x10000, stride << 16, 4096, 0xFAC | format << 12, word, word, word, word];
+        assert_eq!(four(|_| {}, v4(7, 75, 16)), Some(((0x10000, 4096 * 16), 7)));
+        assert_eq!(four(|_| {}, v4(0, 75, 16)), Some(((0x10000, 4096 * 16), 0)));
+        assert_eq!(four(|c| c[6] |= 4, v4(0, 75, 16)), None, "a byte offset in the store");
+        assert_eq!(four(|c| c[7] = c[7] & !(0xff << 24) | 5 << 24, v4(0, 75, 16)), None, "a scalar offset register");
+        assert_eq!(four(|c| c[1] = c[1] & !0x1ff | 5, v4(0, 75, 16)), None, "an index not from the workgroup id");
+        assert_eq!(four(|_| {}, v4(0, 75, 32)), None, "16 of 32 bytes an element keep what they held");
+        let mut swizzled = v4(0, 75, 16);
+        swizzled[1] |= 1 << 31;
+        assert_eq!(four(|_| {}, swizzled), None, "swizzled addressing");
+
+        let one = |change: fn(&mut [u32; 6])| {
+            let mut c = REG_FILL_CODE;
+            change(&mut c);
+            whole_fill_value(&prepared(&c, &[0x1000, 4 << 16, 1024, 4 | (20 << 12), 0x1234_5678], vec![buffer(20, 4)]), true, 1024)
+        };
+        assert_eq!(one(|_| {}), Some(((0x1000, 4096), 0x1234_5678)));
+        assert_eq!(one(|c| c[3] |= 4), None, "a byte offset in the store");
+        assert_eq!(one(|c| c[1] = c[1] & !0x1ff | 6), None, "an index not from the workgroup id");
     }
 
     #[test]

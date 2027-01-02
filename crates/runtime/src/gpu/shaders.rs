@@ -10324,7 +10324,9 @@ fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
         return;
     };
     let root = std::env::temp_dir().join(format!("prism-preparation-retention-{}", std::process::id()));
-    if mode != "disabled" { super::trcache::set_dir(root.clone()); }
+    // Exercise the real store and writer without startup maintenance: its background
+    // stale-.tmp sweep can otherwise remove the seed while write_entry renames it.
+    if mode != "disabled" { super::trcache::open_prebuild(root.clone()).unwrap(); }
     let code = [0xbf81_0000];
     let hash = hash_words(&code);
     let spec = Spec::compute([1, 1, 1]);
@@ -10367,6 +10369,8 @@ fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
         let dir = std::fs::read_dir(&root).unwrap().filter_map(Result::ok).find(|e| e.path().is_dir()).unwrap().path();
         // Get the exact device-selector suffix by first writing a valid result.
         keep_prepared_translation(&reference);
+        assert_eq!(PREPARATION_NOT_KEPT[1].load(std::sync::atomic::Ordering::Relaxed), 0, "the seed must be written before inducing a failure");
+        assert!(prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()), "the seed must be readable");
         let file = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).find(|e| e.path().extension().is_some_and(|x| x == "tr")).unwrap().path();
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
@@ -10651,11 +10655,25 @@ pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(
     let (insts, code_hash) = program_local(addr)?;
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
+    let mut analysed = None;
     let plan = match cached {
         Some(p) => p,
-        None => plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths())),
+        None => {
+            if let Some(why) = super::refusals::known(plan_key) {
+                return Err(why);
+            }
+            plan_once(plan_key, || {
+                let t0 = std::time::Instant::now();
+                let p = rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths());
+                analysed = Some(t0.elapsed());
+                p
+            })
+        }
     };
     if let Some(why) = refused(&plan) {
+        if let Some(took) = analysed {
+            super::refusals::note(plan_key, took, &why);
+        }
         return Err(why);
     }
     Ok((insts, plan, code_hash))
@@ -12941,13 +12959,18 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         LOCAL_PLANS.with(|c| c.borrow_mut().insert(plan_key, p.clone()));
         Some(p)
     });
+    let mut analysed = None;
     let plan = match cached {
         Some(p) => p,
         None => {
+            if let Some(why) = super::refusals::known(plan_key) {
+                return Err(format!("{:?} shader {addr:#x} (code {code_hash:#x}): {why}", spec.stage));
+            }
             let p = plan_once(plan_key, || {
                 let t0 = std::time::Instant::now();
                 let _waits = super::shaderpause::recording_waits();
                 let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths());
+                analysed = Some(t0.elapsed());
                 let ms = t0.elapsed().as_millis();
                 if ms >= 100 {
                     crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());
@@ -12965,6 +12988,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         }
     }
     if let Some(why) = refused(&plan) {
+        if let Some(took) = analysed {
+            super::refusals::note(plan_key, took, &why);
+        }
         // (The refused program saved once, as `capture::save_program` allows: development
         // checkouts or DS_CAPTURE_CODE=1.)
         static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);

@@ -341,12 +341,14 @@ sysv! {
     fn sceUserServiceGetAccessibilityZoomFollowFocus(user: i32, out: *mut i32) -> i32 { user_int(out, 0) }
     fn sceUserServiceGetAccessibilityChatTranscription(user: i32, out: *mut i32) -> i32 { user_int(out, 0) }
     fn sceUserServiceGetAccessibilityPressAndHoldDelay(user: i32, out: *mut i32) -> i32 { user_int(out, 0) }
-    /// Game presets {u64 size, u32 fields...}: every field 0 = not set, so
-    /// the title keeps its own defaults (eboot+0x7c91e9 reads them that way).
+    /// The player's game presets (the console's Settings, Saved Data and Game/App Settings):
+    /// {u64 size, u32 fields...}, each field 0 = not set, so that the title keeps its own default.
+    /// Only the performance or quality preset can be set here (`game_priority`).
     fn sceUserServiceGetGamePresets(user: i32, presets: *mut u64) -> i32 {
         if presets.is_null() { return 0x8096_0003u32 as i32; }
-        let size = (*presets).clamp(8, 0x100);
-        std::ptr::write_bytes((::platform::guestspace::host(presets as u64) as *mut u8).add(8), 0, size as usize - 8);
+        let size = (*presets).clamp(8, 0x100) as usize;
+        let block = std::slice::from_raw_parts_mut(::platform::guestspace::host(presets as u64) as *mut u8, size);
+        write_game_presets(block, game_priority());
         0
     }
     fn sceUserServiceGetEvent(ev: *mut i32) -> i32 {
@@ -583,6 +585,42 @@ pub fn register(r: &mut Registry) {
     let _ = cstr; // shared helper import
 }
 
+/// The performance or quality preset the title is told of: 0 not set (the default), 1
+/// performance, 2 quality; `DS_GAME_PRIORITY=performance|quality`. Titles take it for the start
+/// value of their own graphics option, so a choice already in their save may win over it.
+fn game_priority() -> u32 {
+    static P: OnceLock<u32> = OnceLock::new();
+    *P.get_or_init(|| {
+        let p = game_priority_for(std::env::var("DS_GAME_PRIORITY").ok().as_deref());
+        if p != 0 {
+            crate::info!("app: the title is told the player prefers {} (DS_GAME_PRIORITY)", if p == 1 { "performance" } else { "quality" });
+        }
+        p
+    })
+}
+
+/// `game_priority` for a value of `DS_GAME_PRIORITY`.
+fn game_priority_for(v: Option<&str>) -> u32 {
+    match v.map(str::trim) {
+        Some("performance") => 1,
+        Some("quality") => 2,
+        None | Some("" | "none") => 0,
+        Some(v) => {
+            crate::warn!("DS_GAME_PRIORITY={v}: not none, performance or quality; none is reported");
+            0
+        }
+    }
+}
+
+/// Fills the title's game presets block behind its size word: all not set but the priority at
+/// +0xC (where the block is long enough to hold it).
+fn write_game_presets(block: &mut [u8], priority: u32) {
+    block[8..].fill(0);
+    if let Some(field) = block.get_mut(0xC..0x10) {
+        field.copy_from_slice(&priority.to_le_bytes());
+    }
+}
+
 /// A user-service int setting written to `out` (null: the invalid-argument error).
 unsafe fn user_int(out: *mut i32, v: i32) -> i32 {
     if out.is_null() { return 0x8096_0003u32 as i32; }
@@ -618,6 +656,29 @@ pub fn tone_map_luminance(range: u32) -> [f32; 3] {
         }
     }
     if range == 2 { crate::hdr::values().tone_map() } else { [100.0, 100.0, 0.0] }
+}
+
+#[cfg(test)]
+mod game_preset_tests {
+    #[test]
+    fn only_the_priority_asked_for_is_set() {
+        use super::{game_priority_for, write_game_presets};
+        assert_eq!([None, Some(""), Some("none"), Some("fast")].map(game_priority_for), [0; 4]);
+        assert_eq!([Some("performance"), Some(" quality ")].map(game_priority_for), [1, 2]);
+        // (What the title left in the block goes; its size word stays.)
+        for (size, priority) in [(0x28usize, 0u32), (0x30, 1), (0x30, 2)] {
+            let mut block = vec![0xAAu8; size];
+            block[..8].copy_from_slice(&(size as u64).to_le_bytes());
+            write_game_presets(&mut block, priority);
+            let mut want = vec![0u8; size];
+            want[..8].copy_from_slice(&(size as u64).to_le_bytes());
+            want[0xC] = priority as u8;
+            assert_eq!(block, want);
+        }
+        let mut short = [7u8; 8];
+        write_game_presets(&mut short, 1);
+        assert_eq!(short, [7; 8]);
+    }
 }
 
 #[cfg(test)]

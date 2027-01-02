@@ -440,6 +440,7 @@ pub fn set_store(path: std::path::PathBuf) {
     // (Compile times beside the learned specs: they outlive translator versions as these do.)
     if let Some(dir) = path.parent() {
         super::ctimes::open(dir);
+        super::refusals::open(dir);
     }
     let _ = STORE.set(path);
 }
@@ -794,7 +795,7 @@ static EXACT: Mutex<Option<HashMap<(u64, u64), Spec>>> = Mutex::new(None);
 pub(crate) static EXACT_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// FNV-1a over `b` (a `K` line's checksum).
-fn fnv64(b: &[u8]) -> u64 {
+pub(super) fn fnv64(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |a, &x| (a ^ x as u64).wrapping_mul(0x100_0000_01b3))
 }
 

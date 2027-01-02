@@ -747,26 +747,65 @@ pub fn status() -> String {
 mod tests {
     use super::*;
 
+    const HELD_TEST: &str = "hosted::tests::a_held_page_keeps_its_threads_until_its_words_are_back";
+
+    /// A stuck fault handler or scoped worker cannot unwind its way out. Bound the
+    /// isolated process instead, preserving its last phase and reaping all its threads.
+    fn held_child(limit: std::time::Duration, stall: bool) -> Result<(std::process::ExitStatus, String), String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!("prism5-held-test-{}-{}.log", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let file = std::fs::File::create(&path).map_err(|e| format!("{HELD_TEST}: log: {e}"))?;
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", HELD_TEST, "--nocapture"])
+            .env("PRISM5_HELD_TEST", "1").env("DS_SECTIONS", "1").env("DS_RESIDENT", "0")
+            .env_remove("DS_LINUX_ARMING").env_remove("DS_LINUX_WRITE_WATCH")
+            .stdout(file.try_clone().unwrap()).stderr(file);
+        if stall { command.env("PRISM5_HELD_TEST_STALL", "1"); } else { command.env_remove("PRISM5_HELD_TEST_STALL"); }
+        let mut child = command.spawn().map_err(|e| format!("{HELD_TEST}: spawn: {e}"))?;
+        let end = std::time::Instant::now() + limit;
+        let (status, timed_out) = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break (status, false),
+                Ok(None) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(10)),
+                result => {
+                    let _ = child.kill();
+                    let status = child.wait().map_err(|e| format!("{HELD_TEST}: reap: {e}"))?;
+                    if let Err(e) = result { return Err(format!("{HELD_TEST}: wait: {e}")); }
+                    break (status, true);
+                }
+            }
+        };
+        let said = std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        if timed_out { Err(format!("{HELD_TEST}: exceeded {limit:?} deadline; child killed and reaped ({status})\n{said}")) }
+        else { Ok((status, said)) }
+    }
+
+    #[test]
+    fn a_stalled_held_page_test_is_killed_and_named() {
+        let error = held_child(std::time::Duration::from_secs(2), true).expect_err("the parked child must time out");
+        assert!(error.contains(HELD_TEST) && error.contains("deadline") && error.contains("killed and reaped"), "{error}");
+    }
+
     /// Threads read and write pages while others are held and released over and over: no access
     /// passes a held page, no write is lost, every waiting thread goes on. In a process of its
     /// own (the fault handlers and the write watch are process-wide).
     #[test]
     fn a_held_page_keeps_its_threads_until_its_words_are_back() {
-        const NAME: &str = "hosted::tests::a_held_page_keeps_its_threads_until_its_words_are_back";
         if std::env::var_os("PRISM5_HELD_TEST").is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"])
-                .env("PRISM5_HELD_TEST", "1").env("DS_SECTIONS", "1").env("DS_RESIDENT", "0")
-                .env_remove("DS_LINUX_ARMING").env_remove("DS_LINUX_WRITE_WATCH")
-                .output().unwrap();
-            let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            assert!(out.status.success(), "{said}");
+            let (status, said) = held_child(std::time::Duration::from_secs(30), false).unwrap_or_else(|e| panic!("{e}"));
+            assert!(status.success(), "{HELD_TEST}: {said}");
             assert!(said.contains("SKIP held pages") || said.contains("held pages: all parts done"), "the test did not run: {said}");
             if said.contains("SKIP held pages") {
                 crate::platform::write_watch::not_tested("held pages");
             }
             return;
         }
+        if std::env::var_os("PRISM5_HELD_TEST_STALL").is_some() {
+            eprintln!("{HELD_TEST}: deliberately stalled child");
+            loop { std::thread::park(); }
+        }
+        eprintln!("{HELD_TEST}: phase setup");
         crate::mem::reserve_guest_range().unwrap();
         crate::gpu::resident::init_linux_faults();
         crate::platform::signals::ensure_installed().unwrap();
@@ -805,6 +844,14 @@ mod tests {
         let away: [Mutex<Vec<u64>>; PAGES as usize] = [const { Mutex::new(Vec::new()) }; PAGES as usize];
         let stop = std::sync::atomic::AtomicBool::new(false);
         let holds = AtomicU64::new(0);
+        // What a release's words met: [put back to a held page, not put back as nobody held the page
+        // any more, of the first: words that were no longer the garbage (an access that got
+        // through), and with PRISM5_HELD_STALE=1, which puts the second kind back too: words newer
+        // than those, lost by it].
+        let met = [const { AtomicU64::new(0) }; 4];
+        let stale = std::env::var_os("PRISM5_HELD_STALE").is_some();
+        let lost = AtomicU64::new(0);
+        eprintln!("{HELD_TEST}: phase concurrent holds and users");
         std::thread::scope(|s| {
             let server = s.spawn(|| {
                 let mut reqs = Vec::new();
@@ -816,8 +863,22 @@ mod tests {
                         if held(a + p * PAGE) && (ending || reqs.iter().any(|r| r.page == a + p * PAGE)) {
                             std::thread::sleep(std::time::Duration::from_micros(50));
                             let _lock = arm_lock();
+                            // (Asked again under the lock: a hold sets its bits, finds that a write
+                            // was answered meanwhile and gives up. A look without the lock can see
+                            // those bits, and the words taken away for the hold before then went
+                            // over newer ones: "a write was lost", 6 of 35 runs under load.)
+                            let still = held(a + p * PAGE);
+                            met[usize::from(!still)].fetch_add(1, Ordering::Relaxed);
+                            if !still && !stale {
+                                continue;
+                            }
                             for (i, &x) in away[p as usize].lock().iter().enumerate() {
-                                word(p, i).store(x, Ordering::SeqCst);
+                                let was = word(p, i).swap(x, Ordering::SeqCst);
+                                if still && was != !0 {
+                                    met[2].fetch_add(1, Ordering::Relaxed);
+                                } else if !still && was != x {
+                                    met[3].fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                             release(a + p * PAGE, PAGE).unwrap();
                         }
@@ -846,7 +907,7 @@ mod tests {
             });
             let users: Vec<_> = (1..5u64)
                 .map(|i| {
-                    let (at, stop) = (&at, &stop);
+                    let (at, stop, lost) = (&at, &stop, &lost);
                     s.spawn(move || {
                         let _stack = crate::platform::signals::SignalStack::new().unwrap();
                         let mut n = 0u64;
@@ -855,7 +916,12 @@ mod tests {
                             n += 1;
                             for p in 0..PAGES {
                                 let w = at(p, i);
-                                assert_eq!(w.load(Ordering::SeqCst), n - 1, "page {p}: a write was lost");
+                                // (Counted, not asserted here: a thread that ends by a panic leaves the
+                                // others waiting for `stop`.)
+                                let got = w.load(Ordering::SeqCst);
+                                if got != n - 1 && lost.fetch_add(1, Ordering::Relaxed) < 4 {
+                                    eprintln!("page {p}: a write was lost: {got} for {}", n - 1);
+                                }
                                 w.store(n, Ordering::SeqCst);
                             }
                         }
@@ -867,6 +933,9 @@ mod tests {
             stop.store(true, Ordering::SeqCst);
             holder.join().unwrap();
             server.join().unwrap();
+            let met = met.each_ref().map(|c| c.load(Ordering::Relaxed));
+            println!("held pages: releases that put words back {}, looked at too early {}, words that got through a held page {}, words lost by putting back to an open one {}; holds given up {}; writes lost {}", met[0], met[1], met[2], met[3], HOLDS_REFUSED[1].load(Ordering::Relaxed), lost.load(Ordering::Relaxed));
+            assert_eq!((met[2], lost.load(Ordering::Relaxed)), (0, 0), "[through a held page, lost]");
             let waits = HELD_WAITS[0].load(Ordering::Relaxed);
             assert!(waits > 100 && holds.load(Ordering::Relaxed) > 100 && rounds.iter().all(|&n| n > 10), "{waits} waits, rounds {rounds:?}");
             for p in 0..PAGES {
@@ -881,6 +950,7 @@ mod tests {
         // anew, not only when it asks again by the clock (250 ms). (The waiter may also get through
         // between the two: then another one, until 20 waited again.)
         let (mut reqs, mut again, mut longest) = (Vec::new(), 0, std::time::Duration::ZERO);
+        eprintln!("{HELD_TEST}: phase immediate rehold");
         for _ in 0..400 {
             if again >= 20 {
                 break;
@@ -920,6 +990,7 @@ mod tests {
         take_held(&mut reqs);
 
         // A mapping change drops a hold: the thread that waits goes on.
+        eprintln!("{HELD_TEST}: phase mapping change");
         arm(a, PAGE).unwrap();
         assert_eq!(hold_by_host(&[(a, a + PAGE)]), [true]);
         std::thread::scope(|s| {

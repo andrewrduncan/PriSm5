@@ -46,6 +46,12 @@ fn main() {
     }
     println!("cargo:rustc-env=PRISM5_GFX_CONTRACT={:016x}", graphics_contract.finish());
 
+    // The source that says which programs are refused (`gpu::refusals`).
+    let mut rules = std::collections::hash_map::DefaultHasher::new();
+    println!("cargo:rerun-if-changed=src/gpu/shaders.rs");
+    without_cr(std::fs::read("src/gpu/shaders.rs").expect("the refusal rules' source")).hash(&mut rules);
+    println!("cargo:rustc-env=PRISM5_REFUSAL_RULES={:016x}", rules.finish());
+
     // A profile-instrumented build for PGO passes `--cfg prism5_pgo_gen` with
     // `-Cprofile-generate` (docs/WORKFLOW.md).
     println!("cargo::rustc-check-cfg=cfg(prism5_pgo_gen)");

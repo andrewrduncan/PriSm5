@@ -28,18 +28,28 @@ pub const ERR_FLIP_QUEUE_FULL: i32 = 0x8029_0012u32 as i32;
 
 /// The output's resolution as the title is told it (1 = 1080p, 2 = 2160p), at 59.94 Hz: 2160p,
 /// whatever the screen is; the window scales the picture to it, as a console's output does.
-/// `DS_OUTPUT_LINES=1080` is the way back to 1080p (the answer until 31 December 2026).
+/// `DS_OUTPUT_LINES=1080` is the way back to 1080p (the answer until 31 December 2026), for a title
+/// that has the output's resolution told at all (`attribute3` of param.json, bit 2): to the others
+/// a console says 2160p whatever the screen is. (KytyPS5's reading, not measured on a console; GTA
+/// VI, which fills a quarter of the screen when told 1080p, doesn't have the bit.)
 /// A title told of a 1080p SDR output may make 1920x1080 display buffers and still lay its first
 /// screens out for 3840x2160: they filled a quarter of the screen.
 fn output_resolution() -> u32 {
     static R: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *R.get_or_init(|| resolution_for(std::env::var("DS_OUTPUT_LINES").ok().as_deref()))
+    *R.get_or_init(|| {
+        let (lines, attribute3) = (std::env::var("DS_OUTPUT_LINES").ok(), super::app::param_json().get("attribute3").and_then(|v| v.as_i64()));
+        let r = resolution_for(lines.as_deref(), attribute3);
+        if lines.is_some_and(|l| l.trim() == "1080") {
+            crate::info!("videoout: output reported as {} (DS_OUTPUT_LINES=1080, attribute3 {attribute3:#x?})", if r == 1 { "1080p" } else { "2160p: the title doesn't ask to be told less" });
+        }
+        r
+    })
 }
 
-/// `output_resolution` for a value of `DS_OUTPUT_LINES`.
-fn resolution_for(lines: Option<&str>) -> u32 {
+/// `output_resolution` for a value of `DS_OUTPUT_LINES` and the title's `attribute3`.
+fn resolution_for(lines: Option<&str>, attribute3: Option<i64>) -> u32 {
     match lines.map(str::trim) {
-        Some("1080") => 1,
+        Some("1080") => if attribute3.unwrap_or(0) & 4 != 0 { 1 } else { 2 },
         None | Some("" | "2160") => 2,
         Some(v) => {
             crate::warn!("DS_OUTPUT_LINES={v}: not 1080 or 2160; 2160 is reported");
@@ -105,6 +115,44 @@ pub fn dynamic_range() -> u32 {
     LAST.load(Ordering::Relaxed)
 }
 const REFRESH_59_94HZ: u64 = 3;
+const REFRESH_119_88HZ: u64 = 13;
+
+/// The output mode the title has configured (`sceVideoOutConfigureOutput`): the default, or
+/// 119.88 Hz where that is offered (`high_refresh_offered`).
+static OUTPUT_MODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(OUTPUT_MODE_DEFAULT);
+
+/// Whether the 119.88 Hz output is offered to the title: `DS_OUTPUT_HZ=120` (default 60: never),
+/// and only to a title that declares it, as on the console. What the title is told only: the
+/// vblanks keep their rate (`DS_VBLANK_HZ` changes that, for diagnosis), so a title that counts
+/// them runs at half its speed or frame rate in this mode until they follow it.
+fn high_refresh_offered() -> bool {
+    static O: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *O.get_or_init(|| {
+        let on = high_refresh_for(std::env::var("DS_OUTPUT_HZ").ok().as_deref(), super::app::param_json().get("attribute3").and_then(|v| v.as_i64()));
+        if on {
+            crate::info!("videoout: a 119.88 Hz output is offered to the title (DS_OUTPUT_HZ)");
+        }
+        on
+    })
+}
+
+/// `high_refresh_offered` for a value of `DS_OUTPUT_HZ` and the title's `attribute3`
+/// (param.json), whose bit 6 declares high frame rate output.
+fn high_refresh_for(hz: Option<&str>, attribute3: Option<i64>) -> bool {
+    match hz.map(str::trim) {
+        Some("120") => attribute3.unwrap_or(0) & 0x40 != 0,
+        None | Some("" | "60") => false,
+        Some(v) => {
+            crate::warn!("DS_OUTPUT_HZ={v}: not 60 or 120; 60 is reported");
+            false
+        }
+    }
+}
+
+/// The output status's refresh rate in output mode `mode`.
+fn refresh_of(mode: u64) -> u64 {
+    if mode == OUTPUT_MODE_120HZ { REFRESH_119_88HZ } else { REFRESH_59_94HZ }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BufferAttr {
@@ -727,6 +775,7 @@ sysv! {
             gamma: 1.0,
         });
         drop(g);
+        OUTPUT_MODE.store(OUTPUT_MODE_DEFAULT, std::sync::atomic::Ordering::Relaxed);
         // One vblank thread for the process: it idles while no port is open (a title may close
         // the port and open it again; a second thread would tick the vblanks twice as often).
         static VBLANK_THREAD: std::sync::Once = std::sync::Once::new();
@@ -780,14 +829,19 @@ sysv! {
         std::ptr::write_bytes(opt, 0, OUTPUT_OPTIONS_SIZE);
         0
     }
-    /// 1 for the default output mode (the one we present in); 0 for the others (119.88 Hz,
-    /// the VR headset modes): the title keeps the default.
+    /// 1 for the default output mode (the one we present in), and for 119.88 Hz where it is offered
+    /// (`high_refresh_offered`); 0 for the others (the VR headset modes): the title keeps the default.
     fn sceVideoOutIsOutputSupported(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64, reserved: u64) -> i32 {
         output_mode_check(h, mode, opt, reserved_ptr, reserved)
     }
     fn sceVideoOutConfigureOutput(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64, reserved: u64) -> i32 {
         match output_mode_check(h, mode, opt, reserved_ptr, reserved) {
-            1 => 0,
+            1 => {
+                if OUTPUT_MODE.swap(mode, std::sync::atomic::Ordering::Relaxed) != mode {
+                    crate::info!("videoout: the title configures output mode {mode:#x}");
+                }
+                0
+            }
             0 => ERR_UNAVAILABLE_OUTPUT_MODE,
             e => e,
         }
@@ -831,7 +885,7 @@ sysv! {
             std::ptr::write_bytes(st, 0, 0x30);
             *(::platform::guestspace::host(st as u64) as *mut u32) = output_resolution();
             *(st.add(4) as *mut u32) = dynamic_range();
-            *(st.add(8) as *mut u64) = REFRESH_59_94HZ;
+            *(st.add(8) as *mut u64) = refresh_of(OUTPUT_MODE.load(std::sync::atomic::Ordering::Relaxed));
             0
         }).unwrap_or_else(|e| e)
     }
@@ -957,11 +1011,12 @@ sysv! {
 
 const OUTPUT_OPTIONS_SIZE: usize = 64;
 const OUTPUT_MODE_DEFAULT: u64 = 1;
+const OUTPUT_MODE_120HZ: u64 = 0xF;
 const ERR_UNSUPPORTED_OUTPUT_MODE: i32 = 0x8029_0016u32 as i32;
 const ERR_UNAVAILABLE_OUTPUT_MODE: i32 = 0x8029_0019u32 as i32;
 const ERR_INVALID_OPTION: i32 = 0x8029_001Au32 as i32;
 /// Output modes a title may ask for: default, 119.88 Hz and the VR headset's 89.91/119.88 Hz.
-const OUTPUT_MODES: [u64; 4] = [OUTPUT_MODE_DEFAULT, 0xF, 0x2000C, 0x2000F];
+const OUTPUT_MODES: [u64; 4] = [OUTPUT_MODE_DEFAULT, OUTPUT_MODE_120HZ, 0x2000C, 0x2000F];
 
 /// Whether output `mode` is available on port `h` (1/0), or the error for a bad request.
 unsafe fn output_mode_check(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64, reserved: u64) -> i32 {
@@ -971,7 +1026,12 @@ unsafe fn output_mode_check(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64
         return ERR_INVALID_OPTION;
     }
     if !OUTPUT_MODES.contains(&mode) { return ERR_UNSUPPORTED_OUTPUT_MODE; }
-    (mode == OUTPUT_MODE_DEFAULT) as i32
+    output_mode_available(mode, high_refresh_offered()) as i32
+}
+
+/// Whether a known output mode is available, 119.88 Hz being `offered` or not.
+fn output_mode_available(mode: u64, offered: bool) -> bool {
+    mode == OUTPUT_MODE_DEFAULT || (mode == OUTPUT_MODE_120HZ && offered)
 }
 
 pub fn register(r: &mut Registry) {
@@ -1507,11 +1567,27 @@ pub mod latency {
 mod output_call_tests {
     #[test]
     fn the_output_is_reported_as_2160p_unless_1080_is_asked_for() {
-        assert_eq!(super::resolution_for(None), 2);
-        assert_eq!(super::resolution_for(Some("")), 2);
-        assert_eq!(super::resolution_for(Some("2160")), 2);
-        assert_eq!(super::resolution_for(Some(" 1080 ")), 1);
-        assert_eq!(super::resolution_for(Some("1440")), 2);
+        let told = Some(0x8440044);
+        for lines in [None, Some(""), Some("2160"), Some("1440")] {
+            assert_eq!(super::resolution_for(lines, told), 2, "{lines:?}");
+        }
+        assert_eq!(super::resolution_for(Some(" 1080 "), told), 1);
+        // A title without the bit, or without a param.json, hears 2160p all the same.
+        assert_eq!(super::resolution_for(Some("1080"), Some(0xa400050)), 2);
+        assert_eq!(super::resolution_for(Some("1080"), None), 2);
+    }
+
+    #[test]
+    fn a_120_hz_output_is_offered_only_when_asked_for_and_declared() {
+        let declared = Some(0x8440044);
+        assert!(super::high_refresh_for(Some(" 120 "), declared));
+        for (hz, attribute3) in [(None, declared), (Some(""), declared), (Some("60"), declared), (Some("144"), declared), (Some("120"), Some(0x400004)), (Some("120"), None)] {
+            assert!(!super::high_refresh_for(hz, attribute3), "{hz:?} {attribute3:?}");
+        }
+        // Offered: the mode is available and the status tells 119.88 Hz in it; the headset's never.
+        assert!(super::output_mode_available(0xF, true) && !super::output_mode_available(0xF, false));
+        assert!(super::output_mode_available(1, false) && !super::output_mode_available(0x2000F, true));
+        assert_eq!((super::refresh_of(1), super::refresh_of(0xF)), (3, 13));
     }
 
     /// Marvel's Wolverine calls this before its first frame: the NID must be served.

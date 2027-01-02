@@ -2921,6 +2921,9 @@ struct Backing {
     /// Cold words whose backed bits a sweep cleared, still bound
     /// (`unback_cold`): their bits, their stamp then, the flip.
     draining: std::collections::HashMap<usize, (u64, u32, u32)>,
+    /// Pages of holes (`without_memory`) that still had memory of a mapping the title gave up, still
+    /// bound, their backed bits cleared: by word the bits and the flip (`take_back_holes`).
+    leaving: std::collections::HashMap<usize, (u64, u32)>,
     /// A block allocated outside this lock (`refill_spare`), which `take_page` takes before
     /// allocating under it.
     spare: Option<PageMem>,
@@ -3341,6 +3344,10 @@ type PageMem = vk::DeviceMemory;
 /// A page of device memory for a sparse bind: a mirror page (freed pages
 /// first) or, with `marks`, a bit page of the written-bit maps.
 fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Result<(PageMem, u64, usize), String> {
+    #[cfg(test)]
+    if FAIL_A_CLAIM.swap(false, Ordering::AcqRel) {
+        return Err("no page (test)".into());
+    }
     // (Free pages of blocks in system memory, at the list's start, only once video memory has
     // none: below.)
     if !marks {
@@ -3939,7 +3946,7 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
         c.limits.sparse_address_space_size >> 30
     );
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, mark_clean: None, mark_zero: Vec::new(), claimed: vec![0; words], empty: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, mark_clean: None, mark_zero: Vec::new(), claimed: vec![0; words], empty: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), leaving: Default::default(), spare: None, system: Vec::new() });
     super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, held, None);
     let m = Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), kinds: (0..words).map(|_| std::sync::atomic::AtomicU8::new(0)).collect() };
     note(&format!("mirror: at address {va:#x}; giving the zero page and the page table memory"));
@@ -3993,7 +4000,7 @@ fn make_mirror(_note: &dyn Fn(&str)) -> Result<Mirror, String> {
     let va = hal::buffer_address(buf);
     crate::info!("resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, a placement-sparse buffer, pages of {} KiB; device address {va:#x})", size >> 30, page >> 10);
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, mark_clean: None, mark_zero: Vec::new(), claimed: vec![0; words], empty: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, mark_clean: None, mark_zero: Vec::new(), claimed: vec![0; words], empty: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), leaving: Default::default(), spare: None, system: Vec::new() });
     Ok(Mirror { buf, page, mem_type: 0, type_bits: 0, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), kinds: (0..words).map(|_| std::sync::atomic::AtomicU8::new(0)).collect() })
 }
 
@@ -4027,6 +4034,131 @@ const KEPT_EMPTY: &str = "a hole that stays without memory";
 /// (`Backing::claimed`).
 static CLAIMS: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a page was ever noted empty or leaving (`Backing::empty`, `Backing::leaving`): without
+/// one, a placement asks nothing of the guest's mappings.
+static HOLES_NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Pages of holes wait for `take_back_holes`.
+static HOLES_LEAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Pages of holes that still had memory and were to lose it, lost it, kept it (the title has them
+/// again), and pages a placement asked for that the title has not (left without memory).
+pub static HOLE_PAGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Takes the memory from pages of holes at least `DRAIN_FLIPS` flips after their backed bits were
+/// cleared (`without_memory`): no batch still running was recorded with them by then. As
+/// `unback_cold`, but by pages: a hole's neighbours in the same word are in use every frame. At most
+/// `max` pages a call.
+fn take_back_holes(m: &Mirror, drain: u32, max: u32) -> Result<(), String> {
+    let now = super::FRAMES.load(Ordering::Relaxed) as u32;
+    let mut g = m.blocks.lock();
+    if g.binding || !g.pending.is_empty() {
+        return Ok(());
+    }
+    let mut words: Vec<(usize, u64)> = Vec::new();
+    let mut n = 0;
+    for (&w, &(bits, at)) in &g.leaving {
+        if now.wrapping_sub(at) >= drain && n < max {
+            n += bits.count_ones();
+            words.push((w, bits));
+        }
+    }
+    if words.is_empty() {
+        return Ok(());
+    }
+    let mut unbinds = Vec::new();
+    for &(w, bits) in &words {
+        g.leaving.remove(&w);
+        for i in (0..64u64).filter(|i| bits & (1 << i) != 0) {
+            unbinds.push(vk::SparseMemoryBind::default().resource_offset((w as u64 * 64 + i) * m.page).size(m.page));
+        }
+    }
+    // (Claimed until the unbind is done, as in `unback_cold`: a placement of them waits for it.)
+    let r = parking_lot::MutexGuard::unlocked(&mut g, || bind_pages_now(m, &unbinds, &[], " (unbinding a hole)"));
+    let mut pages = 0u64;
+    for &(w, bits) in &words {
+        if r.is_err() {
+            m.backed[w].fetch_or(bits, Ordering::AcqRel);
+            continue;
+        }
+        for i in (0..64u64).filter(|i| bits & (1 << i) != 0) {
+            let p = w as u64 * 64 + i;
+            g.claimed[w] &= !(1 << i);
+            CLAIMS.fetch_add(1, Ordering::Release);
+            if let Some((blk, off)) = g.page_mem.remove(&p) {
+                g.give_page(blk, off);
+            }
+            super::fe2::invalidate(guest_at(p * m.page), m.page);
+            pages += 1;
+        }
+    }
+    HOLES_LEAVING.store(!g.leaving.is_empty(), Ordering::Release);
+    m.bound.notify_all();
+    drop(g);
+    STATS[S_BACKED].fetch_sub(pages, Ordering::Relaxed);
+    HOLE_PAGES[1].fetch_add(pages, Ordering::Relaxed);
+    r
+}
+
+/// Why `back_in` refuses a range with pages of a hole while the mapping table is held.
+const MAPPINGS_HELD: &str = "a hole's pages, and the guest's mappings are held";
+
+/// Why one look of `back_in`'s is not enough: the guest's mappings changed since, or the first hole
+/// was noted, before which none is taken.
+const MAPPINGS_OLD: &str = "a hole's pages, and the guest's mappings changed";
+
+/// Called once by the next placement, between its look at the guest's mappings and the lock.
+#[cfg(test)]
+pub static AFTER_ASKING: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> = parking_lot::Mutex::new(None);
+
+/// `HOLES_NOTED`.
+#[cfg(test)]
+pub fn holes_noted() -> bool {
+    HOLES_NOTED.load(Ordering::Acquire)
+}
+
+/// The next claim of a page fails (`take_page`).
+#[cfg(test)]
+pub static FAIL_A_CLAIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether every page of guest [a, b) is noted as a hole's.
+#[cfg(test)]
+pub fn all_noted_empty(a: u64, b: u64) -> bool {
+    let m = MIRROR.get().unwrap();
+    let g = m.blocks.lock();
+    (mirror_at(a) / m.page..=mirror_at(b - 1) / m.page).all(|p| g.empty[(p / 64) as usize] & (1u64 << (p % 64)) != 0)
+}
+
+/// Sleeps `ms`, looking at the holes' pages meanwhile (`gpu-unback`'s thread).
+fn sleep_over_holes(ms: u64) {
+    const EVERY: u64 = 250;
+    let mut left = ms;
+    while left > 0 {
+        let d = left.min(EVERY);
+        std::thread::sleep(std::time::Duration::from_millis(d));
+        left -= d;
+        if HOLES_LEAVING.load(Ordering::Acquire)
+            && let Some(m) = MIRROR.get()
+            && let Err(e) = take_back_holes(m, DRAIN_FLIPS, 256)
+        {
+            crate::warn!("resident: a hole's pages not unbound: {e}");
+        }
+    }
+}
+
+/// `take_back_holes` at once, for a test whose work is done.
+#[cfg(test)]
+pub fn take_back_holes_now() {
+    take_back_holes(MIRROR.get().unwrap(), 0, u32::MAX).unwrap();
+}
+
+/// The holes' pages in the status ("" before any).
+pub fn hole_pages_line() -> String {
+    let v = HOLE_PAGES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if v == [0; 4] {
+        return String::new();
+    }
+    format!("    pages of holes that still had card memory: {} to lose it, {} lost it, {} kept as the title has them again; asked for without the title having them: {}\n", v[0], v[1], v[2], v[3])
+}
+
 /// Whether no page of the mirror under guest [a, b) has card memory, nor is about to get any: reads
 /// there give 0 and stores are dropped (`hal::Caps::sparse_zeros`). A range the title unmapped keeps
 /// its memory in the mirror with what was in it, until a sweep takes cold pages, and a placement
@@ -4034,8 +4166,10 @@ static CLAIMS: AtomicU64 = AtomicU64::new(0);
 /// the guest's mappings. By the claims: a page being swept (`draining`) has lost its backed bit and
 /// still has its memory.
 /// A yes lasts: the pages are noted in the same hold of the lock (`Backing::empty`), and only a
-/// placement of memory the title has there again gives them any. The helper's jobs and the rest of a
-/// neighbour's granule leave them out, however late they come.
+/// placement of memory the title has there again gives them any. The helper's jobs, the rest of a
+/// neighbour's granule and a placement of a range declared over them leave them out.
+/// On a no the pages are on their way to lose what they have (`take_back_holes`): the title gave up
+/// that mapping (the caller looked), and some flips later the answer is yes.
 pub fn without_memory(a: u64, b: u64) -> bool {
     thread_local! {
         /// Answers for the `CLAIMS` they were asked at.
@@ -4059,6 +4193,24 @@ pub fn without_memory(a: u64, b: u64) -> bool {
             if none {
                 for p in pages {
                     g.empty[(p / 64) as usize] |= 1u64 << (p % 64);
+                }
+                HOLES_NOTED.store(true, Ordering::Release);
+            } else {
+                let now = super::FRAMES.load(Ordering::Relaxed) as u32;
+                let g = &mut *g;
+                for p in pages {
+                    let (w, bit) = ((p / 64) as usize, 1u64 << (p % 64));
+                    if g.claimed[w] & bit == 0 || m.backed[w].load(Ordering::Acquire) & bit == 0 {
+                        continue;
+                    }
+                    let l = g.leaving.entry(w).or_insert((0, now));
+                    *l = (l.0 | bit, now);
+                    m.backed[w].fetch_and(!bit, Ordering::AcqRel);
+                    HOLE_PAGES[0].fetch_add(1, Ordering::Relaxed);
+                }
+                if !g.leaving.is_empty() {
+                    HOLES_NOTED.store(true, Ordering::Release);
+                    HOLES_LEAVING.store(true, Ordering::Release);
                 }
             }
             none
@@ -4218,6 +4370,18 @@ pub fn back_ahead_line() -> String {
 }
 
 fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), String> {
+    for _ in 0..3 {
+        match back_in_told(m, base, len, count) {
+            // (What was claimed stays so; the rest is judged by the mappings as they are now.)
+            Err(e) if e == MAPPINGS_OLD => {}
+            r => return r,
+        }
+    }
+    back_in_told(m, base, len, count)
+}
+
+/// `back_in` with one look at the guest's mappings.
+fn back_in_told(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), String> {
     if !placed_range(base, len) {
         return Err(format!("{base:#x}+{len:#x} is outside the mirror"));
     }
@@ -4260,15 +4424,78 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     let in_slots = first * m.page >= rdna::translate::block_zero();
     let pages = places_end(first, last, m.page, rdna::translate::block_zero()) / m.page;
     let (g0, g1) = (first & !(gran - 1), (last | (gran - 1)).min(pages - 1));
-    let mut g = m.blocks.lock();
-    restore_draining(&mut g, m, first / 64, last / 64);
-    let (mut alloc_ns, mut binds_here, mut pages_here, mut bind_ns) = (0u64, 0u64, 0u64, 0u64);
+    // (Pages noted as a hole's get memory only where the title has some again; asked before the lock,
+    // whose holders must not wait for the mappings'.)
     let helper = IN_AHEAD.with(|f| f.get());
-    let mut claim = |g: &mut Backing, a: u64, b: u64| -> Result<(), String> {
-        // (The helper's job reaches into a hole that is to stay empty: queued before it was one.)
-        if helper && (first..=last).any(|p| g.empty[(p / 64) as usize] & (1u64 << (p % 64)) != 0) {
+    let asked = !helper && HOLES_NOTED.load(Ordering::Acquire);
+    let maps = crate::mem::MAP_GEN.load(Ordering::SeqCst);
+    let title_has: Option<Vec<(u64, u64)>> = if asked { super::holes::mapped_runs_now(guest_at(first * m.page), (last + 1 - first) * m.page) } else { None };
+    #[cfg(test)]
+    {
+        let then = AFTER_ASKING.lock().take();
+        if let Some(f) = then {
+            f();
+        }
+    }
+    let gone = |p: u64| {
+        let a = guest_at(first * m.page) + (p - first) * m.page;
+        title_has.as_ref().is_some_and(|runs| !runs.iter().any(|&(x, e)| x < a + m.page && a < e))
+    };
+    let noted = |g: &Backing, p: u64| {
+        let (w, bit) = ((p / 64) as usize, 1u64 << (p % 64));
+        g.empty[w] & bit != 0 || g.leaving.get(&w).is_some_and(|l| l.0 & bit != 0)
+    };
+    // A page of the range that stays without memory: a hole's, and the title has nothing there.
+    let left = |g: &Backing, p: u64| noted(g, p) && gone(p);
+    // Whether noted pages of the range may be judged by `title_has`; asked at every hold of the lock.
+    // The first hole of all may be noted between that look and the lock (CODEX-MW4's reading of
+    // ee758ca8), and the title may give up there what it had when asked, also while the lock is
+    // given up below; whoever notes that hole has seen it gone, so the number has moved.
+    let told = |g: &Backing| -> Result<(), String> {
+        if !(first..=last).any(|p| noted(g, p)) {
+            return Ok(());
+        }
+        if helper {
             return Err(KEPT_EMPTY.into());
         }
+        if !asked || crate::mem::MAP_GEN.load(Ordering::SeqCst) != maps {
+            return Err(MAPPINGS_OLD.into());
+        }
+        // (Not known whether the title has them again: this placement goes another way.)
+        if title_has.is_none() { Err(MAPPINGS_HELD.into()) } else { Ok(()) }
+    };
+    let mut g = m.blocks.lock();
+    if !helper {
+        told(&g)?;
+    }
+    restore_draining(&mut g, m, first / 64, last / 64);
+    if !g.leaving.is_empty() {
+        for p in first..=last {
+            let (w, bit) = ((p / 64) as usize, 1u64 << (p % 64));
+            if g.leaving.get(&w).is_none_or(|l| l.0 & bit == 0) {
+                continue;
+            }
+            if helper || left(&g, p) {
+                HOLE_PAGES[3].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let l = g.leaving.get_mut(&w).unwrap();
+            l.0 &= !bit;
+            if l.0 == 0 {
+                g.leaving.remove(&w);
+            }
+            m.backed[w].fetch_or(bit, Ordering::AcqRel);
+            HOLE_PAGES[2].fetch_add(1, Ordering::Relaxed);
+        }
+        // (The helper's job for a hole on its way out: as for an empty one.)
+        if helper && (first..=last).any(|p| g.leaving.get(&((p / 64) as usize)).is_some_and(|l| l.0 & (1u64 << (p % 64)) != 0)) {
+            return Err(KEPT_EMPTY.into());
+        }
+    }
+    let (mut alloc_ns, mut binds_here, mut pages_here, mut bind_ns) = (0u64, 0u64, 0u64, 0u64);
+    let mut claim = |g: &mut Backing, a: u64, b: u64| -> Result<(), String> {
+        // (The helper's job reaches into a hole that is to stay empty: queued before it was one.)
+        told(g)?;
         for p in a..=b {
             let (w, bit) = ((p / 64) as usize, 1u64 << (p % 64));
             if g.claimed[w] & bit != 0 {
@@ -4278,7 +4505,10 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
                 if p < first || p > last {
                     continue;
                 }
-                g.empty[w] &= !bit;
+                if left(g, p) {
+                    HOLE_PAGES[3].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
             }
             // (The written-bit maps' bits of the page first, in the same bind: a page claimed
             // whose bits then found no memory was bound later without them.)
@@ -4287,6 +4517,8 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             g.pending.push(vk::SparseMemoryBind::default().resource_offset(p * m.page).size(m.page).memory(mem).memory_offset(at));
             g.page_mem.insert(p, (blk, at));
             g.claimed[w] |= bit;
+            // (Only now: a claim that fails leaves the hole as it was noted.)
+            g.empty[w] &= !bit;
             CLAIMS.fetch_add(1, Ordering::Release);
         }
         Ok(())
@@ -4314,7 +4546,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         }
     };
     let refused = |g: &Backing, e: String| {
-        if e == KEPT_EMPTY {
+        if e == KEPT_EMPTY || e == MAPPINGS_OLD || e == MAPPINGS_HELD {
             return e;
         }
         let without = (first..=last).filter(|&p| g.claimed[(p / 64) as usize] & (1u64 << (p % 64)) == 0).count() as u64;
@@ -4326,7 +4558,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         return Err(refused(&g, e));
     }
     loop {
-        if (first..=last).all(backed) {
+        if (first..=last).all(|p| backed(p) || left(&g, p)) {
             break;
         }
         if !g.binding && g.pending.is_empty() {
@@ -4741,7 +4973,7 @@ pub fn maybe_unback() {
                 // at 3.2 GB, 454 MiB of it cold, 2026-11-21. In time, not flips: 300 flips were
                 // 2.5 s at the tour's 120 a second or uncapped, the review of 2026-11-21 night.)
                 let pressure = short_of_room();
-                std::thread::sleep(std::time::Duration::from_millis(if pressure { PRESSURE_EVERY_MS } else { UNBACK_EVERY_MS }));
+                sleep_over_holes(if pressure { PRESSURE_EVERY_MS } else { UNBACK_EVERY_MS });
                 let (f, at) = (super::FRAMES.load(Ordering::Relaxed), std::time::Instant::now());
                 let dt = at.duration_since(last_at).as_secs_f64();
                 if dt > 0.5 && f >= last_flips {

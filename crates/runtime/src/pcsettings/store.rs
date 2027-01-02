@@ -72,10 +72,18 @@ fn parse(kind: Kind, s: &str) -> Option<u32> {
 const RETIRED: &[&str] = &["Setting_PC_MouseSensitivity", "Setting_PC_InvertMouseY", "Setting_PC_HdrOutput"];
 
 /// Settings no longer offered (2027-01-01: the render size, the upscaler and its mode, gone from
-/// PriSm5 OS and the panel): a value kept for them by an older version is not read, so every game
-/// starts at its own render size and anti-aliasing; nobody is held to a choice they can no longer
-/// see. They are still settings: the control channel (`pcset`) and a title's pack set them.
-pub const SET_ASIDE: &[&str] = &["Setting_PC_RenderScale", "Setting_PC_AntiAliasing", "Setting_PC_UpscaleMode"];
+/// PriSm5 OS and the panel; frame generation, the aspect ratio and the menu and HUD size, which
+/// neither of them shows either): a value kept for them by an older version is not read, so every
+/// game starts at its own; nobody is held to a choice they can no longer see. They are still
+/// settings: the control channel (`pcset`) and a title's pack set them.
+pub const SET_ASIDE: &[&str] = &[
+    "Setting_PC_RenderScale",
+    "Setting_PC_AntiAliasing",
+    "Setting_PC_UpscaleMode",
+    "Setting_PC_FrameGeneration",
+    "Setting_PC_AspectRatio",
+    "Setting_PC_UiSize",
+];
 
 /// Loads the values (`name = value` lines; unknown names and bad values are logged and left
 /// out) for these definitions.
@@ -253,16 +261,21 @@ pub fn set_by_name(name: &str, value: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// An older version's render size, upscaler and upscaling mode are not read; the rest is.
+    /// An older version's render size, upscaler, upscaling mode, frame generation, aspect ratio
+    /// and menu size are not read; the rest is. None of them is in the panel.
     #[test]
     fn settings_set_aside_are_not_read() {
-        let names = ["Setting_PC_RenderScale", "Setting_PC_AntiAliasing", "Setting_PC_UpscaleMode", "Setting_PC_Bloom", "Setting_PC_FrameRateLimit"];
-        let by_name: HashMap<String, (u32, Kind)> = names.iter().map(|n| (n.to_string(), (super::super::setting_hash(n), Kind::Int))).collect();
-        let text = "# old\nSetting_PC_RenderScale = 4\nSetting_PC_AntiAliasing = 3\nSetting_PC_UpscaleMode = 3\nSetting_PC_Bloom = 0\nSetting_PC_FrameRateLimit = 2\n";
+        let gone = ["RenderScale", "AntiAliasing", "UpscaleMode", "FrameGeneration", "AspectRatio", "UiSize"];
+        let names: Vec<String> = gone.iter().chain(&["Bloom", "FrameRateLimit"]).map(|n| format!("Setting_PC_{n}")).collect();
+        let by_name: HashMap<String, (u32, Kind)> = names.iter().map(|n| (n.clone(), (super::super::setting_hash(n), Kind::Int))).collect();
+        let text = "# old\nSetting_PC_RenderScale = 4\nSetting_PC_AntiAliasing = 3\nSetting_PC_UpscaleMode = 3\nSetting_PC_FrameGeneration = 1\nSetting_PC_AspectRatio = 2\nSetting_PC_UiSize = 2\nSetting_PC_Bloom = 0\nSetting_PC_FrameRateLimit = 2\n";
         let v = read_values(text, &by_name, std::path::Path::new("pcsettings.txt"));
         let h = |n: &str| super::super::setting_hash(n);
         assert_eq!(v.len(), 2);
         assert_eq!((v.get(&h("Setting_PC_Bloom")), v.get(&h("Setting_PC_FrameRateLimit"))), (Some(&0), Some(&2)));
-        assert!(SET_ASIDE.iter().all(|n| !v.contains_key(&h(n))));
+        for n in gone {
+            assert!(!v.contains_key(&h(&format!("Setting_PC_{n}"))), "{n} was read");
+            assert!(!super::super::PANEL_IDS.contains(&n), "{n} is offered but not read");
+        }
     }
 }

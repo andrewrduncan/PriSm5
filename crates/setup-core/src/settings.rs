@@ -117,10 +117,11 @@ impl Default for Settings {
     }
 }
 
-/// Settings PriSm5 no longer offers (render size, upscaler, the upscaling mode): what an older
-/// version kept for them is left in pcsettings.txt, never read (the runtime's store ignores them
-/// too), so every game starts at its own render size and anti-aliasing.
-pub const RETIRED: [&str; 3] = ["RenderScale", "AntiAliasing", "UpscaleMode"];
+/// Settings PriSm5 no longer offers (render size, upscaler, the upscaling mode, frame generation,
+/// aspect ratio, menu and HUD size): what an older version kept for them is left in
+/// pcsettings.txt, never read (the runtime's store ignores them too), so every game starts at
+/// its own.
+pub const RETIRED: [&str; 6] = ["RenderScale", "AntiAliasing", "UpscaleMode", "FrameGeneration", "AspectRatio", "UiSize"];
 
 impl Settings {
     pub fn load(paths: &Paths) -> Settings {

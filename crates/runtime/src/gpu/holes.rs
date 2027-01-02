@@ -163,6 +163,15 @@ pub fn mapped_runs_below(base: u64, size: u64, most: usize) -> Option<Vec<(u64, 
     (met <= most).then_some(out)
 }
 
+/// `mapped_runs`; None when the mapping table is held (as `mapped_ahead`).
+pub fn mapped_runs_now(base: u64, size: u64) -> Option<Vec<(u64, u64)>> {
+    let end = base.saturating_add(size);
+    let st = crate::mem::try_mapping_read()?;
+    let usable = |v: &crate::mem::Vma| (v.start, v.end(), v.kind != crate::mem::VmaKind::Reserved && v.prot != 0);
+    let first = st.find(base).map(usable).filter(|f| f.0 < base);
+    Some(runs(base, end, first.into_iter().chain(st.starting_in(base, end).map(usable))))
+}
+
 /// How far the guest has memory from `at` on without a hole, `size` at most; None when it has none
 /// there or its mapping table is held (asked where a lock of the mirror's may be waited for).
 pub fn mapped_ahead(at: u64, size: u64) -> Option<u64> {
