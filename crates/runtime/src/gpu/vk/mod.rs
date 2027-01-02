@@ -551,13 +551,6 @@ fn init_inner() -> Result<(), String> {
         if validation || labels_on {
             exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
-        // The upscalers' instance extensions (`super::upscale`: XeSS's, Streamline's for DLSS).
-        let up_inst = crate::gpu::upscale::instance_extensions(&inst_exts);
-        for e in &up_inst {
-            if !exts.iter().any(|&x| CStr::from_ptr(x) == e.as_c_str()) {
-                exts.push(e.as_ptr());
-            }
-        }
         // Portability drivers (MoltenVK on macOS) are listed only to instances that ask for them.
         let portability = cfg!(target_os = "macos") && inst_has(ash::khr::portability_enumeration::NAME);
         if portability {
@@ -710,8 +703,6 @@ fn init_inner() -> Result<(), String> {
         // (Two queues of the graphics family when it has them: the second for the hidden
         // present, `Ctx::present_queue`.)
         let prio2 = [1.0f32, 0.5];
-        // (With Streamline's queues too, frame generation's: `up_dev` below.)
-        let mut prio_all: Vec<f32> = Vec::new();
         // (`DS_PRESENT_QUEUE=0`: one queue, as on a device with one in that family: a test.)
         let gfx_queues = if std::env::var("DS_PRESENT_QUEUE").ok().as_deref() == Some("0") { 1 } else { instance.get_physical_device_queue_family_properties(pdev).get(qf as usize).map_or(1, |q| q.queue_count) };
         let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(if gfx_queues >= 2 { &prio2[..] } else { &prio[..] })];
@@ -789,26 +780,6 @@ fn init_inner() -> Result<(), String> {
         let has_hdr_meta = colorspaces && dev_has(ash::ext::hdr_metadata::NAME);
         if has_hdr_meta {
             dexts.push(ash::ext::hdr_metadata::NAME.as_ptr());
-        }
-        // The upscalers' device extensions and features (`super::upscale`).
-        let up_dev = crate::gpu::upscale::device_needs(&instance, pdev);
-        // Streamline's own queues (frame generation's) after the port's in the graphics family.
-        let host_q = qci[0].queue_count;
-        let sl_q = up_dev.sl_graphics_queues + up_dev.sl_compute_queues;
-        if sl_q > 0 {
-            let have = instance.get_physical_device_queue_family_properties(pdev).get(qf as usize).map_or(0, |q| q.queue_count);
-            if host_q + sl_q <= have {
-                prio_all = (0..host_q + sl_q).map(|i| if i == 0 { 1.0 } else { 0.5 }).collect();
-                qci[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio_all);
-                crate::gpu::upscale::frame_generation_queues(up_dev.sl_graphics_queues, up_dev.sl_compute_queues);
-            } else {
-                crate::gpu::upscale::frame_generation_queues_missing(have, host_q + sl_q);
-            }
-        }
-        for e in &up_dev.extensions {
-            if !dexts.iter().any(|&x| CStr::from_ptr(x) == e.as_c_str()) {
-                dexts.push(e.as_ptr());
-            }
         }
         let memory_budget = instance
             .enumerate_device_extension_properties(pdev)
@@ -1407,9 +1378,9 @@ fn init_inner() -> Result<(), String> {
         // And AMD's float instructions are the console's own (`rdna::translate::set_native_float`).
         rdna::translate::set_native_float(native_float);
         crate::info!("native float instructions: parts {}", rdna::translate::native_float());
-        // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
-        // library makes one at its start (the validation layer reported the feature missing,
-        // 2026-11-11).
+        // Private data slots (Vulkan 1.3's privateData) where the device has them: nothing here makes
+        // one (NVIDIA's DLSS library did), but the feature is part of the pipelines' compatibility
+        // identity below: without it every binary stored before would be refused.
         let private_data = {
             let mut f = vk::PhysicalDeviceVulkan13Features::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
@@ -1462,7 +1433,6 @@ fn init_inner() -> Result<(), String> {
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
-        crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
         #[cfg(unix)]
         crate::gpu::framegen::apply_features(&core, &mut features);
         crate::info!("Vulkan enabled extensions: {}", dexts.iter().map(|&p| CStr::from_ptr(p).to_string_lossy()).collect::<Vec<_>>().join(", "));
@@ -1470,7 +1440,6 @@ fn init_inner() -> Result<(), String> {
             f13.synchronization2, f12.timeline_semaphore, f13.dynamic_rendering, f12.buffer_device_address, f13.subgroup_size_control,
             qci.iter().map(|q| format!("family {} count {}", q.queue_family_index, q.queue_count)).collect::<Vec<_>>().join(", "));
         crate::info!("Vulkan renderer paths: push descriptors; device-local images and FE2 sparse mirror; host imports feed mirror uploads. Descriptor buffer, host image copy and pageable device-local memory are not renderer paths on either platform.");
-        let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
         // VK_EXT_depth_clip_enable: depth clamped to the viewport's range with clipping still on,
         // as the console's depth block does (`exec::draw::depth_mode_of`); without it a pipeline
         // clamps only where the title turned z clipping off. `DS_VIEWPORT_CLAMP=0` leaves it
@@ -1498,8 +1467,10 @@ fn init_inner() -> Result<(), String> {
         let mut binary_extensions: Vec<_> = dexts.iter().map(|&p| CStr::from_ptr(p).to_string_lossy().into_owned())
             .filter(|e| !PRESENTATION_EXTENSIONS.contains(&e.as_str())).collect();
         binary_extensions.sort();
-        let binary_features = format!("{features:?}|{f11:?}|{f12:?}|{f13:?}|{}|{:?}|{barycentric}|{max_reconv}|{}|{pbins}|{has_fault}|{has_stats}",
-            has_robust2, if has_robust2 { Some(r2) } else { None }, up_dev.mutable_descriptor);
+        // (The "false" stands where the upscalers' mutable descriptors were named until 2027-01: kept,
+        // as without it every binary stored before would be refused.)
+        let binary_features = format!("{features:?}|{f11:?}|{f12:?}|{f13:?}|{}|{:?}|{barycentric}|{max_reconv}|false|{pbins}|{has_fault}|{has_stats}",
+            has_robust2, if has_robust2 { Some(r2) } else { None });
         #[cfg(target_os = "linux")]
         let binary_features = if sampled_export_size != 0 { binary_features + "|descriptor_buffer_export" } else { binary_features };
         let binary_compatibility = format!("contract2|{binary_extensions:?}|{binary_features}");
@@ -1580,9 +1551,6 @@ fn init_inner() -> Result<(), String> {
         if native_float {
             dci = dci.push_next(&mut fma_features);
         }
-        if up_dev.mutable_descriptor {
-            dci = dci.push_next(&mut mutable);
-        }
         if has_robust2 {
             dci = dci.push_next(&mut r2);
         }
@@ -1643,14 +1611,7 @@ fn init_inner() -> Result<(), String> {
         init_stage(3);
         // (CUDA's address-space window free for it: NVIDIA's driver starts CUDA here when DLSS's
         // VK_NVX_binary_import is on, `mem::with_cuda_window`.)
-        // (On DLSS's trial while its extensions are on: `upscale::device_call`.)
-        let device = {
-            let _trial = crate::gpu::upscale::device_call();
-            crate::mem::with_cuda_window("the game's Vulkan device", || instance.create_device(pdev, &dci, None))
-        }
-        .map_err(|e| format!("vkCreateDevice: {e}"))?;
-        // The upscalers get the device (Streamline's DLSS starts on a thread of its own).
-        crate::gpu::upscale::device_created(&instance, pdev, &device, qf, host_q);
+        let device = crate::mem::with_cuda_window("the game's Vulkan device", || instance.create_device(pdev, &dci, None)).map_err(|e| format!("vkCreateDevice: {e}"))?;
         // Its command functions go through deferred recording's (`defer`).
         let device = defer::install(device);
         // (Above it, the pushes and begins that unsettle pushed start values: `pushkeep`.)
