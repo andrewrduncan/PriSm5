@@ -2659,7 +2659,7 @@ pub mod tune {
         #[cfg(any(target_os = "linux", windows))]
         assert_eq!((ALL[SEARCH_REST].name, ALL[SEARCH_PLACE].name), ("search_rest", "search_place"));
         #[cfg(any(target_os = "linux", windows))]
-        assert_ne!(ALL[SEARCH_REST].default, 0, "Demon's Souls' workers have no other rest (`titlefix::general_rest`)");
+        assert_ne!(ALL[SEARCH_REST].default, 0, "Demon's Souls' workers have no other rest");
         assert_eq!(ALL[LINEAR_GIVEBACK].name, "linear_giveback");
         assert_eq!(ALL[FILL_KIN].name, "fill_kin");
         assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
@@ -3744,7 +3744,7 @@ pub mod tune {
         get(BATCH_CS) != 0 && super::hal::caps().device_addresses
     }
 
-    /// The title's job workers without work (`jobidle`): microseconds a
+    /// The title's job workers without work (`jobidle`, macOS alone): microseconds a
     /// worker finds nothing to run before it sleeps between looks (one such
     /// worker, the watcher, keeps looking); 0: the title's own polling.
     /// Default 50: at the gate +7.8% flips/s, -8.5% CPU per command, the
@@ -3756,9 +3756,9 @@ pub mod tune {
     }
 
     /// Microseconds a thread of the title that searches for work without ever sleeping rests
-    /// each time it is caught at it, in any title (`searchers`; 0: off). On since 2027-01-01, in
-    /// place of Demon's Souls' own three hooks (`titlefix`), which go in again where a session
-    /// starts with 0. 500 and less rest too short.
+    /// each time it is caught at it, in any title (`searchers`; 0: off). On since 2027-01-01.
+    /// Demon's Souls' 13 job workers have no other rest: with 0 they search all the time. 500 and
+    /// less rest too short.
     #[cfg(any(target_os = "linux", windows))]
     #[inline]
     pub fn search_rest() -> u64 {

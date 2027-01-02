@@ -1,6 +1,6 @@
 //! Patches of the title's own code (PPSA01341 01.007.000): stand-ins for
 //! behavior this port does not reproduce yet, fixes of title bugs the port's
-//! runs reach, adaptations to a shared PC (`jobidle`), translation variables
+//! runs reach, an adaptation to a shared PC (`jobidle`, macOS), translation variables
 //! (`dispmode`) and diagnosis (`camhook`). Tool hooks require a non-player session purpose. Each fix checks the original bytes first (another
 //! title version is left alone and the mismatch logged), every applied fix is
 //! logged, and `DS_TITLEFIX=0` turns them all off (to investigate the
@@ -55,7 +55,9 @@ static RUNS: [AtomicU64; FIXES.len()] = [const { AtomicU64::new(0) }; FIXES.len(
 /// Which fixes were applied.
 static APPLIED: [std::sync::atomic::AtomicBool; FIXES.len()] = [const { std::sync::atomic::AtomicBool::new(false) }; FIXES.len()];
 
-/// The kind of the idle job workers' three hooks.
+/// The kind of the idle job workers' three hooks. They are in the macOS build alone: on Linux and
+/// Windows a rule for any title rests threads that search for work (`searchers`).
+#[cfg(target_os = "macos")]
 const WORKERS: &str = "shared-PC adaptation, `tune job_idle`";
 
 /// The stand-in used until 2026-10-11 (a byte patch) kept static meshes off
@@ -86,6 +88,7 @@ const FIXES: &[Fix] = &[
     },
     // BPE's wait for work (eboot+0x83b640), where its scan of this worker's
     // job counters found nothing: `pause; mov r15,[rbx+r14*8+0E10h]`.
+    #[cfg(target_os = "macos")]
     Fix {
         name: "idle job workers sleep (wait)",
         offset: 0x83b6fd,
@@ -98,6 +101,7 @@ const FIXES: &[Fix] = &[
     },
     // BPE's take (eboot+0x83b880), at the end of its pass over one queue
     // (`add r15,9220h`; the last queue's end is a take that found nothing).
+    #[cfg(target_os = "macos")]
     Fix {
         name: "idle job workers sleep (take)",
         offset: 0x83bf17,
@@ -110,6 +114,7 @@ const FIXES: &[Fix] = &[
     },
     // The worker loop (eboot+0x83b520) running a job it took: `mov rdi,rbx;
     // mov rsi,r15` before the call.
+    #[cfg(target_os = "macos")]
     Fix {
         name: "idle job workers sleep (run)",
         offset: 0x83b570,
@@ -693,22 +698,6 @@ fn cmesh_unload_code(counter: u64) -> Vec<u8> {
     c
 }
 
-/// What the general rule for searching threads rests them for (`searchers`), 0 where it is off or,
-/// on macOS, not there.
-fn general_rest() -> u64 {
-    #[cfg(any(target_os = "linux", windows))]
-    return crate::gpu::tune::search_rest();
-    #[cfg(not(any(target_os = "linux", windows)))]
-    0
-}
-
-/// Whether the general rule takes this fix's place: the idle job workers' three hooks, which give
-/// the same threads their rests. (Read once, at the start: `tune search_rest 0` in a running
-/// session leaves the workers without either.)
-fn replaced(f: &Fix, general_rest: u64) -> bool {
-    general_rest != 0 && f.kind == WORKERS
-}
-
 /// Applies the fixes to the main executable (`ranges`: its functions, for
 /// inserted code).
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
@@ -734,10 +723,6 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             crate::info!("title fix '{}': left out (DS_TITLEFIX_OFF)", f.name);
             continue;
         }
-        if replaced(f, general_rest()) {
-            crate::info!("title fix '{}': not needed, searching threads rest in any title (`tune search_rest`)", f.name);
-            continue;
-        }
         if p.image.get(f.offset..f.offset + f.from.0).map(fnv1a) != Some(f.from.1) {
             crate::warn!("title fix '{}': unexpected bytes at eboot+{:#x} (another title version?); not applied", f.name, f.offset);
             continue;
@@ -755,11 +740,12 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         }
     }
     // The idle job workers' sleep needs all three of its hooks.
-    if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
+    #[cfg(target_os = "macos")]
+    if FIXES.iter().filter(|f| f.kind == WORKERS).all(|f| applied(f.name)) {
         crate::jobidle::enable();
     }
     // The gameplay camera's observer.
-    if APPLIED[4].load(Ordering::Relaxed) {
+    if applied("gameplay camera noted") {
         crate::camhook::enable();
     }
 }
@@ -792,12 +778,10 @@ mod tests {
     use crate::session::Purpose;
 
     #[test]
-    fn the_general_rule_takes_the_place_of_the_workers_hooks_alone() {
-        let with = |rest| FIXES.iter().filter(|f| replaced(f, rest)).map(|f| f.name).collect::<Vec<_>>();
-        assert_eq!(with(1000), ["idle job workers sleep (wait)", "idle job workers sleep (take)", "idle job workers sleep (run)"]);
-        assert!(with(0).is_empty(), "the rule off: the hooks are back");
-        #[cfg(target_os = "macos")]
-        assert_eq!(general_rest(), 0);
+    fn the_job_workers_have_hooks_of_their_own_on_macos_alone() {
+        let workers = FIXES.iter().filter(|f| f.name.starts_with("idle job workers")).count();
+        assert_eq!(workers, if cfg!(target_os = "macos") { 3 } else { 0 });
+        assert!(FIXES.iter().any(|f| f.name == "gameplay camera noted"), "`apply` looks it up by this name");
     }
 
     #[test]
@@ -805,7 +789,7 @@ mod tests {
         let none: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| false)).collect();
         let inherited: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| true)).collect();
         assert_eq!(none, inherited);
-        assert_eq!(none.iter().filter(|&&on| on).count(), 27);
+        assert_eq!(none.iter().filter(|&&on| on).count(), if cfg!(target_os = "macos") { 27 } else { 24 });
         for (fix, &on) in FIXES.iter().zip(&none) {
             assert_eq!(on, !fix.tool_only, "{}", fix.name);
         }
