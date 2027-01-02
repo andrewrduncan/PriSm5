@@ -22,6 +22,11 @@
 //!    had. The threads stay known, nobody is looked at, and as soon as the frames fall, half a
 //!    second of that is the next trial's first part and the rests begin (`Ready`). (Demon's Souls:
 //!    tried at 60 fps in the title film, then 8 s of play at 31 before the rests came, 1099.)
+//!    What is asked there is less: the picture is under its limit, and rests that do no good do no
+//!    harm. They stay as soon as the parts so far lean clearly their way (`Asked`), and a trial that
+//!    leans their way without being clear is followed by the next at once. (Demon's Souls on
+//!    Windows, 0.2.19: 4 and 7 % more in two trials, both a no; 15 s of play at 50.)
+//!    A place once kept is rested in again without a trial when its threads are found there anew.
 //! 4. A thread that passed and is caught in that place rests for `search_rest` us
 //!    there; `AGAIN` after it went on it is looked at again. Caught anywhere else it
 //!    goes straight on, and the next look comes after twice the pause, up to `SELDOM`: a thread
@@ -87,6 +92,44 @@ fn verdict(parts: &[(u64, f64); 6]) -> Option<bool> {
     Some(each && sum[1] >= 1.08 * sum[0])
 }
 
+/// What the trials in a row say together while the picture is under its limit (`Ready`).
+#[derive(Default)]
+struct Asked {
+    trials: u32,
+    /// Neighbouring pairs with more frames in the part with rests, and with fewer.
+    better: u32,
+    worse: u32,
+    /// The parts' frames a second added up: without rests, and with.
+    sum: [f64; 2],
+}
+
+/// Trials in a row before no clear answer is a no.
+const ASKED_MOST: u32 = 3;
+
+impl Asked {
+    fn add(&mut self, parts: &[(u64, f64); 6]) {
+        let rate = |k: usize| parts[k].0 as f64 / parts[k].1;
+        self.trials += 1;
+        for i in 0..3 {
+            let (a, b) = (rate(2 * i), rate(2 * i + 1));
+            let (without, with) = if WITH[2 * i] { (b, a) } else { (a, b) };
+            self.better += (with > without) as u32;
+            self.worse += (with < without) as u32;
+            self.sum[0] += without;
+            self.sum[1] += with;
+        }
+    }
+
+    /// Three pairs more for the rests than against them, and 3 % more frames.
+    fn keeps(&self) -> bool {
+        self.better >= self.worse + 3 && self.sum[1] >= 1.03 * self.sum[0]
+    }
+
+    fn goes_on(&self) -> bool {
+        self.trials < ASKED_MOST && self.better > self.worse && self.sum[1] > self.sum[0]
+    }
+}
+
 /// Whether the picture came at its rate's limit without rests: 60 a second, or every second, third
 /// or fourth picture of that.
 fn at_limit(parts: &[(u64, f64); 6]) -> bool {
@@ -117,6 +160,9 @@ struct Ready {
 /// How often the rate is looked at.
 const QUICK: Duration = Duration::from_millis(250);
 const READY_LEAST: Duration = Duration::from_secs(2);
+/// Under this part of its limit the picture has fallen (two frames of 15 missing in two looks in a
+/// row; `FALLEN` let Demon's Souls stay at 52 of 60).
+const READY_FALLEN: f64 = 0.9;
 
 impl Ready {
     fn new(limit: f64, frames: u64, now: Instant) -> Ready {
@@ -137,7 +183,7 @@ impl Ready {
         if old.1 > 0.0 {
             self.limit = self.limit.max(fps.min(old.0 as f64 / old.1));
         }
-        let low = (10.0..self.limit * FALLEN).contains(&fps);
+        let low = (10.0..self.limit * READY_FALLEN).contains(&fps);
         if low {
             self.below += took;
         }
@@ -334,6 +380,10 @@ struct Watch {
     refused_at: Option<Level>,
     /// The last trial said nothing, the picture was at its limit.
     ready: Option<Ready>,
+    /// What the trials since the picture fell below it said.
+    asked: Asked,
+    /// The place the rests were last kept at (0: none, or they cost frames there since).
+    kept: u64,
     /// The title's threads, its frames so far, and whether an address is its code.
     tids: fn() -> Vec<i32>,
     frames: fn() -> u64,
@@ -342,7 +392,7 @@ struct Watch {
 
 impl Watch {
     fn new() -> Watch {
-        Watch { last: HashMap::new(), alone: HashMap::new(), due: [None; SLOTS], pause: [(AGAIN, 0); SLOTS], learning: None, looks: Vec::new(), rested: 0, quiet: 0, trial: None, level: None, frames_then: None, not_before: None, refused: REFUSED, refused_at: None, ready: None, tids: title_threads, frames: title_frames, code: title_code }
+        Watch { last: HashMap::new(), alone: HashMap::new(), due: [None; SLOTS], pause: [(AGAIN, 0); SLOTS], learning: None, looks: Vec::new(), rested: 0, quiet: 0, trial: None, level: None, frames_then: None, not_before: None, refused: REFUSED, refused_at: None, ready: None, asked: Asked::default(), kept: 0, tids: title_threads, frames: title_frames, code: title_code }
     }
 
     fn free(&mut self, k: usize) {
@@ -481,7 +531,11 @@ impl Watch {
             self.quiet = 0;
             AT.store(place, Ordering::Release);
             crate::info!("searching threads: {} more {} {} (`tune search_rest` {} us)", who.len(), if known == 0 { "tried at" } else { "rest at" }, crate::loader::describe_addr(place), REST_NS.load(Ordering::Relaxed) / 1000);
-            if known == 0 {
+            if known == 0 && self.kept != 0 && place.abs_diff(self.kept) < SIZE.load(Ordering::Relaxed) / 2 {
+                crate::info!("searching threads: the rests were kept there before: they go on without a trial");
+                self.level = Some(Level::new(Instant::now()));
+                RESTING.store(true, Ordering::Release);
+            } else if known == 0 {
                 self.try_from_here(Instant::now());
             }
         } else {
@@ -531,7 +585,19 @@ impl Watch {
         let list = parts.iter().zip(WITH).map(|(p, w)| format!("{}{:.1}", if w { "+" } else { "-" }, p.0 as f64 / p.1)).collect::<Vec<_>>().join(" ");
         self.trial = None;
         self.rested = SLOT.iter().map(|s| s.rested.load(Ordering::Relaxed)).sum();
-        if said == Some(true) {
+        let mut keep = said == Some(true);
+        if self.ready.is_some() && said.is_some() && !keep {
+            self.asked.add(&parts);
+            keep = self.asked.keeps();
+            if !keep && self.asked.goes_on() {
+                crate::info!("searching threads: not clear yet, asked on (fps without - and with +: {list})");
+                self.try_from_here(Instant::now());
+                return;
+            }
+        }
+        self.asked = Asked::default();
+        if keep {
+            self.kept = AT.load(Ordering::Relaxed);
             crate::info!("searching threads: the rests bring frames and are kept (fps without - and with +: {list})");
             self.refused = REFUSED;
             self.refused_at = None;
@@ -562,6 +628,9 @@ impl Watch {
             crate::info!("searching threads: no more frames to be had here; ready for when the picture falls below {limit:.1} a second (fps without - and with +: {list})");
             RESTING.store(false, Ordering::Release);
             return;
+        }
+        if said.is_some() {
+            self.kept = 0;
         }
         let wait = if said.is_some() { self.refused } else { LEAVE_ALONE };
         crate::info!("searching threads: {}, left alone for {} s (fps without - and with +: {list})", if said.is_some() { "the rests bring no frames" } else { "too few frames to judge" }, wait.as_secs());
@@ -876,6 +945,40 @@ mod tests {
         }
         let t = w.trial.as_ref().unwrap();
         assert!((t.part, t.parts[0]) == (1, (16, 0.5)) && WITH[1] && !WITH[0]);
+    }
+
+    /// Demon's Souls on Windows, 0.2.19, in the tunnel: the trials as its log has them.
+    #[test]
+    fn under_its_limit_a_small_gain_in_every_pair_is_enough() {
+        let p = |f: [f64; 6]| f.map(|n| ((n / 2.0).round() as u64, 0.5));
+        let asked = |all: &[[f64; 6]]| {
+            let mut a = Asked::default();
+            all.iter().for_each(|f| a.add(&p(*f)));
+            (a.keeps(), a.goes_on())
+        };
+        let (first, second) = ([46.0, 48.0, 50.0, 48.0, 46.0, 48.0], [48.0, 52.0, 52.0, 52.0, 52.0, 58.0]);
+        assert_eq!((verdict(&p(first)), verdict(&p(second))), (Some(false), Some(false)), "a title judged for the first time");
+        assert!(asked(&[first]).0, "4 % more, every pair");
+        assert_eq!(asked(&[second]), (false, true), "two pairs and a tie: asked on");
+        assert!(asked(&[second, first]).0);
+        // Loads just before: the picture rises by itself.
+        assert_eq!(asked(&[[24.0, 16.0, 52.0, 60.0, 60.0, 60.0]]), (false, false));
+        assert_eq!(asked(&[[18.0, 16.0, 26.0, 28.0, 38.0, 50.0]]), (false, false));
+        // The card limits the scene; the rests cost frames; never clear.
+        assert_eq!(asked(&[[50.0; 6]]), (false, false));
+        assert_eq!(asked(&[[50.0, 46.0, 46.0, 50.0, 50.0, 46.0]]), (false, false));
+        let odd = [50.0, 52.0, 50.0, 50.0, 50.0, 50.0];
+        assert_eq!((asked(&[odd, odd]), asked(&[odd, odd, odd])), ((false, true), (false, false)), "3 pairs, 1.3 %: a no after the third");
+        // At 52 of 60 the picture has fallen, one missing frame now and then is none.
+        let t0 = Instant::now();
+        let falls = |frames: [u64; 4]| {
+            let (mut r, mut sum) = (Ready::new(60.0, 0, t0), 0);
+            frames.iter().zip(1..).any(|(n, k)| {
+                sum += n;
+                r.look(sum, t0 + QUICK * k).is_some()
+            })
+        };
+        assert!(falls([15, 13, 13, 13]) && !falls([14, 14, 15, 14]) && !falls([15, 13, 15, 13]));
     }
 
     #[test]
