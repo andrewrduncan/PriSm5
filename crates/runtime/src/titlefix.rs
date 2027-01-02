@@ -199,8 +199,14 @@ const FIXES: &[Fix] = &[
     // The title's CPU walks of its GPU frustum culling masks (`cullread`, the view masks): the
     // index culls per object set (eboot+0xa1f560, `cmp qword ptr [rdi+38h],0`), the culling reads
     // per set (eboot+0xa1f020, `push rbp; mov rbp,rsp; push r15`) and the draws per set
-    // (eboot+0xa1f290, `push r14; push rbx; mov rax,rdi`; on Metal only) first wait for the GPU's
-    // writes of the masks they walk ...
+    // (eboot+0xa1f290, `push r14; push rbx; mov rax,rdi`) first wait for the GPU's writes of the
+    // masks they walk. On Metal only: the title itself waits for a label behind the culling's
+    // write-back before it walks. We passed that label on before its results where a command
+    // processor of ours waited on it too; since 2027-01-01 it comes with them (`tune
+    // fe2_cpw_waited`). Such labels without their results: of the culls' and reads' (they share
+    // one) 1,594 of 1,594 in the old order (3), 0 of 330 as they go now; of the draws', behind the
+    // equipment menu, 2,157 of 2,878 and 0 of 15,014. Metal has not been tried ...
+    #[cfg(gpu_metal)]
     Fix {
         name: "view masks walked after the GPU's writes (culls)",
         offset: 0xa1f560,
@@ -211,6 +217,7 @@ const FIXES: &[Fix] = &[
         only_with: None,
         tool_only: false,
     },
+    #[cfg(gpu_metal)]
     Fix {
         name: "view masks walked after the GPU's writes (reads)",
         offset: 0xa1f020,
@@ -221,11 +228,6 @@ const FIXES: &[Fix] = &[
         only_with: None,
         tool_only: false,
     },
-    // (The title itself waits for a label behind the culling's write-back before the draws walk. We
-    // passed that label on before its results where a command processor of ours waited on it too;
-    // since 2027-01-01 it comes with them (`tune fe2_cpw_waited`). Behind the equipment menu, label
-    // writes without their results: 2,157 of 2,878 in the old order (3), 0 of 15,014 as they go now.
-    // The culls' and reads' labels had none in either order, so their waits stay. Metal: not tried.)
     #[cfg(gpu_metal)]
     Fix {
         name: "view masks walked after the GPU's writes (draws)",
@@ -807,7 +809,13 @@ mod tests {
         let inherited: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| true)).collect();
         assert_eq!(none, inherited);
         // (The title's own waits before these reads and walks are enough where labels come with their results.)
-        let metal_only = ["culling results read after the GPU's writes", "view masks walked after the GPU's writes (draws)", "decal masks walked after the GPU's writes"];
+        let metal_only = [
+            "culling results read after the GPU's writes",
+            "view masks walked after the GPU's writes (culls)",
+            "view masks walked after the GPU's writes (reads)",
+            "view masks walked after the GPU's writes (draws)",
+            "decal masks walked after the GPU's writes",
+        ];
         for name in metal_only {
             assert_eq!(FIXES.iter().any(|f| f.name == name), cfg!(gpu_metal), "{name}");
         }

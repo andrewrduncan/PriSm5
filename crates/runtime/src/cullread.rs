@@ -32,9 +32,9 @@
 //! command processor of ours waited on it too (until 2027-01-01, `tune fe2_cpw_waited`), so a walk could find part of a mask and bits
 //! landed during or after it: the culls numbered fewer objects than the reads and draws (records
 //! past them blank, later ones shifted), and walls went missing for a frame or were drawn with
-//! other objects' triangles (the user's 0.1.0 videos 3 and 4). The culls' and the reads' walks
-//! first wait for the GPU work in flight that writes the masks they read (`wait_masks`); the
-//! draws' only on Metal, the label being enough since (`titlefix`).
+//! other objects' triangles (the user's 0.1.0 videos 3 and 4). On Metal the walks first wait for the
+//! GPU work in flight that writes the masks they read (`wait_masks`); on Vulkan the title's label
+//! is enough since (`titlefix`).
 //!
 //! One array is read (0x1008a9ea10) where this was measured.
 //!
@@ -496,6 +496,7 @@ fn diag_on() -> bool {
 }
 
 guest! {
+#[cfg_attr(not(gpu_metal), allow(dead_code))] // (Metal's title fix and the Mac's native title code.)
 /// The title's index culls of one object set (eboot+0xa1f560, its entry: rdi the set, rsi the
 /// render context, rdx the cull pass's descriptor): the view mask they walk.
 pub extern "sysv64" fn mask_wait_cull(regs: *const u64, _arg: u32) {
@@ -516,6 +517,7 @@ pub extern "sysv64" fn mask_wait_cull(regs: *const u64, _arg: u32) {
 }
 
 guest! {
+#[cfg_attr(not(gpu_metal), allow(dead_code))] // (Metal's title fix and the Mac's native title code.)
 /// The title's culling reads of one object set (eboot+0xa1f020, its entry: rdi the set, rsi the
 /// render context, rdx the draw pass's descriptor, whose +8 is the cull pass's): the view mask and
 /// the source pass mask they walk.
