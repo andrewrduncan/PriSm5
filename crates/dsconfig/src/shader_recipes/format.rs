@@ -316,6 +316,12 @@ fn stage(v: &Value) -> Option<Stage> {
         bindings: bindings(m.get("bindings")?)?,
     })
 }
+/// The fill mode (0 to 2), the draw's samples as a power of two in bits 4 and 5, and whether it
+/// shades each of them in bit 7. (Older readers skip a multisampled draw's line.)
+fn fill(v: &Value) -> Option<u8> {
+    let f = n(v, 0xFF)? as u8;
+    (f & 0xF <= 2 && f & 0x40 == 0 && (f & 0x80 == 0 || f & 0x30 != 0)).then_some(f)
+}
 fn state(v: &Value) -> Option<GraphicsState> {
     let m = obj(
         v,
@@ -338,7 +344,7 @@ fn state(v: &Value) -> Option<GraphicsState> {
         depth: n(m.get("depth")?, i32::MAX as u64)? as u32,
         topology: n(m.get("topology")?, 3)? as u8,
         depth_clamp: n(m.get("depth_clamp")?, 3)? as u8,
-        fill: n(m.get("fill")?, 2)? as u8,
+        fill: fill(m.get("fill")?)?,
     })
 }
 
@@ -1011,6 +1017,19 @@ mod tests {
         let bytes = encode_line(&row).unwrap();
         assert_eq!(decode_line(&bytes), Some(row.clone()));
         assert!(!String::from_utf8(bytes).unwrap().contains("address"));
+        // (A multisampled draw's line comes back with its samples; bits no draw has are refused.)
+        let filled = |fill: u8| {
+            let mut r = row.clone();
+            let Recipe::Graphics { state, .. } = &mut r.recipe else { unreachable!() };
+            state.fill = fill;
+            r
+        };
+        for fill in [0, 2, 0x10, 0x20, 0xA0, 0xA2, 0x30] {
+            assert_eq!(decode_line(&encode_line(&filled(fill)).unwrap()), Some(filled(fill)), "{fill:#x}");
+        }
+        for fill in [3, 0x23, 0x40, 0x60, 0x80] {
+            assert!(encode_line(&filled(fill)).is_none(), "{fill:#x}");
+        }
         let mut unknown=row.clone();
         let Recipe::Graphics{vertex,pixel,..}=&mut unknown.recipe else {unreachable!()};
         vertex.learned=None;pixel.as_mut().unwrap().learned=None;

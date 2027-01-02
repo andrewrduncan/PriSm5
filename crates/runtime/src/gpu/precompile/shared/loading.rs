@@ -473,6 +473,12 @@ fn local_depth_clamp(recorded: u8, viewport_clamp: bool) -> u8 {
     if recorded == 2 && !viewport_clamp {0} else {recorded}
 }
 
+/// Whether a draw of this player can have the recorded samples (`GfxState::fill`): several only
+/// where multisampled targets are multisampled images (`images::ms_real`).
+fn samples_fit(fill: u8, several: bool) -> bool {
+    fill & 0xF0 == 0 || several
+}
+
 fn valid_state(s: &wire::GraphicsState) -> Option<crate::gpu::exec::GfxState> {
     let valid = |raw: u32, depth: bool| {
         raw == 0
@@ -707,6 +713,9 @@ fn install_graphics(catalog: &Catalog, i: usize) {
     // Catalog validation precedes device initialization; only installation may
     // consult recipient capabilities, just like the stage constructors below.
     native.depth_clamp=local_depth_clamp(native.depth_clamp,crate::gpu::hal::caps().viewport_clamp);
+    if !samples_fit(native.fill, crate::gpu::images::ms_real()) {
+        return;
+    }
     let Some(vs_seen) = stage_spec(vertex, &vs, true, state.blend[0], false) else {
         return;
     };
@@ -790,6 +799,15 @@ fn install_graphics(catalog: &Catalog, i: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_multisampled_draws_version_is_prepared_only_where_draws_have_samples() {
+        for fill in [0u8, 2] {
+            assert!(samples_fit(fill, false) && samples_fit(fill, true), "{fill:#x}");
+        }
+        for fill in [0x10u8, 0x20, 0xA0, 0xA2] {
+            assert!(!samples_fit(fill, false) && samples_fit(fill, true), "{fill:#x}");
+        }
+    }
     #[test]
     fn recipient_depth_clamp_matches_ordinary_draws() {
         for clip in [0,1 << 16,1 << 26,1 << 27] {
