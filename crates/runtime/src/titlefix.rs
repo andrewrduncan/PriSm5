@@ -344,7 +344,10 @@ const FIXES: &[Fix] = &[
     },
     // The render resolution (`dispmode`, `DS_DISPLAY_MODE`): the per-frame
     // display mode choice (eboot+0x9fe6a3..), `test ecx,ecx; cmovne esi,ecx`
-    // before `test eax,eax; cmovne esi,eax` (eax the options' mode).
+    // before `test eax,eax; cmovne esi,eax` (eax the options' mode). On Vulkan it only notes the
+    // title's mode, so that a Visual Mode change frees the old size's targets. The nine after it
+    // hold the sizes of settings no longer offered (render size, aspect ratio; unset they did
+    // nothing): on Metal only, where MetalFX can still draw at another size.
     Fix {
         name: "display mode held (render resolution)",
         offset: 0x9fe6a8,
@@ -357,6 +360,7 @@ const FIXES: &[Fix] = &[
     },
     // ... the same choice kept as the effective mode (eboot+0xb26030, +0xD28),
     // the same instructions ...
+    #[cfg(gpu_metal)]
     Fix {
         name: "display mode held (effective mode)",
         offset: 0xb2606e,
@@ -369,6 +373,7 @@ const FIXES: &[Fix] = &[
     },
     // ... and the UI's 4K output test (eboot+0xde88c0): `test r15d,r15d; mov
     // rcx,[rdx]` before `cmovne eax,r15d` (r15d the options' mode).
+    #[cfg(gpu_metal)]
     Fix {
         name: "display mode held (UI scale)",
         offset: 0xde88c0,
@@ -381,6 +386,7 @@ const FIXES: &[Fix] = &[
     },
     // ... and the frame's copy of the settings (eboot+0xa4f2dd: memcpy of
     // 0xD8A bytes to r14+0x390), after it: `mov edx,1`.
+    #[cfg(gpu_metal)]
     Fix {
         name: "display mode held (frame settings)",
         offset: 0xa4f2e9,
@@ -395,6 +401,7 @@ const FIXES: &[Fix] = &[
     // output size, `DS_OUTPUT_SIZE`): set display mode (eboot+0x90a600)
     // after it built the sizes for the render resolution manager: `lea
     // rdi,[rbx+0A8h]` before its call.
+    #[cfg(gpu_metal)]
     Fix {
         name: "render size",
         offset: 0x90a6fc,
@@ -408,6 +415,7 @@ const FIXES: &[Fix] = &[
     // The output size (`dispmode`: the Aspect Ratio setting, `DS_OUTPUT_SIZE`;
     // the hooks do nothing at the title's own size): the video-out
     // constructor's size block before its use, `mov rsi,r15; mov rdi,[rax]` ...
+    #[cfg(gpu_metal)]
     Fix {
         name: "output size (constructor)",
         offset: 0x90b278,
@@ -420,6 +428,7 @@ const FIXES: &[Fix] = &[
     },
     // ... its two display targets, after `mov edi,0F00h; mov esi,870h`:
     // `mov edx,1` ...
+    #[cfg(gpu_metal)]
     Fix {
         name: "output size (display target 0)",
         offset: 0x90af7e,
@@ -430,6 +439,7 @@ const FIXES: &[Fix] = &[
         only_with: None,
         tool_only: false,
     },
+    #[cfg(gpu_metal)]
     Fix {
         name: "output size (display target 1)",
         offset: 0x90b06b,
@@ -442,6 +452,7 @@ const FIXES: &[Fix] = &[
     },
     // ... the current mode's size getter (eboot+0x90ab90) before it stores
     // the output size: `mov [rsi+0Ch],rdx; mov [rsi+14h],r9d` ...
+    #[cfg(gpu_metal)]
     Fix {
         name: "output size (size getter)",
         offset: 0x90ac57,
@@ -454,6 +465,7 @@ const FIXES: &[Fix] = &[
     },
     // ... and the UI's canvas before its layout (eboot+0xde8680): `lea
     // rsi,[rbp-30h]; mov rdi,rbx`.
+    #[cfg(gpu_metal)]
     Fix {
         name: "output size (UI canvas)",
         offset: 0xde85db,
@@ -808,13 +820,23 @@ mod tests {
         let none: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| false)).collect();
         let inherited: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| true)).collect();
         assert_eq!(none, inherited);
-        // (The title's own waits before these reads and walks are enough where labels come with their results.)
+        // (The title's own waits before these reads and walks are enough where labels come with their
+        // results; the display's sizes are the title's own.)
         let metal_only = [
             "culling results read after the GPU's writes",
             "view masks walked after the GPU's writes (culls)",
             "view masks walked after the GPU's writes (reads)",
             "view masks walked after the GPU's writes (draws)",
             "decal masks walked after the GPU's writes",
+            "display mode held (effective mode)",
+            "display mode held (UI scale)",
+            "display mode held (frame settings)",
+            "render size",
+            "output size (constructor)",
+            "output size (display target 0)",
+            "output size (display target 1)",
+            "output size (size getter)",
+            "output size (UI canvas)",
         ];
         for name in metal_only {
             assert_eq!(FIXES.iter().any(|f| f.name == name), cfg!(gpu_metal), "{name}");

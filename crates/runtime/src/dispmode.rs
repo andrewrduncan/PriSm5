@@ -47,8 +47,19 @@
 //! becomes the chosen mode just before its `test`/`cmovne` (`hook_rax` at
 //! eboot+0x9fe6a8 and eboot+0xb2606e, `hook_r15` at eboot+0xde88c0). The
 //! option itself is left alone (the title saves its options).
+//!
+//! On Vulkan nothing here changes the title's sizes since 2027-01: the settings are no longer
+//! offered and their hooks are Metal's alone (`titlefix`; MetalFX draws at another size). What
+//! stays is the title's own mode, noted each frame (`hook_display`), for `render_size` and for
+//! freeing a size's targets once the player changed Visual Mode (`tick`).
+
+// (Much below is Metal's alone.)
+#![cfg_attr(not(gpu_metal), allow(dead_code))]
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// The title's sizes can be changed here: its hooks are in place (Metal).
+const SIZES: bool = cfg!(gpu_metal);
 
 /// The chosen mode (0: the title's own).
 static MODE: AtomicU32 = AtomicU32::new(0);
@@ -135,6 +146,9 @@ fn upscaling_sizes(area: Option<(u32, u32)>) -> ((u32, u32), (u32, u32)) {
 
 /// `rsize <w>x<h>` (0x0: the title's own size again; no window only).
 pub fn set_headless_size(w: u32, h: u32) -> Result<(), String> {
+    if !SIZES {
+        return Err("rsize: the title draws at its own size here (Metal only)".into());
+    }
     if crate::gpu::present::area().is_some() {
         return Err("rsize: a window's size follows the Render Scale".into());
     }
@@ -286,6 +300,14 @@ fn start_aspect() {
 /// Reads `DS_DISPLAY_MODE` and `DS_RENDER_SIZE` (called before the hooks are
 /// installed).
 pub fn init() {
+    if !SIZES {
+        for name in ["DS_RENDER_SIZE", "DS_OUTPUT_SIZE", "DS_DISPLAY_MODE"] {
+            if std::env::var_os(name).is_some() {
+                crate::warn!("{name}: not used here (Metal only): the title draws at its own size");
+            }
+        }
+        return;
+    }
     if let Ok(v) = std::env::var("DS_RENDER_SIZE") {
         let size = v.trim().split_once(['x', 'X']).and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
         match size {
@@ -450,6 +472,9 @@ pub fn tick() {
     let last = EFFECTIVE.swap(eff, Ordering::Relaxed);
     if last != 0 && eff != 0 && last != eff && RENDER.load(Ordering::Relaxed) == 0 {
         crate::gpu::images::note_left_size((last >> 32) as u32, last as u32);
+    }
+    if !SIZES {
+        return;
     }
     let pct = SCALE_PCT.load(Ordering::Relaxed);
     let area = crate::gpu::present::area().or_else(test_screen);
@@ -745,6 +770,25 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On Vulkan no setting or switch moves the title off its own sizes.
+    #[test]
+    #[cfg(not(gpu_metal))]
+    fn the_title_keeps_its_own_sizes() {
+        SCALE_PCT.store(50, Ordering::Relaxed);
+        TITLE_MODE.store(3, Ordering::Relaxed);
+        for _ in 0..40 {
+            tick();
+        }
+        assert!(set_headless_size(1280, 720).is_err());
+        assert_eq!((render_size(), output_size(), upscale_output()), ((2560, 1440), (3840, 2160), None));
+        // (The title's own change is seen.)
+        TITLE_MODE.store(4, Ordering::Relaxed);
+        tick();
+        assert_eq!((render_size(), effective_size()), ((3840, 2160), 3840 << 32 | 2160));
+        SCALE_PCT.store(0, Ordering::Relaxed);
+        TITLE_MODE.store(0, Ordering::Relaxed);
+    }
 
     #[test]
     fn wide_shapes_lines() {
