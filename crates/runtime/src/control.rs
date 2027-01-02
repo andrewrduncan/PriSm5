@@ -97,11 +97,19 @@ pub const COMMANDS: &[&str] = &[
     "vmas", "memscan", "panel", "fds", "peek", "quit",
 ];
 
+/// `n` bytes of this process's own memory at `a` that is not the title's (a title thread's
+/// stack, which is an allocation of ours); None: not all of it is there.
+fn host_bytes(a: u64, n: usize) -> Option<Vec<u8>> {
+    let mut b = vec![0u8; n];
+    (unsafe { ::platform::sys::read_memory(a, b.as_mut_ptr().cast(), n) } == n as isize).then_some(b)
+}
+
 /// `memsave`: guest memory [a, a+n) to the run directory, 64 KiB at a time (holes in the file where
 /// nothing is mapped).
 fn save_memory(a: u64, n: u64) -> Result<(), String> {
     use std::io::{Seek, Write};
-    const STEP: u64 = 64 << 10;
+    // (The title maps in 16 KiB pages: a larger step would drop the mapped part of a step with a hole.)
+    const STEP: u64 = 16 << 10;
     let dir = crate::run_dir().ok_or("no run directory")?;
     let path = dir.join(format!("mem-{a:x}.bin"));
     let mut out = std::io::BufWriter::with_capacity(4 << 20, std::fs::File::create(&path).map_err(|e| e.to_string())?);
@@ -112,6 +120,8 @@ fn save_memory(a: u64, n: u64) -> Result<(), String> {
         if gpu::cp::guest_readable(at, k) {
             let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at) as *const u8, k as usize) };
             out.write_all(bytes).map_err(|e| e.to_string())?;
+        } else if let Some(bytes) = host_bytes(at, k as usize) {
+            out.write_all(&bytes).map_err(|e| e.to_string())?;
         } else {
             holes += k;
             out.seek(std::io::SeekFrom::Current(k as i64)).map_err(|e| e.to_string())?;

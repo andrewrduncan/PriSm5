@@ -1,4 +1,3 @@
-//! TODO(census 15): a video and audio decoder (movies are black and silent now).
 //!
 //! libSceAvPlayer without a video decoder: a player that plays each source for its real length
 //! and shows video black and plays silence.
@@ -10,8 +9,8 @@
 //! streams, as the real library does) it reports playing, and at the end of the stream
 //! stopped, unless looping. `GetVideoData[Ex]` gives NV12 frames of video black (Y 16, UV 128) whose time
 //! stamps are the stream's presentation times (from 0 again on each loop), on the presentation
-//! clock (`Clock`: paused while paused, moved by `JumpToTime`); `GetAudioData` gives silence with
-//! the audio stream's time stamps. Frame and audio buffers come from the title's allocator
+//! clock (`Clock`: paused while paused, moved by `JumpToTime`); `GetAudioData` gives the
+//! AAC track's samples (`sound`; silence where the host has no decoder) with its time stamps. Frame and audio buffers come from the title's allocator
 //! callbacks, as the real library's do, and go back at stop, at the end of the stream and at close.
 //!
 //! A real decoder replaces the frame contents and keeps the rest. (A source that fails to open,
@@ -143,6 +142,17 @@ pub mod mp4 {
         pub sample_rate: u32,
         pub duration_us: u64,
         pub language: [u8; 4],
+        /// AAC in a sample table (`mp4a` with `esds`): what the decoder reads (`sound`).
+        pub aac: Option<std::sync::Arc<Aac>>,
+    }
+
+    /// An AAC track's decoding data: its format, its packets in order (file offset, bytes), and
+    /// the samples before the sound's start (the encoder's delay, from the edit list).
+    #[derive(Debug, PartialEq)]
+    pub struct Aac {
+        pub format: crate::audio_decode::Format,
+        pub packets: Vec<(u64, u32)>,
+        pub skip: u64,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -239,6 +249,11 @@ pub mod mp4 {
         sizes: Vec<u32>,
         chunks: Vec<u64>,
         per_chunk: Vec<(u32, u32)>,
+        /// An `mp4a` entry's ES descriptor, the ticks of its packets (`stts`'s first), and the edit
+        /// list's start in the track, in ticks.
+        esds: Option<Vec<u8>>,
+        packet_ticks: u32,
+        edit_start: u64,
     }
 
     /// The `avcC` record as Annex B parameter sets and the NAL size length.
@@ -258,6 +273,39 @@ pub mod mp4 {
             }
         }
         Ok((out, nal_len))
+    }
+
+    /// The channels an AAC track's ES descriptor states (its decoder configuration's channel
+    /// configuration). The sound entry's own count is 2 in many files whatever the track has.
+    pub(super) fn aac_channels(esds: &[u8]) -> Option<u16> {
+        // (A descriptor: its tag, its length in 7-bit groups, its content.)
+        fn open(b: &[u8], tag: u8) -> Option<&[u8]> {
+            let (&t, mut rest) = b.split_first()?;
+            while let Some((&l, r)) = rest.split_first() {
+                rest = r;
+                if l & 0x80 == 0 {
+                    return (t == tag).then_some(rest);
+                }
+            }
+            None
+        }
+        let es = open(esds, 3)?;
+        let flags = *es.get(2)?;
+        let mut at = 3 + if flags & 0x80 != 0 { 2 } else { 0 };
+        if flags & 0x40 != 0 {
+            at += 1 + *es.get(at)? as usize;
+        }
+        at += if flags & 0x20 != 0 { 2 } else { 0 };
+        let config = open(open(es.get(at..)?, 4)?.get(13..)?, 5)?;
+        let bits = config.iter().take(8).fold(0u64, |a, &b| a << 8 | b as u64) << (8 * (8 - config.len().min(8)));
+        // 5 bits object type (31: 6 more), 4 bits rate (15: 24 more), 4 bits channels.
+        let mut at = if bits >> 59 == 31 { 11 } else { 5 };
+        at += if bits << at >> 60 == 15 { 28 } else { 4 };
+        match bits << at >> 60 {
+            n @ 1..=6 => Some(n as u16),
+            7 => Some(8),
+            _ => None,
+        }
     }
 
     /// The track's samples (file offset, bytes) from its sample table.
@@ -286,6 +334,14 @@ pub mod mp4 {
             t.id = id;
             t.width = be32(p, wh)? >> 16;
             t.height = be32(p, wh + 4)? >> 16;
+        }
+        if let Some(elst) = child(trak, b"edts")?.map(|e| child(e, b"elst")).transpose()?.flatten() {
+            let (v, _, p) = full(elst)?;
+            if be32(p, 0)? > 0 {
+                // (Negative: an empty edit, not a start in the track.)
+                let at = if v == 1 { be64(p, 12)? as i64 } else { be32(p, 8)? as i32 as i64 };
+                t.edit_start = at.max(0) as u64;
+            }
         }
         let mdia = child(trak, b"mdia")?.ok_or("track without mdia")?;
         let mdhd = child(mdia, b"mdhd")?.ok_or("track without mdhd")?;
@@ -323,12 +379,19 @@ pub mod mp4 {
                     b"soun" => {
                         t.channels = be16(e, 16)?;
                         t.rate = be32(e, 24)? >> 16;
+                        // (The sound entry's fields take 28 bytes, 44 in QuickTime's version 1.)
+                        let boxes = if be16(e, 8)? == 1 { 44 } else { 28 };
+                        if &p[8..12] == b"mp4a" {
+                            if let Some(rest) = e.get(boxes..) {
+                                t.esds = child(rest, b"esds").ok().flatten().and_then(|c| c.get(4..)).map(|c| c.to_vec());
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        if &t.handler == b"vide" && t.avcc.is_some() {
+        if &t.handler == b"vide" && t.avcc.is_some() || t.esds.is_some() {
             if let Some(stsz) = child(stbl, b"stsz")? {
                 let (_, _, p) = full(stsz)?;
                 let (fixed, n) = (be32(p, 0)?, be32(p, 4)? as usize);
@@ -351,6 +414,9 @@ pub mod mp4 {
             let n = be32(p, 0)? as usize;
             for i in 0..n {
                 let (count, delta) = (be32(p, 4 + 8 * i)? as u64, be32(p, 8 + 8 * i)? as u64);
+                if i == 0 {
+                    t.packet_ticks = delta as u32;
+                }
                 t.samples = t.samples.saturating_add(count);
                 t.ticks = t.ticks.saturating_add(count.saturating_mul(delta));
             }
@@ -500,12 +566,18 @@ pub mod mp4 {
             None => None,
             Some(t) => {
                 let rate = if t.rate != 0 { t.rate } else { t.timescale };
-                let channels = if t.channels != 0 { t.channels.min(8) } else { 2 };
+                let channels = if let Some(n) = t.esds.as_deref().and_then(aac_channels) { n } else if t.channels != 0 { t.channels.min(8) } else { 2 };
                 let d = track_us(t);
                 if rate == 0 || d == 0 {
                     return Err("audio track without a rate or duration".into());
                 }
-                Some(Audio { channels, sample_rate: rate, duration_us: d, language: t.language })
+                let samples = |ticks: u64| ticks as u128 * rate as u128 / t.timescale.max(1) as u128;
+                // (Any other packet length is not AAC-LC or HE-AAC: silence, as before.)
+                let aac = t.esds.clone().zip(sample_places(t)).filter(|_| matches!(samples(t.packet_ticks as u64), 1024 | 2048)).map(|(descriptor, packets)| {
+                    let format = crate::audio_decode::Format { channels: channels as u32, rate, packet_samples: samples(t.packet_ticks as u64) as u32, descriptor };
+                    std::sync::Arc::new(Aac { format, packets, skip: samples(t.edit_start) as u64 })
+                });
+                Some(Audio { channels, sample_rate: rate, duration_us: d, language: t.language, aac })
             }
         };
         if video.is_none() && audio.is_none() {
@@ -651,6 +723,8 @@ struct Inner {
     data: Option<(String, Data)>,
     /// The video's decoder while playing.
     dec: Option<Arc<decode::Stream>>,
+    /// The sound's decoder while playing.
+    sound: Option<Arc<sound::Stream>>,
 }
 
 struct Player {
@@ -795,6 +869,13 @@ impl Player {
                 }),
                 _ => None,
             };
+            g.sound = match (&media.audio, &g.data, enabled[1]) {
+                (Some(a), Some((name, data)), true) => {
+                    let blocks = Self::schedule(&media, 1).map_or(1, |s| s.per_loop);
+                    a.aac.as_ref().map(|aac| Arc::new(sound::Stream::start(name.clone(), data.clone(), aac.clone(), blocks)))
+                }
+                _ => None,
+            };
             g.state = State::Playing;
             g.clock = Clock::start(now_us());
             g.next = [0, 0];
@@ -814,6 +895,7 @@ impl Player {
             }
             g.state = to;
             g.dec = None;
+            g.sound = None;
             self.post(&mut g, &[STATE_STOP]);
             std::mem::take(&mut g.bufs)
         };
@@ -857,7 +939,8 @@ impl Player {
         if seeked && g.state == State::Paused {
             next = k + 1;
         }
-        let picture = match g.dec.as_ref().filter(|_| kind == 0).map(|d| d.frame(k)) {
+        let got = if kind == 0 { g.dec.as_ref().map(|d| d.frame(k)) } else { g.sound.as_ref().map(|d| d.block(k)) };
+        let picture = match got {
             Some(decode::Got::Picture(f)) => Some(f),
             Some(decode::Got::Later) => {
                 // (Still due, and still owed after a jump.)
@@ -1175,6 +1258,7 @@ fn new_player(s: Settings) -> u64 {
             bufs: Buffers::default(),
             data: None,
             dec: None,
+            sound: None,
         }),
         cv: Condvar::new(),
     });
@@ -1192,7 +1276,7 @@ fn new_player(s: Settings) -> u64 {
     }
     // An opaque, unique, never-dereferenced block per player.
     let h = Box::leak(Box::new([0u64; 4])) as *mut [u64; 4] as u64;
-    crate::info!("avplayer: player {h:#x} (H.264 video decoded, audio silent; events to {:#x}, auto start {}, {} frame buffers, {} file callbacks)",
+    crate::info!("avplayer: player {h:#x} (H.264 video and AAC sound decoded; events to {:#x}, auto start {}, {} frame buffers, {} file callbacks)",
         p.callback, p.auto_start, p.framebuffers, if p.file[1] != 0 { "title" } else { "no" });
     PLAYERS.lock().unwrap().push((h, p));
     h
@@ -1252,11 +1336,11 @@ sysv! {
         let media = read_media(&p, &s);
         if SOURCES.lock().unwrap().get_or_insert_with(HashSet::new).insert(s.clone()) {
             let v = media.video.as_ref().map(|v| format!("{}x{} {} frames", v.width, v.height, v.frames)).unwrap_or("no video".into());
-            let a = media.audio.as_ref().map(|a| format!("{} ch {} Hz", a.channels, a.sample_rate)).unwrap_or("no audio".into());
+            let a = media.audio.as_ref().map(|a| format!("{} ch {} Hz{}", a.channels, a.sample_rate, if a.aac.is_some() { " AAC" } else { " (not AAC in a sample table: silent)" })).unwrap_or("no audio".into());
             let d = match media.video.as_ref().map(|v| v.avc.is_some()) {
-                Some(true) => "H.264 video decoded, audio silent",
-                Some(false) => "video not H.264 in a sample table: black; audio silent",
-                None => "audio silent",
+                Some(true) => "H.264 video decoded",
+                Some(false) => "video not H.264 in a sample table: black",
+                None => "no video",
             };
             crate::info!("avplayer: source '{s}': {:.3} s, {v}, {a} ({d})", media.duration_us as f64 / 1e6);
         }
@@ -1314,6 +1398,7 @@ sysv! {
             g.queue = None;
             g.state = State::Idle;
             g.dec = None;
+            g.sound = None;
             p.cv.notify_one();
             std::mem::take(&mut g.bufs)
         };
@@ -1329,9 +1414,15 @@ sysv! {
     fn sceAvPlayerGetAudioData(h: u64, info: *mut u8) -> bool {
         if info.is_null() { return false; }
         let Some(p) = player(h) else { return false };
-        let Some((buf, stamp, media, _)) = p.frame(1) else { return false };
+        let Some((buf, stamp, media, block)) = p.frame(1) else { return false };
         let Some(a) = &media.audio else { return false };
         unsafe {
+            let to = ::platform::guestspace::host(buf as u64) as *mut u8;
+            match block {
+                Some(b) => std::ptr::copy_nonoverlapping(b.as_ptr(), to, b.len().min(AUDIO_BUFFER_BYTES as usize)),
+                // (The buffer may hold an earlier block.)
+                None => std::ptr::write_bytes(to, 0, AUDIO_BUFFER_BYTES as usize),
+            }
             std::ptr::write_bytes(info, 0, 0x28);
             wr(info, 0, buf);
             wr(info, 0x10, stamp / 1000);
@@ -1505,6 +1596,150 @@ pub enum Data {
     Bytes(Arc<Vec<u8>>),
 }
 
+/// A movie's sound: its AAC track decoded ahead on a thread of its own.
+pub mod sound {
+    use super::{decode::{read, Got}, mp4, Data, AUDIO_FRAME_SAMPLES};
+    use crate::audio_decode::Aac;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    /// Blocks (of `AUDIO_FRAME_SAMPLES`) decoded ahead of the one the title last took: 0.3 s.
+    const AHEAD: usize = 16;
+    /// Packets decoded and dropped ahead of a jump's place: AAC blocks overlap their neighbours.
+    const WARM_PACKETS: u64 = 2;
+
+    #[derive(Default)]
+    struct Q {
+        /// Blocks decoded, in order, the first of them number `first`.
+        ready: VecDeque<Arc<Vec<u8>>>,
+        first: u64,
+        /// Blocks were dropped for a jump: the decoder starts again at `first`.
+        jump: bool,
+        stop: bool,
+        failed: bool,
+    }
+
+    pub struct Stream {
+        q: Arc<(Mutex<Q>, Condvar)>,
+    }
+
+    impl Stream {
+        /// Decodes `aac` from `data`; each play of it gives `per_loop` blocks.
+        pub fn start(name: String, data: Data, aac: Arc<mp4::Aac>, per_loop: u64) -> Stream {
+            let q = Arc::new((Mutex::new(Q::default()), Condvar::new()));
+            let q2 = q.clone();
+            let _ = std::thread::Builder::new().name("avplayer-sound".into()).spawn(move || {
+                if let Err(e) = run(&q2, &data, &aac, per_loop.max(1)) {
+                    crate::warn!("avplayer: the sound of '{name}' stopped: {e}; silence from here");
+                    q2.0.lock().unwrap().failed = true;
+                }
+            });
+            Stream { q }
+        }
+
+        /// Block `k`'s samples (signed 16-bit, interleaved); never waits.
+        pub fn block(&self, k: u64) -> Got {
+            let (m, cv) = &*self.q;
+            let mut g = m.lock().unwrap();
+            if k < g.first || k > g.first + g.ready.len() as u64 {
+                g.ready.clear();
+                g.first = k;
+                g.jump = true;
+            }
+            while g.first < k {
+                g.ready.pop_front();
+                g.first += 1;
+            }
+            let got = match g.ready.pop_front() {
+                Some(b) => {
+                    g.first += 1;
+                    Got::Picture(b)
+                }
+                None if g.failed => Got::Failed,
+                None => Got::Later,
+            };
+            cv.notify_all();
+            got
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            self.q.0.lock().unwrap().stop = true;
+            self.q.1.notify_all();
+        }
+    }
+
+    fn run(q: &(Mutex<Q>, Condvar), data: &Data, aac: &mp4::Aac, per_loop: u64) -> Result<(), String> {
+        let (m, cv) = q;
+        let channels = aac.format.channels as usize;
+        let per_packet = aac.format.packet_samples as u64;
+        let block = AUDIO_FRAME_SAMPLES as usize * channels;
+        let (mut file, mut packet) = (None, Vec::new());
+        // `place`: the block to start at anew (the first, a jump's, the next play's first); `made`:
+        // the next block's number; `next`: the next packet; `pcm`: samples decoded and not given
+        // yet; `skip`: samples per channel still to leave out before them.
+        let mut place = Some(0u64);
+        let mut dec = Aac::new(&aac.format)?;
+        let (mut made, mut next, mut pcm, mut skip) = (0u64, 0usize, Vec::<i16>::new(), 0usize);
+        let mut errors = 0;
+        loop {
+            {
+                let mut g = m.lock().unwrap();
+                while !g.stop && !g.jump && g.ready.len() >= AHEAD {
+                    g = cv.wait(g).unwrap();
+                }
+                if g.stop {
+                    return Ok(());
+                }
+                if std::mem::take(&mut g.jump) {
+                    place = Some(g.first);
+                }
+            }
+            if let Some(k) = place.take() {
+                let at = k % per_loop * AUDIO_FRAME_SAMPLES + aac.skip;
+                let from = (at / per_packet).saturating_sub(WARM_PACKETS);
+                (made, next, skip) = (k, from as usize, (at - from * per_packet) as usize);
+                pcm.clear();
+                dec = Aac::new(&aac.format)?;
+            }
+            while pcm.len() < block {
+                let Some(&(off, len)) = aac.packets.get(next) else {
+                    pcm.resize(block, 0);
+                    break;
+                };
+                packet.resize(len as usize, 0);
+                read(data, &mut file, off, &mut packet)?;
+                next += 1;
+                let had = pcm.len();
+                if let Err(e) = dec.decode(&packet, &mut pcm) {
+                    // (Its time stays, silent.)
+                    pcm.truncate(had);
+                    pcm.resize(had + per_packet as usize * channels, 0);
+                    errors += 1;
+                    if errors <= 4 {
+                        crate::warn!("avplayer: sound packet {}: {e}", next - 1);
+                    }
+                }
+                let left_out = (skip * channels).min(pcm.len());
+                pcm.drain(..left_out);
+                skip -= left_out / channels;
+            }
+            let bytes: Vec<u8> = pcm.drain(..block).flat_map(i16::to_le_bytes).collect();
+            let mut g = m.lock().unwrap();
+            if g.stop || g.jump {
+                continue;
+            }
+            g.ready.push_back(Arc::new(bytes));
+            drop(g);
+            made += 1;
+            if made % per_loop == 0 {
+                place = Some(made);
+            }
+        }
+    }
+}
+
 pub mod decode {
     use super::{mp4, Data};
     use crate::video_decode::{Decoder, Layout};
@@ -1615,7 +1850,7 @@ pub mod decode {
         }
     }
 
-    fn read(data: &Data, file: &mut Option<std::fs::File>, off: u64, buf: &mut [u8]) -> Result<(), String> {
+    pub(super) fn read(data: &Data, file: &mut Option<std::fs::File>, off: u64, buf: &mut [u8]) -> Result<(), String> {
         match data {
             Data::Host(p) => {
                 use std::io::{Read, Seek, SeekFrom};
@@ -1992,6 +2227,111 @@ mod tests {
         let secs = t.elapsed().as_secs_f64();
         eprintln!("{}x{}: {got} of {n} frames in {secs:.2} s: {:.1} fps", v.width, v.height, n as f64 / secs);
         assert_eq!(got, n);
+    }
+
+    #[test]
+    fn an_aac_tracks_channels_come_from_its_configuration() {
+        // (LC at 48 kHz: 5.1, stereo; lengths as one byte and as four.)
+        let esds = |config: [u8; 2], long: bool| {
+            let len = |n: u8| if long { vec![0x80, 0x80, 0x80, n] } else { vec![n] };
+            let info = cat(&[vec![5], len(2), config.to_vec()]);
+            let decoder = cat(&[vec![4], len(13 + info.len() as u8), vec![0x40; 13], info]);
+            cat(&[vec![3], len(3 + decoder.len() as u8), vec![0, 1, 0], decoder])
+        };
+        assert_eq!(super::mp4::aac_channels(&esds([0x11, 0xB0], false)), Some(6));
+        assert_eq!(super::mp4::aac_channels(&esds([0x11, 0x90], true)), Some(2));
+        assert_eq!(super::mp4::aac_channels(&esds([0x11, 0xB0], true)[..12]), None);
+        assert_eq!(super::mp4::aac_channels(&[]), None);
+    }
+
+    /// A real AAC file made by the system's own encoder: each of six channels has a tone of its
+    /// own pitch and a click at one second. Through the player's sound thread the tones come in the
+    /// ports' channel order, the click at its sample, also after jumps and in the next play.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_movies_sound_is_decoded_in_time_and_channel_order() {
+        use super::decode::Got;
+        const RATE: usize = 48000;
+        // (Left, right, centre, LFE, left and right surround; the LFE channel carries low tones only.)
+        const PITCH: [f64; 6] = [500.0, 800.0, 1100.0, 60.0, 1400.0, 1700.0];
+        let dir = std::env::temp_dir().join(format!("dsport-aac-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (wav, mp4) = (dir.join("in.wav"), dir.join("out.mp4"));
+        let n = 2 * RATE;
+        let mut pcm = Vec::with_capacity(n * 12);
+        for i in 0..n {
+            for (c, hz) in PITCH.iter().enumerate() {
+                let tone = if i < RATE / 2 { (i as f64 * hz * std::f64::consts::TAU / RATE as f64).sin() * 8000.0 } else { 0.0 };
+                let click = if c == 0 && (RATE..RATE + 24).contains(&i) { 20000.0 } else { 0.0 };
+                pcm.extend_from_slice(&((tone + click) as i16).to_le_bytes());
+            }
+        }
+        // (WAVE_FORMAT_EXTENSIBLE, the 5.1 mask with side surrounds.)
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(60 + pcm.len() as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        for (v, bytes) in [(40u32, 4), (0xFFFE, 2), (6, 2), (RATE as u32, 4), (RATE as u32 * 12, 4), (12, 2), (16, 2), (22, 2), (16, 2), (0x60F, 4)] {
+            w.extend_from_slice(&v.to_le_bytes()[..bytes]);
+        }
+        w.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]);
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        w.extend_from_slice(&pcm);
+        std::fs::write(&wav, w).unwrap();
+        let done = std::process::Command::new("/usr/bin/afconvert").args(["-f", "mp4f", "-d", "aac", "-l", "MPEG_5_1_D", "-b", "320000"]).arg(&wav).arg(&mp4).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        let m = parse(&std::fs::read(&mp4).unwrap()).unwrap();
+        let blocks = super::Player::schedule(&m, 1).unwrap().per_loop;
+        let a = m.audio.unwrap();
+        let aac = a.aac.clone().expect("AAC in a sample table");
+        assert_eq!((a.channels, a.sample_rate, aac.format.packet_samples), (6, 48000, 1024));
+        assert!(aac.skip > 0, "the encoder's delay is in the edit list");
+        let s = super::sound::Stream::start("test".into(), super::Data::Host(mp4), aac, blocks);
+        let block = |k: u64| -> Vec<i16> {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                assert!(std::time::Instant::now() < end, "block {k} was not decoded");
+                match s.block(k) {
+                    Got::Picture(b) => return b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect(),
+                    Got::Failed => panic!("the decoder gave up"),
+                    Got::Later => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            }
+        };
+        let all: Vec<i16> = (0..blocks).flat_map(&block).collect();
+        // Each channel's own pitch is the strongest of the six in it.
+        for c in 0..6 {
+            let power = |hz: f64| {
+                let (mut re, mut im) = (0.0, 0.0);
+                for i in 4800..19200 {
+                    let (sin, cos) = (i as f64 * hz * std::f64::consts::TAU / RATE as f64).sin_cos();
+                    re += all[i * 6 + c] as f64 * cos;
+                    im += all[i * 6 + c] as f64 * sin;
+                }
+                (re * re + im * im).sqrt() / 14400.0 * 2.0
+            };
+            let got = PITCH.map(power);
+            assert!(got[c] > 5000.0 && (0..6).all(|o| o == c || got[o] < got[c] / 10.0), "channel {c}: {got:.0?}");
+        }
+        let loudest = |samples: &[i16], from: usize| from + (0..samples.len() / 6).max_by_key(|i| samples[i * 6].unsigned_abs()).unwrap();
+        let (k, late) = ((RATE / 1024) as u64, RATE / 1024 * 1024);
+        let near = |at: usize| (RATE..RATE + 24).contains(&at);
+        let at = loudest(&all[RATE * 3 * 6 / 4..], RATE * 3 / 4);
+        assert!(near(at), "the click at {at}");
+        // A jump back, a jump on, and the next play of a loop.
+        for first in [k - 20, k, blocks + k] {
+            let again = block(first);
+            let at = if first == k - 20 {
+                let rest: Vec<i16> = again.into_iter().chain((first + 1..=k).flat_map(&block)).collect();
+                loudest(&rest, late - 20 * 1024)
+            } else {
+                loudest(&again, late)
+            };
+            assert!(near(at), "from block {first} the click at {at}");
+        }
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

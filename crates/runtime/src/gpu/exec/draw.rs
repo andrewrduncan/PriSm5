@@ -1911,6 +1911,32 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
     })
 }
 
+/// A depth pass that moves its surface: DB_RENDER_CONTROL decompresses depth or stencil
+/// (STENCIL_COMPRESS_DISABLE, DEPTH_COMPRESS_DISABLE: bits 5, 6) with no depth or stencil test,
+/// clear or write, and DB_Z_WRITE_BASE is not DB_Z_READ_BASE. The hardware reads the tiles the
+/// draw covers at the one address and writes them, expanded, at the other: a copy of the depth,
+/// which the title samples there. (surface read, surface written; None: no such pass.) The
+/// copy's stencil plane is its own only when its write address differs as well, and the HTILE
+/// stays the first surface's: the expanded copy has none.
+///
+/// Street Fighter 6 draws to one surface and hands the other to its lighting, fog and effects.
+pub(crate) fn depth_copy_surfaces(cp: &Cp) -> Option<(Surface, Surface)> {
+    let (render, dctl) = (ctx_reg(cp, 0x28000), ctx_reg(cp, 0x28800));
+    if render & (3 << 5) == 0 || render & 3 != 0 || dctl & 7 != 0 || ctx_reg(cp, 0x28040) & 3 == 0 {
+        return None;
+    }
+    let at = |lo: u32, hi: u32| ((ctx_reg(cp, lo) as u64) << 8) | ((ctx_reg(cp, hi) as u64 & 0xFF) << 40);
+    let src = depth_surface(cp)?;
+    let base = at(0x28050, 0x28070);
+    if base == 0 || base == src.base {
+        return None;
+    }
+    let stencil = at(0x28054, 0x28074);
+    let own_stencil = src.stencil_base != 0 && stencil != 0 && stencil != src.stencil_base;
+    let dst = Surface { base, stencil_base: if own_stencil { stencil } else { 0 }, planes: [src.planes[0], src.planes[1].filter(|_| own_stencil)], meta: 0, ..src };
+    Some((src, dst))
+}
+
 /// Intersection of the enabled scissors (screen, window, generic, viewport 0),
 /// clipped to the render area. Empty (unprogrammed) scissors are ignored.
 fn scissor(cp: &Cp, area: (u32, u32)) -> (i32, i32, i32, i32) {
@@ -4324,6 +4350,51 @@ impl Exec {
         Ok(true)
     }
 
+    /// A decompression pass from one depth surface into another (`depth_copy_surfaces`): the
+    /// first one's image copied into the second's, over the draw's scissor.
+    fn copy_depth(&mut self, cp: &Cp, src: &Surface, dst: &Surface) -> Result<bool, String> {
+        if self.deferred {
+            // (Image work in program order, as the resolves.)
+            self.stop("depth copy pass");
+            return Err(super::STOPPED.into());
+        }
+        if src.planes[0].is_some_and(|p| p.elem_log2 == 1) && images::has_stencil(src.format) {
+            images::note_depth16(dst.base, true);
+        }
+        let (s, d) = (images::target(src)?, images::target(dst)?);
+        if s.key.format != d.key.format || s.key.samples != d.key.samples {
+            self.report(format!("depth copy pass between {:?} and {:?} images (skipped)", s.key.format, d.key.format));
+            return Ok(false);
+        }
+        let (x0, y0, x1, y1) = scissor(cp, (s.width.min(d.width), s.height.min(d.height)));
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(false);
+        }
+        let keys = [s.key, d.key];
+        self.resolve_fast_clears(&keys);
+        self.resolve_overwrites(&keys);
+        if self.stopped {
+            return Err(super::STOPPED.into());
+        }
+        self.xq_image_work();
+        self.begin();
+        self.end_rendering_then_barrier();
+        let layer = |t: &Target, sf: &Surface| hal::ImageLayers { aspect_mask: images::aspects(t.key.format), mip_level: sf.mip.min(t.key.levels - 1), base_array_layer: sf.slice.min(t.key.layers - 1), layer_count: 1 };
+        let at = hal::Offset3D { x: x0, y: y0, z: 0 };
+        let region = hal::ImageCopy { src_subresource: layer(&s, src), src_offset: at, dst_subresource: layer(&d, dst), dst_offset: at, extent: hal::Extent3D { width: (x1 - x0) as u32, height: (y1 - y0) as u32, depth: 1 } };
+        hal::Cmd::raw(self.cmd()).copy_image(s.image, hal::Layout::General, d.image, hal::Layout::General, &[region]);
+        self.barrier();
+        if d.used.stamp_drawn(super::super::FRAMES.load(Ordering::Relaxed)) {
+            images::drawn_again(&d.key);
+        }
+        if dst.stencil_base != 0 {
+            d.used.stamp_stencil();
+        }
+        static SEEN: std::sync::Once = std::sync::Once::new();
+        SEEN.call_once(|| crate::info!("depth copy pass: {:#x} into {:#x} ({}x{} {:?})", src.base, dst.base, x1 - x0, y1 - y0, s.key.format));
+        Ok(true)
+    }
+
     /// Metadata passes draw no geometry, but an otherwise unseen target must take the clear
     /// left in its metadata. Resolving only that target's pending work preserves later output.
     fn eliminate_fast_clears(&mut self, cp: &Cp) -> Result<(), String> {
@@ -4432,6 +4503,9 @@ impl Exec {
             #[cfg(unix)]
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: rasterization disabled", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
             return Ok(false); // DX_RASTERIZATION_KILL
+        }
+        if let Some((src, dst)) = depth_copy_surfaces(cp) {
+            return self.copy_depth(cp, &src, &dst);
         }
         if VS_LIST_ON.load(Ordering::Relaxed) {
             note_vs(super::super::shaders::ngg_addr(cp), a.count as u64 * (a.instances as u64).max(1));
@@ -7667,6 +7741,40 @@ mod strip_restart_tests {
             assert!(!strip_restart(0, 0, prim, true) && !strip_restart(2, 0, prim, true) && !strip_restart(1, 1, prim, false));
         }
         assert!(!strip_restart(1, 1, 4, true) && !strip_restart(1, 1, 0x11, true));
+    }
+}
+
+#[cfg(test)]
+mod depth_copy_tests {
+    use super::*;
+
+    /// Street Fighter 6's pass (its registers), and what is none: the same surface decompressed in
+    /// place, a pass that tests, writes or clears depth, and a draw without decompression.
+    #[test]
+    fn a_decompression_into_another_surface_is_a_copy() {
+        let pass = [
+            (0x28000, 0x60), (0x28800, 0), (0x28040, 0x2000_0183), (0x28044, 0x2000_0181), (0x2801C, 0x086F_077F),
+            (0x28048, 0x2019_8A00), (0x2804C, 0x2018_4300), (0x28050, 0x2018_8B00), (0x28054, 0x2018_4300), (0x28014, 0x2018_3E00),
+        ];
+        let copy = |changes: &[(u32, u32)]| {
+            let mut cp = Cp::new("depth-copy-test", false);
+            for &(at, v) in pass.iter().chain(changes) {
+                assert!(cp.write_reg(Space::Ctx, (at - 0x28000) / 4, v));
+            }
+            depth_copy_surfaces(&cp)
+        };
+        let (src, dst) = copy(&[]).expect("the title's pass");
+        assert_eq!((src.base, dst.base, src.width, src.height), (0x20_198A_0000, 0x20_188B_0000, 1920, 2160));
+        assert_eq!((dst.width, dst.height, dst.format), (src.width, src.height, src.format));
+        // The stencil plane and the HTILE stay the first surface's.
+        assert_eq!((src.stencil_base, dst.stencil_base, dst.meta), (0x20_1843_0000, 0, 0));
+        assert!(src.meta != 0 && dst.planes[0].is_some() && dst.planes[1].is_none());
+        // A stencil plane written elsewhere too goes along; a base's high bits count.
+        assert_eq!(copy(&[(0x28054, 0x2018_0000)]).unwrap().1.stencil_base, 0x20_1800_0000);
+        assert_eq!(copy(&[(0x28050, 0x2019_8A00), (0x28070, 1)]).unwrap().1.base, 0x120_198A_0000);
+        for none in [(0x28050, 0x2019_8A00), (0x28050, 0), (0x28000, 0), (0x28000, 0x61), (0x28800, 2), (0x28800, 1), (0x28040, 0)] {
+            assert!(copy(&[none]).is_none(), "{none:x?}");
+        }
     }
 }
 

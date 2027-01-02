@@ -11,15 +11,24 @@
 //! a twin that has them: drawn after it, tested early against the depth it left, writing no colour,
 //! depth or stencil. As the notes repeat until they are answered, the twin follows only draws that may
 //! well have some (geometry this pipeline has not drawn before, every draw for some frames after pages
-//! came in) and one in `tune metal_quiet`, in turn. `DS_METAL_NOTES_APART=0`: the notes stay in.
+//! came in) and one in `tune metal_quiet`, in turn.
+//!
+//! A program that gives its own depth, or is tested early, has no such rounding to lose, but the GPU
+//! runs one that may write memory for every pixel the triangles cover, hidden or not, whatever the
+//! title promised of its depth. Their notes are taken out for that, and the twin is the program as it
+//! was.
+//!
+//! `DS_METAL_NOTES_APART`: the sum of 1 (programs whose depth rounding matters), 2 (those that give
+//! their own depth) and 4 (those tested early); 0: the notes stay in.
 
 use super::*;
 use crate::gpu::tune;
 use std::sync::atomic::AtomicBool;
 
-fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_METAL_NOTES_APART").as_deref() != Ok("0"))
+/// Which programs' notes are taken out (`DS_METAL_NOTES_APART`).
+fn which() -> u32 {
+    static WHICH: OnceLock<u32> = OnceLock::new();
+    *WHICH.get_or_init(|| std::env::var("DS_METAL_NOTES_APART").ok().and_then(|v| v.parse().ok()).unwrap_or(7))
 }
 
 /// What the twin is made from.
@@ -56,15 +65,16 @@ pub fn clause(flips: u64) -> String {
 
 /// The pixel stage of `b` without its notes, and the notes' twin to be. None: nothing to take apart.
 pub(super) fn apart(b: &GfxBuild) -> Option<(Vec<u32>, Box<Notes>)> {
-    if !on() || b.depth == Format::UNDEFINED || !matches!(b.writes, Some([_, false])) {
+    if which() == 0 || b.depth == Format::UNDEFINED || !matches!(b.writes, Some([_, false])) {
         return None;
     }
     let fs = b.stages.iter().find(|s| s.kind == StageKind::Fragment)?;
-    if shader::tests_early_or_gives_depth(fs.spirv) {
+    let (early, own_depth) = (shader::tests_early(fs.spirv), shader::gives_depth(fs.spirv));
+    if which() & (if own_depth { 2 } else if early { 4 } else { 1 }) == 0 {
         return None;
     }
     let plain = shader::without_own_writes(fs.spirv)?;
-    let stages = b.stages.iter().map(|s| (s.kind, if s.kind == StageKind::Fragment { shader::with_early_tests(s.spirv) } else { s.spirv.to_vec() }, s.name.clone())).collect();
+    let stages = b.stages.iter().map(|s| (s.kind, if s.kind == StageKind::Fragment && !early && !own_depth { shader::with_early_tests(s.spirv) } else { s.spirv.to_vec() }, s.name.clone())).collect();
     let build = Build {
         stages,
         colors: b.colors.to_vec(),
