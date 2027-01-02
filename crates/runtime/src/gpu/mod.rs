@@ -3426,9 +3426,9 @@ pub mod tune {
     /// processor waits for), checked when used as any preparation made
     /// ahead (`ahead::take`): 0 none (since 2027-01-02), 1 the compute
     /// queues' command processors, 2 the graphics one too (it wakes later
-    /// from its waits, ~0.3 ms). Measured by turns with 1 against 0: an open
-    /// world's driving scene 2.0 ms of 73 slower in 7 of 9 turns, standing
-    /// there 0.0 of 56, where 83 % of the stages were let go unused as their
+    /// from its waits, ~0.3 ms). Measured by turns with 1 against 0: no
+    /// difference in an open world, driving (two starts, within 0.4 ms of 73)
+    /// or standing (0.0 of 56); 83 % of the stages were let go unused there as their
     /// run went to the parallel workers, which prepare their own. In a title
     /// that used 98 % of them they took 0.08 ms a frame and the scan 0.07.
     #[inline]
