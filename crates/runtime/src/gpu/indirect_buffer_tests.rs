@@ -271,5 +271,5 @@ fn a_bundle_of_draws_taken_by_the_gpu_draws_what_single_ones_do() {
             eprintln!("BUNDLE_OUTPUT_EQUAL records {args:#x} instances={instances} start={start} indices={indices} way={way}");
         }
     }
-    assert!(tune::set("bundle_draws", 0));
+    assert!(tune::set("bundle_draws", if cfg!(target_os = "macos") { 0 } else { 3 }));
 }

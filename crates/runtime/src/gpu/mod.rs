@@ -440,7 +440,9 @@ pub mod tune {
         // +0.33 ms a frame (+-0.22), 2027-01-01. For the packs that need it.)
         Tunable { name: "alias_clears", env: "DS_ALIAS_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "rewind_marks", env: "DS_REWIND_MARKS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
-        Tunable { name: "bundle_draws", env: "DS_BUNDLE_DRAWS", default: 0, value: AtomicU64::new(UNSET) },
+        // (On: where a title sends such packets, 5.1 ms a frame shorter, 7 of 7 pairs in two starts;
+        // no effect in two titles without any it can take, 2027-01-02. Not on macOS: never run there.)
+        Tunable { name: "bundle_draws", env: "DS_BUNDLE_DRAWS", default: if cfg!(target_os = "macos") { 0 } else { 3 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
