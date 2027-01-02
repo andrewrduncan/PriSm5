@@ -23934,7 +23934,13 @@ impl Images {
     /// The guest bytes of the images among `keys` overwritten through a
     /// buffer (`reload_overwritten` reads them).
     pub fn overwritten_spans(&self, keys: &[ImageKey]) -> Vec<(u64, u64)> {
-        keys.iter().filter_map(|k| self.map.get(k).filter(|i| i.overwritten && i.span > 0).map(|i| (k.base, i.span))).collect()
+        keys.iter()
+            .filter_map(|k| {
+                let i = self.map.get(k).filter(|i| i.overwritten)?;
+                let span = self.volume_layouts.get(k).map_or(i.span, |v| v.1);
+                (span > 0).then_some((k.base, span))
+            })
+            .collect()
     }
 
     /// Whether any of `keys` was overwritten through a buffer.
@@ -31376,6 +31382,8 @@ mod refresh_completion_tests {
             assert_eq!((layout.base, layout.depth, span), (base, 64, size));
             assert!(super::super::tune::set("volume_reloads", on as u64));
             im.note_overwrites(&[(base, n)]);
+            // (What is written back before the reload reads it: the volume's whole extent.)
+            assert_eq!(im.overwritten_spans(&[key]), if im.map[&key].overwritten { vec![(base, size)] } else { vec![] });
             (im.map[&key].overwritten, im.overwrites_pending(&[key]), im.pending_overwrites)
         };
         let _alone = VOLUME_SWITCH.lock();
